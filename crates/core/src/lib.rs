@@ -63,6 +63,7 @@ pub mod security_calls;
 pub mod state;
 pub mod step_trace;
 pub mod storage;
+pub mod internal_guard;
 pub mod unmapped;
 
 #[cfg(test)]

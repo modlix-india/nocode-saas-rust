@@ -160,6 +160,12 @@ async fn handle(State(w): State<Arc<World>>, method: Method, uri: Uri, headers: 
             let client = query.get("clientCode").cloned().unwrap_or_default();
             ok((client == "SYSTEM" || (app == "leadzumptwo" && client == "FIN")).to_string())
         }
+        // Read access: SYSTEM to every app; FIN and BP1 to leadzumptwo.
+        "/api/security/applications/internal/hasReadAccess" => {
+            let app = query.get("appCode").cloned().unwrap_or_default();
+            let client = query.get("clientCode").cloned().unwrap_or_default();
+            ok((client == "SYSTEM" || (app == "leadzumptwo" && (client == "FIN" || client == "BP1"))).to_string())
+        }
         p if p.starts_with("/api/security/users/internal/") && p[29..].bytes().all(|b| b.is_ascii_digit()) => {
             let id: u64 = p[29..].parse().unwrap_or(0);
             match w.user_client.get(&id) {

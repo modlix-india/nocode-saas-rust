@@ -5,8 +5,10 @@
 //! | Route | Who |
 //! |---|---|
 //! | `POST appRegIntegration` | `Integration_CREATE` |
-//! | `GET appRegIntegration`, `POST appRegIntegration/query` | `Integration_READ` |
-//! | `GET appRegIntegration/{id}` | signed in |
+//! | `GET appRegIntegration`, `POST appRegIntegration/query`, `GET appRegIntegration/{id}` | `Integration_READ` |
+//!
+//! `intgSecret` is write only: every reply masks it. Writes and the read by id are limited to the
+//! caller's own and managed clients (XCLIENT-AUDIT X12, X12b).
 //! | `DELETE appRegIntegration/{id}` | `Integration_DELETE` |
 //! | `GET transports/makeTransport`, `POST transports/createAndApply` | signed in: always empty |
 
@@ -84,16 +86,62 @@ pub fn integration_cache_key(client_id: &str, app_id: &str, platform: &str) -> S
     [":", app_id, ":", platform].join(client_id)
 }
 
-/// `AppRegistrationIntegrationService.create`: no checks beyond the authority; no creator.
-pub async fn create(s: &AdminState, mut entity: Row) -> AuthResult<Row> {
+/// What every reply carries in place of a stored `intgSecret` (X12: the secret is write only).
+pub const SECRET_MASK: &str = "********";
+
+/// An integration as the API returns it: a set secret replaced by [`SECRET_MASK`].
+pub fn masked_json(r: &Row) -> Value {
+    let mut v = INTEGRATION.to_json(r, vec![]);
+    if let Some(x) = v.get_mut("intgSecret") {
+        if x.as_str().is_some_and(|s| !s.is_empty()) {
+            *x = Value::String(SECRET_MASK.to_string());
+        }
+    }
+    v
+}
+
+/// The caller's own (token) client may write the app: SYSTEM, the owner, or edit access.
+async fn may_write_app(s: &AdminState, ca: &ContextAuth, app_id: Option<u64>) -> AuthResult<bool> {
+    if ca.is_system_client() {
+        return Ok(true);
+    }
+    let Some(app_id) = app_id else { return Ok(false) };
+    super::dao::has_access_by_id(&s.db.pool, app_id, Some(ca.user.client_id()), true).await
+}
+
+/// The stored integration when the caller may see its client (SYSTEM, own or managed), else the
+/// same 404 as a missing row (X12).
+pub async fn read_visible(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<Row> {
+    let r = entity::read_by_id(&s.db, &INTEGRATION, id).await?;
+    match entity::u64_of(&r, "clientId") {
+        Some(c) if super::guard::sees_client(s, ca, c).await? => Ok(r),
+        _ => Err(INTEGRATION.not_found(id)),
+    }
+}
+
+/// `AppRegistrationIntegrationService.create` (X12b): the client defaults to the caller's own;
+/// the caller must see that client, and its own client must be able to write the app; no creator.
+pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthResult<Row> {
+    if entity.get("clientId").is_none_or(Value::is_null) {
+        entity.insert("clientId".into(), Value::from(ca.user.client_id()));
+    }
+    let client = entity::u64_of(&entity, "clientId").unwrap_or(0);
+    let refused = || super::common::err(axum::http::StatusCode::FORBIDDEN, super::common::FORBIDDEN_CREATE, &["Integration"]);
+    if !super::guard::sees_client(s, ca, client).await? || !may_write_app(s, ca, entity::u64_of(&entity, "appId")).await? {
+        return Err(refused());
+    }
     entity.insert("createdBy".into(), Value::Null);
     let id = entity::insert(&s.db, &INTEGRATION, &entity).await?;
     entity::read_by_id(&s.db, &INTEGRATION, id).await
 }
 
-/// `delete(id)`: the DAO's 404, then the row and its cache entry.
-pub async fn delete(s: &AdminState, id: u64) -> AuthResult<u64> {
-    let r = entity::read_by_id(&s.db, &INTEGRATION, id).await?;
+/// `delete(id)` (X12b): 404 unless the caller sees the row's client, 403 unless its client may
+/// write the app; then the row and its cache entry.
+pub async fn delete(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<u64> {
+    let r = read_visible(s, ca, id).await?;
+    if !may_write_app(s, ca, entity::u64_of(&r, "appId")).await? {
+        return Err(super::common::err(axum::http::StatusCode::FORBIDDEN, super::common::FORBIDDEN_PERMISSION, &["Integration DELETE"]));
+    }
     let n = entity::delete(&s.db, &INTEGRATION, id).await?;
     let text = |k: &str| match r.get(k) {
         Some(Value::Number(n)) => n.to_string(),
@@ -109,7 +157,7 @@ pub async fn delete(s: &AdminState, id: u64) -> AuthResult<u64> {
 pub async fn page(s: &AdminState, ca: &ContextAuth, pageable: &Pageable, cond: Option<&crate::condition::Cond>) -> AuthResult<Value> {
     let sql = cond.map(|c| crate::condition::to_sql(c, &INTEGRATION.filter)).transpose()?.flatten();
     let (rows, count) = entity::page(&s.db, &INTEGRATION, crate::data::crud::client_check(ca), sql, pageable).await?;
-    Ok(page_of(rows.iter().map(|r| INTEGRATION.to_json(r, vec![])).collect(), pageable, count))
+    Ok(page_of(rows.iter().map(masked_json).collect(), pageable, count))
 }
 
 pub fn router() -> Router<AdminState> {
@@ -138,18 +186,19 @@ web_route!(create_route, AdminState, "/appRegIntegration", true, |s, r, ca| {
     let body = object_body(&r.body)?;
     let entity = INTEGRATION.from_body(&body, Row::new())?;
     pre_authorize(&ca, "Authorities.Integration_CREATE")?;
-    Ok(json_resp(&INTEGRATION.to_json(&create(&s, entity).await?, vec![])))
+    Ok(json_resp(&masked_json(&create(&s, &ca, entity).await?)))
 });
 
 web_route_path!(read_route, AdminState, "/appRegIntegration/{id}", true, |s, r, ca, id| {
     let id = to_u64(&id)?;
-    Ok(json_resp(&INTEGRATION.to_json(&entity::read_by_id(&s.db, &INTEGRATION, id).await?, vec![])))
+    pre_authorize(&ca, "Authorities.Integration_READ")?;
+    Ok(json_resp(&masked_json(&read_visible(&s, &ca, id).await?)))
 });
 
 web_route_path!(delete_route, AdminState, "/appRegIntegration/{id}", true, |s, r, ca, id| {
     let id = to_u64(&id)?;
     pre_authorize(&ca, "Authorities.Integration_DELETE")?;
-    delete(&s, id).await?;
+    delete(&s, &ca, id).await?;
     Ok(no_content())
 });
 
@@ -175,5 +224,15 @@ mod tests {
         let r = INTEGRATION.from_body(&serde_json::json!({"platform": "GOOGLE", "intgId": "x"}), Row::new()).unwrap();
         assert_eq!(INTEGRATION.to_json(&r, vec![])["platform"], "GOOGLE");
         assert!(INTEGRATION.from_body(&serde_json::json!({"platform": "NOPE"}), Row::new()).is_err());
+    }
+
+    #[test]
+    fn secrets_are_masked_in_every_reply() {
+        let r = INTEGRATION.from_body(&serde_json::json!({"platform": "GOOGLE", "intgId": "id", "intgSecret": "GOCSPX-real"}), Row::new()).unwrap();
+        let v = masked_json(&r);
+        assert_eq!(v["intgSecret"], SECRET_MASK);
+        assert_eq!(v["intgId"], "id");
+        let empty = INTEGRATION.from_body(&serde_json::json!({"platform": "META"}), Row::new()).unwrap();
+        assert!(masked_json(&empty).get("intgSecret").is_none_or(|x| x != SECRET_MASK));
     }
 }

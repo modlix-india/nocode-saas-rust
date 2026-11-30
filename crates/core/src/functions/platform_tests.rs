@@ -98,7 +98,7 @@ async fn call_at(place: Place, f: &dyn Function, args: Value) -> Result<Map<Stri
             Place::Request | Place::Anonymous => run.await,
             Place::Platform(None) => context::with_event_action(action("platform", "SYSTEM", "JOB"), run).await,
             Place::Platform(Some(owner)) => {
-                let scope = RunScope { owner_app_code: Some(owner.into()) };
+                let scope = RunScope { owner_app_code: Some(owner.into()), ..Default::default() };
                 context::with_event_action(action("platform", "SYSTEM", "JOB"), context::with_run(scope, run)).await
             }
             Place::Action(app, client) => context::with_event_action(action(app, client, "JOB"), run).await,
@@ -132,7 +132,7 @@ fn valid_args(job: Job) -> Value {
 async fn reason_in(app: &str, client: &str, owner: Option<&str>) -> Option<String> {
     let inside = context::with_event_action(action(app, client, "E"), async {
         match owner {
-            Some(o) => context::with_run(RunScope { owner_app_code: Some(o.into()) }, async { refused_because() }).await,
+            Some(o) => context::with_run(RunScope { owner_app_code: Some(o.into()), ..Default::default() }, async { refused_because() }).await,
             None => refused_because(),
         }
     });
@@ -162,7 +162,7 @@ async fn the_guard_admits_only_the_platform_apps_actions() {
     let bare = context::with_event_action(action("platform", "SYSTEM", "E"), async { refused_because() }).await;
     assert_eq!(bare.as_deref(), Some("the event was raised by a caller, not by the scheduler"));
     // A platform definition running outside any action is still refused.
-    let outside = context::with_run(RunScope { owner_app_code: Some("platform".into()) }, async { refused_because() }).await;
+    let outside = context::with_run(RunScope { owner_app_code: Some("platform".into()), ..Default::default() }, async { refused_because() }).await;
     assert_eq!(outside.as_deref(), Some("not running as an event action's task"));
     let e = guard("CoreServices.Platform.Meter").unwrap_err();
     assert_eq!((e.status(), e.text()), (StatusCode::FORBIDDEN, message("Meter")));

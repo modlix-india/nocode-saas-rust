@@ -1263,13 +1263,26 @@ async fn cache_reset_all(State(st): State<ShellState>, h: HeaderMap) -> Response
     finish(r, "/api/ui/internal/cache")
 }
 
+/// Who may flush every tenant's JS and index caches.
+pub const NEW_DEPLOYMENT_AUTHORITY: &str = "Authorities.Application_UPDATE";
+
+/// `newdeployment`'s rule: a signed in user of the SYSTEM client holding
+/// [`NEW_DEPLOYMENT_AUTHORITY`]. Any signed in user of any client could flush every tenant's
+/// caches (XCLIENT-AUDIT M4).
+pub fn may_flush_deployment(ca: &platform::security::ContextAuthentication) -> bool {
+    ca.authenticated && ca.is_system_client() && ca.has_authority(NEW_DEPLOYMENT_AUTHORITY)
+}
+
 /// `GET /api/ui/newdeployment`: drops the JS and index caches (by the names Java uses, which
-/// name no cache any more), for a signed-in caller.
+/// name no cache any more), for a SYSTEM admin ([`may_flush_deployment`]).
 async fn new_deployment(State(st): State<ShellState>, h: HeaderMap) -> Response {
     let r = async {
         let caller = caller(&st, &h).await?;
         if !caller.authenticated() {
             return Ok(StatusCode::BAD_REQUEST.into_response());
+        }
+        if !may_flush_deployment(&caller.ca) {
+            return Ok(StatusCode::FORBIDDEN.into_response());
         }
         let cache = &st.inner.ui.inner().cache;
         for name in ["jsCache", "jsMapCache", CACHE_NAME_INDEX] {
@@ -1314,4 +1327,29 @@ pub async fn load_entrypoints(cfg: &ShellConfig, http: &reqwest::Client) -> Vec<
     }
     tracing::info!("using the legacy bundles (vendors.js, index.js)");
     crate::shell::index::fallback_entrypoints()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use platform::security::ContextAuthentication;
+
+    fn ca(sys: bool, authorities: &[&str]) -> ContextAuthentication {
+        let mut ca = ContextAuthentication { authenticated: true, client_code: Some("X".into()), ..Default::default() };
+        if sys {
+            ca.client_type_code = Some("SYS".into());
+        }
+        ca.user.string_authorities = authorities.iter().map(|a| a.to_string()).collect();
+        ca
+    }
+
+    #[test]
+    fn only_a_system_admin_flushes_every_tenants_caches() {
+        assert!(may_flush_deployment(&ca(true, &[NEW_DEPLOYMENT_AUTHORITY])));
+        assert!(!may_flush_deployment(&ca(true, &["Authorities.Logged_IN"])));
+        assert!(!may_flush_deployment(&ca(false, &[NEW_DEPLOYMENT_AUTHORITY])));
+        let mut anon = ca(true, &[NEW_DEPLOYMENT_AUTHORITY]);
+        anon.authenticated = false;
+        assert!(!may_flush_deployment(&anon));
+    }
 }

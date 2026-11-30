@@ -241,10 +241,33 @@ async fn check_name<K: OrgKind>(s: &Admin, client_id: Option<u64>, name: Option<
     Ok(trimmed)
 }
 
+/// The row by id. XCLIENT-AUDIT X7/X8/X17 (2026-11-28): the read by id had no client filter, so
+/// any client's designation or department was read, edited and deleted by its id. Now a row of a
+/// client that is not the caller's own or below it is not found (SYSTEM sees every row).
 async fn read<K: OrgKind>(s: &Admin, ca: &ContextAuth, id: u64) -> AuthResult<K> {
     pre_authorize(ca, ORG_AUTHORITIES)?;
     let row = s.db.entity_by_id(K::ENTITY, client_check(ca), id).await?;
-    row.as_ref().map(K::from_row).transpose()?.ok_or_else(|| not_found(K::CLASS, id))
+    let e: K = row.as_ref().map(K::from_row).transpose()?.ok_or_else(|| not_found(K::CLASS, id))?;
+    if !ca.is_system_client() {
+        let visible = match e.client_id() {
+            Some(c) => s.is_client_being_managed_by(ca.user.client_id(), c).await?,
+            None => false,
+        };
+        if !visible {
+            return Err(not_found(K::CLASS, id));
+        }
+    }
+    Ok(e)
+}
+
+/// X7/X8: a write needs the caller to manage the row's client (its own, or one it is a manager
+/// of); a row it can read but not manage is refused as an update not allowed.
+async fn read_for_write<K: OrgKind>(s: &Admin, ca: &ContextAuth, id: u64, status: StatusCode) -> AuthResult<K> {
+    let e = read::<K>(s, ca, id).await?;
+    if !ca.is_system_client() && !s.caller_manages_client(ca, e.client_id().unwrap_or_default()).await? {
+        return Err(refused(status));
+    }
+    Ok(e)
 }
 
 /// The row as `AbstractDAO.create` and `update` read it back (no joins).
@@ -280,11 +303,17 @@ async fn create<K: OrgKind>(s: &Admin, ca: &ContextAuth, mut e: K) -> AuthResult
 async fn update<K: OrgKind>(s: &Admin, ca: &ContextAuth, e: K) -> AuthResult<K> {
     pre_authorize(ca, ORG_AUTHORITIES)?;
     let refused_update = || refused(K::UPDATE_REFUSED);
-    if !e.same_client(s).await? || !s.db.entity_can_be_updated(K::ENTITY, client_check(ca), e.id()).await? {
+    if !s.db.entity_can_be_updated(K::ENTITY, client_check(ca), e.id()).await? {
         return Err(refused_update());
     }
+    // X8: the stored row decides: its client must be the caller's to manage, and the linked rows
+    // are checked against the STORED client, never the body's `clientId`.
+    let existing = read_for_write::<K>(s, ca, e.id(), K::UPDATE_REFUSED).await?;
     let mut e = e;
-    let existing = read::<K>(s, ca, e.id()).await?;
+    e.set_client_id(existing.client_id().unwrap_or_default());
+    if !e.same_client(s).await? {
+        return Err(refused_update());
+    }
     if existing.name() != e.name() {
         let name = check_name::<K>(s, existing.client_id(), e.name(), Some(e.id())).await?;
         e.set_name(name);
@@ -305,7 +334,7 @@ async fn patch<K: OrgKind>(s: &Admin, ca: &ContextAuth, id: u64, fields: &Map<St
     if !s.db.entity_can_be_updated(K::ENTITY, client_check(ca), id).await? {
         return Err(refused(K::UPDATE_REFUSED));
     }
-    let mut e = read::<K>(s, ca, id).await?;
+    let mut e = read_for_write::<K>(s, ca, id, K::UPDATE_REFUSED).await?;
     e.patch(fields)?;
     let updated = update::<K>(s, ca, e).await?;
     audit::activity(&s.db, updated.client_id(), format!("{} Update", K::CLASS), format!("{} updated: {}", K::CLASS, updated.name().unwrap_or("null")), None);
@@ -314,7 +343,7 @@ async fn patch<K: OrgKind>(s: &Admin, ca: &ContextAuth, id: u64, fields: &Map<St
 }
 
 async fn delete<K: OrgKind>(s: &Admin, ca: &ContextAuth, id: u64) -> AuthResult<u64> {
-    let e = read::<K>(s, ca, id).await?;
+    let e = read_for_write::<K>(s, ca, id, StatusCode::FORBIDDEN).await?;
     let n = s.db.entity_delete(K::ENTITY, id).await?;
     audit::activity(&s.db, e.client_id(), format!("{} Delete", K::CLASS), format!("{} deleted: {}", K::CLASS, e.name().unwrap_or("null")), None);
     Ok(n)
@@ -581,11 +610,34 @@ mod live {
         let mut moved = next.clone();
         moved.department_id = Some(other.id);
         assert_eq!(update::<Designation>(s, &own, moved).await.unwrap_err().status(), StatusCode::NOT_FOUND);
-        // `DepartmentDAO` checks no client, so any caller with the authorities patches any row;
-        // only a missing one is refused.
+        // XCLIENT-AUDIT X7/X8/X17 (2026-11-28): Java's `DepartmentDAO` checked no client, so any
+        // caller with the authorities read, patched and deleted any row. A sibling's row (ZZRUI
+        // reaching ZZRUM's) is now not found for every verb, and nothing changes.
         let fields = json!({"description": "x"});
-        assert_eq!(patch::<Department>(s, &indiv, other.id, fields.as_object().unwrap()).await.unwrap().description.as_deref(), Some("x"));
-        assert_eq!(patch::<Department>(s, &own, NONE, fields.as_object().unwrap()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        let f = fields.as_object().unwrap();
+        assert_eq!(patch::<Department>(s, &indiv, other.id, f).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(read::<Department>(s, &indiv, other.id).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        let renamed = Department { id: other.id, client_id: Some(i), name: Some(format!("zz hijack {run}")), ..Default::default() };
+        assert_eq!(update::<Department>(s, &indiv, renamed).await.unwrap_err().status(), StatusCode::NOT_FOUND, "the body's own clientId does not help");
+        assert_eq!(delete::<Department>(s, &indiv, other.id).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(delete::<Designation>(s, &indiv, des.id).await.unwrap_err().status(), StatusCode::NOT_FOUND, "ZZRUI does not manage ZZRUL");
+        assert_eq!(reread::<Department>(s, other.id).await.unwrap().description, None, "the row is untouched");
+        // Upward too: ZZRUM's caller cannot reach ZZRUL's rows.
+        let mu = fx.user(m, "mu").await;
+        let below = fx.as_user(&mu, "ZZRUM", auth);
+        assert_eq!(read::<Designation>(s, &below, des.id).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        // ZZRUL's plain member sees ZZRUM's row (a client below) but is no manager of it: refused.
+        assert_eq!(read::<Department>(s, &own, other.id).await.unwrap().id, other.id);
+        assert_eq!(patch::<Department>(s, &own, other.id, f).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(delete::<Department>(s, &own, other.id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        // An Owner of ZZRUL manages ZZRUM's rows; SYSTEM every row.
+        let mut owner = own.clone();
+        owner.user.string_authorities.as_mut().unwrap().push("Authorities.ROLE_Owner".into());
+        assert_eq!(patch::<Department>(s, &owner, other.id, f).await.unwrap().description.as_deref(), Some("x"));
+        assert_eq!(patch::<Department>(s, &sys(), other.id, json!({"description": "y"}).as_object().unwrap()).await.unwrap().description.as_deref(), Some("y"));
+        // The client's own caller edits its own rows as before.
+        assert_eq!(patch::<Designation>(s, &own, des.id, f).await.unwrap().description.as_deref(), Some("x"));
+        assert_eq!(patch::<Department>(s, &own, NONE, f).await.unwrap_err().status(), StatusCode::FORBIDDEN);
         // The list without a condition, and the page with the next designation filled in.
         let page = Pageable::from_params(&Params::default());
         let (_, total) = list::<Designation>(s, &sys(), &page, None).await.unwrap();

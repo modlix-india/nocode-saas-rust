@@ -195,6 +195,17 @@ async fn may_access(s: &AdminState, ca: &ContextAuth, client_id: Option<u64>) ->
     s.caller_manages_client(ca, client_id.unwrap_or(0)).await
 }
 
+/// X18: a URL may serve an app only for a client that can read it (the owner or an access row),
+/// or an `ANY` app whose owner manages that client. A URL without an app code is not bound to one.
+async fn client_may_use_app(s: &AdminState, client_id: u64, app_code: Option<&str>) -> AuthResult<bool> {
+    let Some(code) = app_code.filter(|c| !c.trim().is_empty()) else { return Ok(true) };
+    let Some(app) = s.dir().app_by_code(code).await? else { return Ok(false) };
+    let Some(client) = s.dir().client(client_id).await? else { return Ok(false) };
+    let reads = s.dir().has_read_access(code, Some(client.code())).await?;
+    let any_above = !reads && app.app_access_type.as_deref() == Some("ANY") && s.is_client_being_managed_by(app.client_id, client_id).await?;
+    Ok(super::guard::may_bind_url_app(true, reads, any_above))
+}
+
 /// `ClientUrlService.read(id)`: the DAO's 404, then the service's 404 for a URL not reachable.
 pub async fn read(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<Row> {
     let r = entity::read_by_id(&s.db, &CLIENT_URL, id).await?;
@@ -217,6 +228,10 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthRe
     }
     if client_id.is_none() {
         entity.insert("clientId".into(), Value::from(ca.user.client_id()));
+    }
+    let target = entity::u64_of(&entity, "clientId").unwrap_or(0);
+    if !client_may_use_app(s, target, entity::str_of(&entity, "appCode")).await? {
+        return Err(err(StatusCode::FORBIDDEN, super::common::FORBIDDEN_CREATE, &["Client URL"]));
     }
     entity.insert("createdBy".into(), Value::from(ca.user.id()));
     let id = entity::insert(&s.db, &CLIENT_URL, &entity).await?;

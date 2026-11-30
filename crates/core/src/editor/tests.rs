@@ -1975,3 +1975,31 @@ async fn only_a_builder_may_run_any_function_in_a_step() {
     let builder_cat = e.call("GET", "/api/core/automations/catalog?appCode=testapp&functions=all", "").await.text();
     assert!(builder_cat.contains("Ns.inner") && builder_cat.contains("\"offered\" : false"), "{builder_cat}");
 }
+
+/// XCLIENT-AUDIT F6: the automation test route checks the steps as a save would: a tenant's
+/// admin (no Function_UPDATE) may run only the functions the app offers to automations, never
+/// `CoreServices.Storage.*` or an app's internal function; a builder may run any.
+#[tokio::test]
+async fn a_test_automation_runs_only_offered_functions() {
+    let e = env();
+    e.call("POST", "/api/core/functions", r#"{"appCode":"testapp","clientCode":"SYSTEM","definition":{"namespace":"Ns","name":"send"},"automation":{"title":"Send"}}"#).await;
+    e.call("POST", "/api/core/functions", r#"{"appCode":"testapp","clientCode":"SYSTEM","definition":{"namespace":"Ns","name":"internal"}}"#).await;
+    let store = Store::with_parts(e.mem.clone(), e.dir.clone(), &e.cache).unwrap();
+    let doc = |action: &str| match parse(format!(r#"{{"appCode":"testapp","nodes":{{"a":{{"type":"ACTION","action":"{action}","title":"Step"}}}}}}"#).as_bytes()).unwrap() {
+        JValue::Object(m) => m,
+        _ => panic!(),
+    };
+    let admin = auth_for("FIN", &["Authorities.Automation_UPDATE".to_string()]);
+    let check = |ca: ContextAuthentication, action: &'static str| {
+        let store = store.clone();
+        async move { crate::automation::guard::check_steps_in_store(&store, &ca, &doc(action), "testapp", SYSTEM).await }
+    };
+    assert!(check(admin.clone(), "Ns.send").await.is_ok());
+    for refused in ["Ns.internal", "CoreServices.Storage.ReadPage", "CoreServices.Storage.DeleteByFilter"] {
+        let err = check(admin.clone(), refused).await.unwrap_err();
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST, "{refused}");
+    }
+    let builder = auth_for("FIN", &["Authorities.Function_UPDATE".to_string()]);
+    assert!(check(builder, "Ns.internal").await.is_ok());
+}
+

@@ -119,6 +119,15 @@ impl<K: Kind> OverridableService<K> {
         if !ca.authenticated {
             return Err(refused());
         }
+        // XCLIENT-AUDIT (2026-11-28): another client's list needs the type's own READ authority
+        // (`Page_READ`, `Function_READ`, ...), as a read by id does; a SYSTEM user holding only
+        // Logged_IN listed every client's names. The caller's own list is unchanged.
+        if client.is_some_and(|c| c != ca.client_code()) {
+            let authority = format!("Authorities.{}_READ", self.kind().access_check_name());
+            if !ca.has_authority(&authority) {
+                return Err(refused());
+            }
+        }
         let dir = self.commons().directory();
         let (allowed, cc) = match client {
             Some(c) if system_skips_read && ca.is_system_client() => (true, c.to_string()),

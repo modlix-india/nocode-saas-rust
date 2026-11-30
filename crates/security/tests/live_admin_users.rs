@@ -400,6 +400,8 @@ async fn sweep(l: &Live, clients: &[u64]) {
             .await
             .unwrap();
     if !overrides.is_empty() {
+        // A restriction a failed run left would keep the sweeper's profile from being assigned.
+        sqlx::query(&format!("DELETE FROM security_profile_client_restriction WHERE CLIENT_ID IN ({list})")).execute(&l.pool).await.unwrap();
         let tag = chrono::Utc::now().timestamp_millis() % 1_000_000_000;
         let arr = json!({"p1": {"roleId": 192}, "p2": {"roleId": 194}});
         let body = json!({"appId": 2, "clientId": clients[0], "name": format!("zz sweeper {tag}"), "arrangement": arr});
@@ -553,7 +555,8 @@ async fn scratch_lifecycle() {
     let up = l.ok("PUT", "/app/profiles", &s, Some(again)).await;
     assert_eq!((up["id"].as_u64(), up["description"].as_str()), (Some(p_id), Some("d2")));
     assert_eq!(l.ok("POST", &format!("/app/profiles/{p_id}/restrictClient/{m}"), &s, None).await, json!(true));
-    assert_eq!(l.status("POST", &format!("/app/profiles/{p_id}/restrictClient/{m}"), &s, None).await, StatusCode::INTERNAL_SERVER_ERROR);
+    // XCLIENT-AUDIT (2026-11-28): a repeat is a no-op (Java answered 500 "Duplicate entry").
+    assert_eq!(l.ok("POST", &format!("/app/profiles/{p_id}/restrictClient/{m}"), &s, None).await, json!(true));
     // A second profile of the client, for the client below it to override.
     let root_arr = json!({"g": {"name": "Group", "order": 0, "subArrangements": {"g1": {"roleId": 80}, "g2": {"roleId": 70}}}, "r": {"roleId": 192, "order": 1}});
     let root = l.ok("POST", "/app/profiles", &s, Some(json!({"appId": 2, "clientId": c, "name": format!("zz root {run}"), "title": "Root", "arrangement": root_arr}))).await;
@@ -588,9 +591,11 @@ async fn scratch_lifecycle() {
     let cleared = l.ok("DELETE", &format!("/users/{u2_id}/reportingManager"), &s, None).await;
     assert!(cleared.get("reportingTo").is_none(), "{cleared}");
     l.ok("PUT", &format!("/users/{u2_id}/reportingManager/{u1_id}"), &s, None).await;
-    // A role of the scratch client is not the SYSTEM caller's to hand out (its app check
-    // reads the client id as the app id), but an owner of the client can.
-    assert_eq!(l.status("GET", &format!("/users/{u1_id}/assignRole/{ra_id}"), &s, None).await, StatusCode::FORBIDDEN);
+    // XCLIENT-AUDIT X19 (2026-11-28): Java's app check read the client id as the app id, so SYSTEM
+    // could not hand out a role of the scratch client to its own user; the role's own app and the
+    // user's client decide now, so it can (and an owner of the client still can, below).
+    assert_eq!(l.ok("GET", &format!("/users/{u1_id}/assignRole/{ra_id}"), &s, None).await, json!(true));
+    assert_eq!(l.ok("GET", &format!("/users/{u1_id}/removeRole/{ra_id}"), &s, None).await, json!(true));
     assert_eq!(l.ok("GET", &format!("/users/{u1_id}/assignProfile/{p_id}"), &s, None).await, json!(true));
     let assigned = l.ok("GET", &format!("/users/{u1_id}/app/2/assignedProfiles"), &s, None).await;
     assert_eq!(assigned[0]["id"], p_id);
@@ -640,8 +645,9 @@ async fn scratch_lifecycle() {
     // is ZZRUL's Owner), not by a user of the client below, though both hold User READ (U7 in
     // DIFFERENCES.md; Java answers both).
     assert_eq!(l.ok("GET", &format!("/users/{u4_id}"), &h1, None).await["id"], u4_id);
-    let r = l.refused("GET", &format!("/users/{u1_id}"), &h4, None).await;
-    assert_eq!(r, (StatusCode::NOT_FOUND, format!("User with id {u1_id} not found")));
+    // U7 (accounts.rs `may_read_user_of`): the direct managing client's user is read too (ZZRUL
+    // sits right under SYSTEM); a sibling's stays not found (the lib test covers that).
+    assert_eq!(l.ok("GET", &format!("/users/{u1_id}"), &h4, None).await["id"], u1_id);
 
     // ---- client managers (ClientManagerServiceTest) ----
     assert_eq!(l.status("POST", &format!("/client-managers/{u2_id}/{c}"), &s, None).await, StatusCode::BAD_REQUEST, "of their own client");

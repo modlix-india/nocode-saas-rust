@@ -220,6 +220,25 @@ async fn registration_objects_as_system_and_owner() {
     );
     let fa = create(&s, &own, reg("fileAccess"), &mine_code, reg_body(json!({"resourceType": "STATIC", "accessName": "zz", "path": "/zz"}))).await.unwrap();
     let orole = create(&s, &own, reg("userRole"), &mine_code, reg_body(json!({"roleId": 1}))).await.unwrap();
+    // X11 attacks: another app's role, and a platform role the owner's client cannot hold.
+    let fin = own.user.client_id();
+    let other_app_role: Option<u64> = sqlx::query_scalar(&format!("SELECT ID FROM security_v2_role WHERE APP_ID IS NOT NULL AND APP_ID <> {} LIMIT 1", id_of(&mine)))
+        .fetch_optional(&s.db.pool)
+        .await
+        .unwrap();
+    if let Some(r) = other_app_role {
+        assert_eq!(status(create(&s, &own, reg("userRole"), &mine_code, reg_body(json!({"roleId": r}))).await), StatusCode::FORBIDDEN, "role {r} of another app");
+    }
+    let line = s.client_hierarchy_ids(fin).await.unwrap();
+    let candidates: Vec<u64> = sqlx::query_scalar("SELECT ID FROM security_v2_role WHERE APP_ID IS NULL ORDER BY ID").fetch_all(&s.db.pool).await.unwrap();
+    for r in candidates {
+        let owner_id: u64 = sqlx::query_scalar("SELECT CLIENT_ID FROM security_v2_role WHERE ID = ?").bind(r).fetch_one(&s.db.pool).await.unwrap();
+        if s.is_client_being_managed_by(fin, owner_id).await.unwrap() || s.db.roles_in_visible_profiles(&[r], fin, &line).await.unwrap() {
+            continue;
+        }
+        assert_eq!(status(create(&s, &own, reg("userRole"), &mine_code, reg_body(json!({"roleId": r}))).await), StatusCode::FORBIDDEN, "platform role {r} it cannot hold");
+        break;
+    }
     assert!(page(&s, &own, reg("fileAccess"), &mine_code, &reg_query(None, None, 0, 5)).await.unwrap().is_some());
     assert_eq!(delete_object(&s, &own, reg("fileAccess"), id(&fa)).await.unwrap(), Some(true));
     assert_eq!(delete_object(&s, &own, reg("userRole"), id(&orole)).await.unwrap(), Some(true));
@@ -305,7 +324,7 @@ async fn social_sign_up_and_more_registrations() {
 
     // Integrations, evoked with where to go back to.
     for p in ["GOOGLE", "META", "APPLE"] {
-        super::integrations::create(&s, row(json!({"appId": app_id, "clientId": 1, "platform": p, "intgId": "cid", "intgSecret": "zz", "loginUri": "l", "signupUri": "u"}))).await.unwrap();
+        super::integrations::create(&s, &sys, row(json!({"appId": app_id, "clientId": 1, "platform": p, "intgId": "cid", "intgSecret": "zz", "loginUri": "l", "signupUri": "u"}))).await.unwrap();
     }
     let state_for = |p: &str, redirect: Option<&str>| {
         let mut q = format!("platform={p}&appCode={code}&clientCode=SYSTEM");
@@ -518,4 +537,53 @@ async fn clients_urls_and_activities_beyond_system() {
     assert_eq!(super::register::request_url_prefix(&proxied), "https://zz.example.test");
 
     remove_app(&s, &sys, id_of(&app)).await;
+}
+
+/// XCLIENT-AUDIT 2026-11-28: an Owner of FIN signed in on the SYSTEM host (its URL client, and so
+/// `loggedInFromClientId`, is SYSTEM) against a SYSTEM app; and the legitimate SYSTEM flows.
+#[tokio::test]
+async fn cross_client_attacks_from_a_system_host() {
+    use super::policies::{self, PolicyType};
+    let Some(s) = state().await else { return };
+    remove_leftovers(&s, "zzrustxcl").await;
+    let sys = system(&s).await;
+    let own = owner(&s).await;
+    let fin = own.user.client_id();
+    let via_system = ctx(&s, Some(110), "SYSTEM", Some("appbuilder")).await;
+    let app = scratch_app(&s, &sys, json!({"appName": "ZZ Xcl", "appCode": scratch_code("zzrustxcl"), "appAccessType": "ANY", "appUsageType": "B2B"})).await;
+    let app_id = id_of(&app);
+
+    // X17: the app by id is hidden from FIN; SYSTEM reads it.
+    assert_eq!(status(apps::read_visible(&s, &via_system, app_id).await), StatusCode::NOT_FOUND);
+    assert!(apps::read_visible(&s, &sys, app_id).await.is_ok());
+    // X6: no self grant on SYSTEM's ANY app, with or without edit.
+    assert_eq!(status(apps::add_client_access(&s, &via_system, app_id, Some(fin), true).await), StatusCode::FORBIDDEN);
+    assert_eq!(status(apps::add_client_access(&s, &via_system, app_id, Some(fin), false).await), StatusCode::FORBIDDEN);
+    // X4b: a policy row of SYSTEM's, on SYSTEM's app, is neither readable nor writable by FIN.
+    let p = policies::create(&s, &sys, PolicyType::Pin, row(json!({"appId": app_id, "clientId": 1, "length": 4}))).await.unwrap();
+    let pid = id_of(&p);
+    assert_eq!(status(policies::read_visible(&s, &via_system, PolicyType::Pin, pid).await), StatusCode::NOT_FOUND);
+    assert_eq!(status(policies::delete(&s, &via_system, PolicyType::Pin, pid).await), StatusCode::NOT_FOUND);
+    assert_eq!(status(policies::patch(&s, &via_system, PolicyType::Pin, pid, &serde_json::Map::new()).await), StatusCode::NOT_FOUND);
+    // Its own row on an app it only reads: refused (was allowed through loggedInFrom = SYSTEM).
+    assert_eq!(status(policies::create(&s, &via_system, PolicyType::Pin, row(json!({"appId": app_id, "length": 4}))).await), StatusCode::FORBIDDEN);
+    assert!(policies::read_visible(&s, &sys, PolicyType::Pin, pid).await.is_ok());
+    // X12: SYSTEM's integration is hidden from FIN; replies never carry the secret.
+    let intg = super::integrations::create(&s, &sys, row(json!({"appId": app_id, "clientId": 1, "platform": "GOOGLE", "intgId": "cid", "intgSecret": "zzsecret", "loginUri": "l", "signupUri": "u"}))).await.unwrap();
+    let iid = id_of(&intg);
+    assert_eq!(status(super::integrations::read_visible(&s, &via_system, iid).await), StatusCode::NOT_FOUND);
+    assert_eq!(status(super::integrations::delete(&s, &via_system, iid).await), StatusCode::NOT_FOUND);
+    assert_eq!(super::integrations::masked_json(&super::integrations::read_visible(&s, &sys, iid).await.unwrap())["intgSecret"], super::integrations::SECRET_MASK);
+    // X12b: FIN cannot make one for SYSTEM, nor for itself on an app it cannot write.
+    let body = |c: u64| row(json!({"appId": app_id, "clientId": c, "platform": "META", "intgId": "x", "intgSecret": "y", "loginUri": "l", "signupUri": "u"}));
+    assert_eq!(status(super::integrations::create(&s, &via_system, body(1)).await), StatusCode::FORBIDDEN);
+    assert_eq!(status(super::integrations::create(&s, &via_system, body(fin)).await), StatusCode::FORBIDDEN);
+    // X4: the delete of everything, forced, from the SYSTEM host: hidden.
+    assert_eq!(status(apps::delete_everything(&s, &via_system, app_id, true).await), StatusCode::NOT_FOUND);
+    // X13: FIN cannot deactivate itself.
+    assert_eq!(status(super::client_admin::set_active(&s, &own, None, false).await), StatusCode::FORBIDDEN);
+    // Legit: SYSTEM grants FIN read access, then removes everything.
+    assert!(apps::add_client_access(&s, &sys, app_id, Some(fin), false).await.unwrap());
+    assert!(apps::read_visible(&s, &own, app_id).await.is_ok(), "an access row makes the app visible");
+    remove_app(&s, &sys, app_id).await;
 }

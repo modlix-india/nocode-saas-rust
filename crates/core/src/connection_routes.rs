@@ -2,8 +2,9 @@
 //! and the internal reads the other services make), over `crates/connections`' controller
 //! functions.
 //!
-//! `oauth/evoke`, `oauth/callback` and `internal/**` are open (`CoreConfiguration`);
-//! `oauth/revoke` and `oauth/status` need a signed-in caller (a bare 401 otherwise).
+//! `oauth/callback` and `internal/**` are open (`CoreConfiguration`); `oauth/evoke`,
+//! `oauth/revoke` and `oauth/status` need a signed-in caller (a bare 401 otherwise). Java left
+//! `oauth/evoke` open, which let anyone replace a business's OAuth token (XCLIENT-AUDIT F3).
 
 use axum::extract::{Path, RawQuery, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -82,9 +83,9 @@ where
     context::with_request(ctx, f()).await
 }
 
-/// `POST /oauth/evoke?connectionName=`: the consent URL as text, or nothing.
+/// `POST /oauth/evoke?connectionName=`: the consent URL as text, or nothing. Signed in only.
 async fn evoke(State(st): State<AppState>, RawQuery(q): RawQuery, h: HeaderMap) -> Response {
-    let r = in_request(&st.clone(), &h.clone(), false, || async move {
+    let r = in_request(&st.clone(), &h.clone(), true, || async move {
         let name = required(&params(q.as_deref()), "connectionName")?;
         let host = header_value(&h, "x-forwarded-host");
         let i = &st.inner().integrations;

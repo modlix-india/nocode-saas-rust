@@ -99,24 +99,64 @@ fn fin() -> Arc<context::RequestContext> {
 // ---------------------------------------------------------------- AppDataServiceClientCodeTest
 
 async fn client_code_of(cc: Option<&str>, ctx: Arc<context::RequestContext>) -> CoreResult<String> {
-    let f = fixture(vec![]).await;
-    as_caller(ctx, async { f.svc.client_code(cc).await }).await
+    client_code_in("leadzumptwo", cc, ctx).await
 }
 
+async fn client_code_in(app: &str, cc: Option<&str>, ctx: Arc<context::RequestContext>) -> CoreResult<String> {
+    let f = fixture(vec![]).await;
+    as_caller(ctx, async { f.svc.client_code(cc, app).await }).await
+}
+
+/// Inside a stored definition of `app` (owned by `owner`).
+async fn in_definition<F: std::future::Future>(app: &str, owner: &str, f: F) -> F::Output {
+    context::with_run(RunScope { owner_app_code: Some(app.into()), owner_client_code: Some(owner.into()) }, f).await
+}
+
+/// XCLIENT-AUDIT F2: a data route (or a direct `CoreServices.Storage.*` call) naming the client
+/// that manages the caller is refused; Java let it through.
 #[tokio::test]
-async fn a_partner_user_may_name_its_managing_client() {
-    assert_eq!(client_code_of(Some("FIN"), caller("BP1", true, &[], "")).await.unwrap(), "FIN");
+async fn a_partner_user_naming_its_managing_client_is_refused_outside_a_definition() {
+    let e = client_code_of(Some("FIN"), caller("BP1", true, &[], "")).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::FORBIDDEN);
+    assert_eq!(e.text(), "FIN is not a client you can act for.");
+    // SYSTEM above everyone: refused the same way.
+    let e = client_code_of(Some("SYSTEM"), caller("BP1", true, &["Authorities.Logged_IN"], "leadzumptwo")).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::FORBIDDEN);
+}
+
+/// Legit: a customer's page reads its business's rows through the app's own server functions
+/// (cxzump `ctx.dataClientCode`, leadzumptwo intake writing SYSTEM's routing rows).
+#[tokio::test]
+async fn a_definition_of_the_app_may_reach_the_client_above_the_caller() {
+    let f = fixture(vec![]).await;
+    let got = as_caller(caller("BP1", true, &[], ""), in_definition("leadzumptwo", "SYSTEM", f.svc.client_code(Some("FIN"), "leadzumptwo"))).await;
+    assert_eq!(got.unwrap(), "FIN");
+    let got = as_caller(caller("BP1", true, &[], ""), in_definition("leadzumptwo", "SYSTEM", f.svc.client_code(Some("SYSTEM"), "leadzumptwo"))).await;
+    assert_eq!(got.unwrap(), "SYSTEM");
+    // A definition of another app (one the caller wrote in its own app) may not.
+    let e = as_caller(caller("BP1", true, &[], ""), in_definition("bpapp", "BP1", f.svc.client_code(Some("FIN"), "leadzumptwo"))).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::FORBIDDEN);
+    // Nor a sideways client, even inside the app's definition.
+    let e = as_caller(caller("BP1", true, &[], ""), in_definition("leadzumptwo", "SYSTEM", f.svc.client_code(Some("FINSUB"), "leadzumptwo"))).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::FORBIDDEN);
 }
 
 #[tokio::test]
 async fn a_managing_client_may_name_a_client_it_manages() {
     assert_eq!(client_code_of(Some("BP1"), caller("FIN", true, &[], "")).await.unwrap(), "BP1");
+    // Only for an app its client may use: read access, or the app its token was issued for.
+    let e = client_code_in("noapp", Some("BP1"), caller("FIN", true, &[], "")).await.unwrap_err();
+    assert_eq!(e.status(), StatusCode::FORBIDDEN);
+    assert_eq!(client_code_in("noapp", Some("BP1"), caller("FIN", true, &[], "noapp")).await.unwrap(), "BP1");
+    assert_eq!(client_code_in("shared", Some("BP1"), caller("FIN", true, &[], "")).await.unwrap(), "BP1");
 }
 
 #[tokio::test]
 async fn no_client_code_is_the_callers_own() {
     assert_eq!(client_code_of(Some(""), caller("BP1", true, &[], "")).await.unwrap(), "BP1");
     assert_eq!(client_code_of(None, caller("BP1", true, &[], "")).await.unwrap(), "BP1");
+    // Its own client named: no app access is asked (a customer client has no access row).
+    assert_eq!(client_code_in("noapp", Some("BP1"), caller("BP1", true, &[], "")).await.unwrap(), "BP1");
 }
 
 #[tokio::test]
@@ -149,11 +189,31 @@ fn visitor(url_client: &str, authorities: &[&str]) -> Arc<context::RequestContex
     )
 }
 
+/// An event or webhook run of `client` (its anonymous user, `client` also the url's client).
+fn run_of(client: &str, runner: &str) -> Arc<context::RequestContext> {
+    request(
+        auth(
+            json!({"user": {"id": 0, "stringAuthorities": [crate::events::ANONYMOUS_AUTHORITY, runner]}, "authenticated": false, "clientCode": client}),
+            Some(client),
+            Some("leadzumptwo"),
+        ),
+        false,
+        None,
+    )
+}
+
 async fn picked(mode: AnonymousMode, cc: &str, ctx: Arc<context::RequestContext>) -> CoreResult<String> {
     let base = security_stub(MANAGES, &["leadzumptwo"]).await;
     let svc = policy(MemoryCatalog::with(vec![]), Arc::new(MemoryEngine::default()), &base, Arc::new(RecordingEvents::default()))
         .with_anonymous_client_pick(mode);
-    as_caller(ctx, async { svc.client_code(Some(cc)).await }).await
+    as_caller(ctx, async { svc.client_code(Some(cc), "leadzumptwo").await }).await
+}
+
+async fn picked_in_definition(mode: AnonymousMode, cc: &str, ctx: Arc<context::RequestContext>) -> CoreResult<String> {
+    let base = security_stub(MANAGES, &["leadzumptwo"]).await;
+    let svc = policy(MemoryCatalog::with(vec![]), Arc::new(MemoryEngine::default()), &base, Arc::new(RecordingEvents::default()))
+        .with_anonymous_client_pick(mode);
+    as_caller(ctx, in_definition("leadzumptwo", "SYSTEM", svc.client_code(Some(cc), "leadzumptwo"))).await
 }
 
 #[tokio::test]
@@ -172,11 +232,25 @@ async fn enforce_lets_a_visitor_name_its_site_or_a_client_above_it() {
     assert_eq!(picked(AnonymousMode::Enforce, "SYSTEM", visitor("BP1", &[])).await.unwrap(), "SYSTEM");
 }
 
+/// XCLIENT-AUDIT F6: event and webhook runs act for their run's client and the clients it
+/// manages; a client above it only from inside a definition of the app; never sideways. In
+/// every mode but `off`.
 #[tokio::test]
-async fn event_and_webhook_runs_name_any_client() {
+async fn event_and_webhook_runs_name_only_their_client_and_below() {
     for runner in [crate::events::EVENT_RUNNER_AUTHORITY, crate::events::WEBHOOK_AUTHORITY] {
-        let ctx = visitor("SYSTEM", &[crate::events::ANONYMOUS_AUTHORITY, runner]);
-        assert_eq!(picked(AnonymousMode::Enforce, "BP1", ctx).await.unwrap(), "BP1", "{runner}");
+        for mode in [AnonymousMode::Report, AnonymousMode::Enforce] {
+            // SYSTEM's runs (scheduled jobs, provider webhooks) name any tenant.
+            assert_eq!(picked(mode, "BP1", run_of("SYSTEM", runner)).await.unwrap(), "BP1", "{runner}");
+            assert_eq!(picked(mode, "BP1", run_of("FIN", runner)).await.unwrap(), "BP1", "{runner}");
+            assert_eq!(picked(mode, "FIN", run_of("FIN", runner)).await.unwrap(), "FIN", "{runner}");
+            // Sideways: refused.
+            assert_eq!(picked(mode, "FINSUB", run_of("BP1", runner)).await.unwrap_err().status(), StatusCode::FORBIDDEN, "{runner}");
+            // Upward: refused for a step that is not the app's definition (a test automation's
+            // direct Storage step), allowed inside one (the intake writing SYSTEM's rows).
+            assert_eq!(picked(mode, "SYSTEM", run_of("FIN", runner)).await.unwrap_err().status(), StatusCode::FORBIDDEN, "{runner}");
+            assert_eq!(picked_in_definition(mode, "SYSTEM", run_of("FIN", runner)).await.unwrap(), "SYSTEM", "{runner}");
+            assert_eq!(picked_in_definition(mode, "FIN", run_of("BP1", runner)).await.unwrap(), "FIN", "{runner}");
+        }
     }
 }
 
@@ -184,6 +258,116 @@ async fn event_and_webhook_runs_name_any_client() {
 async fn report_and_off_never_refuse() {
     assert_eq!(picked(AnonymousMode::Report, "BP1", visitor("FINSUB", &[])).await.unwrap(), "BP1");
     assert_eq!(picked(AnonymousMode::Off, "BP1", visitor("FINSUB", &[])).await.unwrap(), "BP1");
+    assert_eq!(picked(AnonymousMode::Off, "FINSUB", run_of("BP1", crate::events::EVENT_RUNNER_AUTHORITY)).await.unwrap(), "FINSUB");
+}
+
+/// The dynamic run of 2026-11-28: a plain Logged_IN user of any client sent `appCode` of a
+/// SYSTEM app and `clientCode: SYSTEM` and read, changed and wiped SYSTEM's rows. Every data
+/// operation is refused now; the same user on its own client still works.
+#[tokio::test]
+async fn a_signed_in_user_cannot_reach_system_rows_by_the_header() {
+    let open = st(json!({"name": "open", "appCode": "leadzumptwo", "clientCode": "SYSTEM"}));
+    let f = fixture(vec![open]).await;
+    f.engine.insert("open", "1", doc(json!({"v": "system row"})));
+    for who in ["FIN", "BP1"] {
+        as_caller(caller(who, true, &["Authorities.Logged_IN"], "otherapp"), async {
+            let sys = Some("SYSTEM");
+            let app = Some("leadzumptwo");
+            let forbidden = |r: CoreResult<_>| assert_eq!(r.map(|_| ()).unwrap_err().status(), StatusCode::FORBIDDEN);
+            forbidden(f.svc.read(app, sys, "open", "1", None, None).await.map(|_| ()));
+            forbidden(f.svc.read_page(app, sys, "open", &Query::default()).await.map(|_| ()));
+            forbidden(f.svc.update(app, sys, "open", DataObject::of(doc(json!({"_id": "1", "v": "x"}))), false, None, None).await.map(|_| ()));
+            forbidden(f.svc.delete(app, sys, "open", "1", None).await.map(|_| ()));
+            forbidden(f.svc.delete_by_filter(app, sys, "open", &Query::default(), None, None).await.map(|_| ()));
+            forbidden(f.svc.clear_all_rows(app, sys, "open", None).await.map(|_| ()));
+            forbidden(f.svc.delete_storage(app, sys, "open").await.map(|_| ()));
+            forbidden(f.svc.template_storage("leadzumptwo", "SYSTEM", "open").await.map(|_| ()));
+            // Its own client: fine.
+            assert!(f.svc.read(app, Some(who), "open", "1", None, None).await.is_ok());
+        })
+        .await;
+    }
+    assert_eq!(f.engine.count("open"), 1);
+}
+
+/// XCLIENT-AUDIT F4: an app level storage's table follows the url client; a signed-in caller
+/// must be related to it.
+#[tokio::test]
+async fn app_level_rows_need_a_url_client_related_to_the_caller() {
+    let shared = st(json!({"name": "shared", "appCode": "leadzumptwo", "clientCode": "SYSTEM", "isAppLevel": true}));
+    let f = fixture(vec![shared]).await;
+    f.engine.insert("shared", "1", doc(json!({"v": "row"})));
+    let on = |client: &str, url: &str, verified: &str| {
+        request(
+            auth(
+                json!({"user": {"id": 110, "clientId": 28, "stringAuthorities": ["Authorities.Logged_IN"]},
+                       "authenticated": true, "clientCode": client, "verifiedAppCode": verified}),
+                Some(url),
+                Some("leadzumptwo"),
+            ),
+            false,
+            None,
+        )
+    };
+    let read = |ctx| as_caller(ctx, f.svc.read(None, None, "shared", "1", None, None));
+    // Its own host, or a client it manages.
+    assert!(read(on("FIN", "FIN", "")).await.is_ok());
+    assert!(read(on("FIN", "BP1", "")).await.is_ok());
+    // Sideways (another tenant's host named in the header): refused.
+    assert_eq!(read(on("BP1", "FINSUB", "leadzumptwo")).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    // Above it: reading when its client may use the app; refused without app access.
+    assert!(read(on("BP1", "FIN", "leadzumptwo")).await.is_ok());
+    assert_eq!(read(on("NOACCESS", "SYSTEM", "otherapp")).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    // Writing above it: only from inside a definition of the app.
+    let write = || f.svc.update(None, None, "shared", DataObject::of(doc(json!({"_id": "1", "v": "x"}))), false, None, None);
+    assert_eq!(as_caller(on("BP1", "FIN", "leadzumptwo"), write()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    assert!(as_caller(on("BP1", "FIN", "leadzumptwo"), in_definition("leadzumptwo", "SYSTEM", write())).await.is_ok());
+}
+
+/// XCLIENT-AUDIT F5, F11: dropping a storage needs write access as well as deleteAuth; write
+/// access stands in for deleteAuth on clearing rows only on the caller's own client or below.
+#[tokio::test]
+async fn dropping_and_clearing_a_storage() {
+    let locked = st(json!({"name": "locked", "appCode": "leadzumptwo", "clientCode": "SYSTEM", "deleteAuth": "Authorities.Nobody"}));
+    let open = st(json!({"name": "open", "appCode": "noapp", "clientCode": "SYSTEM", "deleteAuth": "Authorities.Logged_IN"}));
+    let f = fixture(vec![locked, open]).await;
+    as_caller(fin(), async {
+        // deleteAuth alone (no write access to `noapp`): rows may go one by one, the table may not.
+        let e = f.svc.delete_storage(Some("noapp"), None, "open").await.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+        // A builder of leadzumptwo clears its own rows whatever the deleteAuth.
+        assert!(f.svc.clear_all_rows(None, None, "locked", Some(true)).await.is_ok());
+        assert!(f.svc.clear_all_rows(None, Some("BP1"), "locked", Some(true)).await.is_ok());
+        // Upward (from a definition of the app) write access no longer stands in.
+        let e = in_definition("leadzumptwo", "SYSTEM", f.svc.clear_all_rows(None, Some("SYSTEM"), "locked", Some(true))).await.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+        let e = in_definition("leadzumptwo", "SYSTEM", f.svc.delete_storage(None, Some("SYSTEM"), "locked")).await.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+    })
+    .await;
+}
+
+/// XCLIENT-AUDIT F12: a client with write access that does not own the app sees and repairs
+/// only its own and its managed clients' schemas; the owner and SYSTEM every tenant.
+#[tokio::test]
+async fn drift_is_scoped_for_a_writer_that_is_not_the_owner() {
+    let f = fixture(vec![plain("empty"), st(json!({"name": "e2", "appCode": "appa", "clientCode": "FIN"}))]).await;
+    *f.catalog.connection.lock() =
+        Some(Connection { id: "c".into(), connection_sub_type: Some(ConnectionSubType::MySql), ..Default::default() });
+    let dbs = |r: Vec<appdata::mysql::drift::Report>| r.into_iter().map(|r| r.db).collect::<Vec<_>>();
+    as_caller(fin(), async {
+        // leadzumptwo is SYSTEM's: FIN writes it but sees only FIN and BP1.
+        assert_eq!(dbs(f.svc.drift(None, None, "empty").await.unwrap()), ["FIN_leadzumptwo", "BP1_leadzumptwo"]);
+        let repaired = f.svc.repair_drift(None, None, "empty", true).await.unwrap();
+        assert_eq!(repaired.iter().map(|r| r.db.as_str()).collect::<Vec<_>>(), ["FIN_leadzumptwo", "BP1_leadzumptwo"]);
+        // appa is FIN's own: every tenant.
+        assert_eq!(dbs(f.svc.drift(Some("appa"), None, "e2").await.unwrap()).len(), 4);
+    })
+    .await;
+    as_caller(caller("SYSTEM", true, &[], ""), async {
+        assert_eq!(dbs(f.svc.drift(None, None, "empty").await.unwrap()).len(), 4);
+    })
+    .await;
 }
 
 // ---------------------------------------------------------------- AppDataServiceEventTenantTest
@@ -394,7 +578,7 @@ async fn only_thru_kirun_storages() {
     })
     .await;
     // Inside a KIRun run, and for a builder session, it is reachable.
-    as_caller(fin(), context::with_run(RunScope { owner_app_code: None }, async {
+    as_caller(fin(), context::with_run(RunScope { owner_app_code: None, ..Default::default() }, async {
         assert!(f.svc.read(None, None, "k", "1", None, None).await.is_ok());
     }))
     .await;
@@ -667,9 +851,10 @@ async fn builder_operations() {
         assert_eq!(seen.iter().map(|t| t.client_code.as_str()).collect::<Vec<_>>(), ["FIN", "BP1"]);
         assert_eq!(seen[0].attempt, 3);
         assert!(f.svc.migration_status(None, None, "nope").await.unwrap().is_none());
-        assert!(f.svc.drift(None, None, "empty").await.unwrap().is_empty());
+        // FIN writes leadzumptwo (SYSTEM's): its own and BP1's schemas only (F12).
+        assert_eq!(f.svc.drift(None, None, "empty").await.unwrap().len(), 2);
         assert!(f.svc.drift(None, None, "nope").await.unwrap().is_empty());
-        assert!(f.svc.repair_drift(None, None, "empty", true).await.unwrap().is_empty());
+        assert_eq!(f.svc.repair_drift(None, None, "empty", true).await.unwrap().len(), 2);
         assert!(f.svc.repair_drift(None, None, "nope", false).await.unwrap().is_empty());
         let e = f.svc.drift(Some("other"), None, "empty").await.unwrap_err();
         assert_eq!((e.text().as_str(), code(&e).as_str()), ("Unable to update data in storage other", "CORE.STORAGE_BUILDER_ONLY"));
@@ -678,10 +863,13 @@ async fn builder_operations() {
         *f.catalog.connection.lock() =
             Some(Connection { id: "c".into(), connection_sub_type: Some(ConnectionSubType::Other("SMTP".into())), ..Default::default() });
         assert_eq!(f.svc.read(None, None, "empty", "1", None, None).await.unwrap_err().status(), StatusCode::INTERNAL_SERVER_ERROR);
-        assert!(f.svc.template_storage("leadzumptwo", "SYSTEM", "empty").await.is_err());
+        assert!(f.svc.template_storage("leadzumptwo", "FIN", "empty").await.is_err());
         *f.catalog.connection.lock() = None;
-        assert_eq!(f.svc.template_storage("leadzumptwo", "SYSTEM", "empty").await.unwrap().name, "empty");
-        assert_eq!(f.svc.template_storage("leadzumptwo", "SYSTEM", "nope").await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(f.svc.template_storage("leadzumptwo", "FIN", "empty").await.unwrap().name, "empty");
+        assert_eq!(f.svc.template_storage("leadzumptwo", "", "empty").await.unwrap().name, "empty");
+        assert_eq!(f.svc.template_storage("leadzumptwo", "FIN", "nope").await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        // F9: the client goes through the same check as every data route.
+        assert_eq!(f.svc.template_storage("leadzumptwo", "SYSTEM", "empty").await.unwrap_err().status(), StatusCode::FORBIDDEN);
     })
     .await;
 }
@@ -697,7 +885,7 @@ async fn surfaces_and_app_codes() {
         let e = f.svc.on_surface(Some("other"), Some(false), async { Ok(1) }).await.unwrap_err();
         assert_eq!(e.status(), StatusCode::FORBIDDEN);
         // A KIRun function's owner app is the default app.
-        let app = context::with_run(RunScope { owner_app_code: Some("owner".into()) }, async { AppDataService::app_code(None) }).await;
+        let app = context::with_run(RunScope { owner_app_code: Some("owner".into()), ..Default::default() }, async { AppDataService::app_code(None) }).await;
         assert_eq!(app, "owner");
         assert_eq!(AppDataService::app_code(Some(" ")), "leadzumptwo");
         assert_eq!(AppDataService::app_code(Some("given")), "given");

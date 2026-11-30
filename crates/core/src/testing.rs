@@ -706,6 +706,25 @@ mod doubles {
                     let app = p.iter().find(|(k, _)| k == "appCode").map(|(_, v)| v.clone()).unwrap_or_default();
                     writable.contains(&app.as_str()).to_string()
                 }),
+            )
+            // Read access: the writable apps, and `shared` (an app the clients only read); the
+            // client `NOACCESS` has none.
+            .route(
+                "/api/security/applications/internal/hasReadAccess",
+                get(move |RawQuery(q): RawQuery| async move {
+                    let p = crate::exec::parse_query(q.as_deref());
+                    let get = |k: &str| p.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
+                    let (app, client) = (get("appCode"), get("clientCode"));
+                    (client != "NOACCESS" && (writable.contains(&app.as_str()) || app == "shared")).to_string()
+                }),
+            )
+            // The owner of `appa` is FIN; every other app is SYSTEM's.
+            .route(
+                "/api/security/applications/internal/explicitInfo/{app}",
+                get(|axum::extract::Path(app): axum::extract::Path<String>| async move {
+                    let owner = if app == "appa" { "FIN" } else { "SYSTEM" };
+                    axum::Json(serde_json::json!({"appCode": app, "clientCode": owner, "appAccessType": "OWN"}))
+                }),
             );
         super::serve(router).await
     }
@@ -751,12 +770,33 @@ mod doubles {
                 })
                 .collect())
         }
-        async fn drift(&self, _: &Connection, _: &str, _: &Storage) -> AppDataResult<Vec<appdata::mysql::drift::Report>> {
-            Ok(Vec::new())
+        async fn tenant_clients(&self, _: &Connection, _: &str) -> AppDataResult<Vec<String>> {
+            Ok(["SYSTEM", "FIN", "BP1", "STRANGER"].iter().map(|c| c.to_string()).collect())
         }
-        async fn repair_drift(&self, _: &Connection, _: &str, _: &Storage, _: bool)
+        /// One clean report per tenant schema `only` allows, so a test sees the scope.
+        async fn drift(&self, _: &Connection, app: &str, s: &Storage, only: Option<&[String]>) -> AppDataResult<Vec<appdata::mysql::drift::Report>> {
+            Ok(["SYSTEM", "FIN", "BP1", "STRANGER"]
+                .iter()
+                .map(|c| format!("{c}_{app}"))
+                .filter(|db| appdata::mysql::service::tenant_in(only, db, app))
+                .map(|db| appdata::mysql::drift::Report {
+                    db,
+                    table: s.unique_name.clone(),
+                    table_exists: true,
+                    columns: Vec::new(),
+                    index_statements: Vec::new(),
+                    foreign_key_statements: Vec::new(),
+                })
+                .collect())
+        }
+        async fn repair_drift(&self, c: &Connection, app: &str, s: &Storage, _: bool, only: Option<&[String]>)
             -> AppDataResult<Vec<appdata::mysql::drift::DriftRepair>> {
-            Ok(Vec::new())
+            Ok(self
+                .drift(c, app, s, only)
+                .await?
+                .into_iter()
+                .map(|r| appdata::mysql::drift::DriftRepair { db: r.db, table_missing: false, applied: vec![], withheld: vec![], failed: vec![] })
+                .collect())
         }
     }
 }

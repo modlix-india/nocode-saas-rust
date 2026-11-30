@@ -72,8 +72,11 @@ pub trait MySqlAdmin: Send + Sync {
     /// How far each of these tenants got, with its client and newest issues.
     async fn migration_status_of(&self, conn: &Connection, app_code: &str, storage: &Storage, tenants: &[String])
         -> appdata::AppDataResult<Vec<TenantProgress>>;
-    async fn drift(&self, conn: &Connection, app_code: &str, storage: &Storage) -> appdata::AppDataResult<Vec<Report>>;
-    async fn repair_drift(&self, conn: &Connection, app_code: &str, storage: &Storage, approved: bool)
+    /// The clients that have a schema of the app on this server.
+    async fn tenant_clients(&self, conn: &Connection, app_code: &str) -> appdata::AppDataResult<Vec<String>>;
+    /// Drift of the tenants whose client is in `only` (every tenant when `None`).
+    async fn drift(&self, conn: &Connection, app_code: &str, storage: &Storage, only: Option<&[String]>) -> appdata::AppDataResult<Vec<Report>>;
+    async fn repair_drift(&self, conn: &Connection, app_code: &str, storage: &Storage, approved: bool, only: Option<&[String]>)
         -> appdata::AppDataResult<Vec<DriftRepair>>;
 }
 
@@ -86,12 +89,15 @@ impl MySqlAdmin for appdata::mysql::MySqlAppDataService {
         -> appdata::AppDataResult<Vec<TenantProgress>> {
         appdata::mysql::MySqlAppDataService::migration_status_of(self, Some(conn), app_code, storage, tenants).await
     }
-    async fn drift(&self, conn: &Connection, app_code: &str, storage: &Storage) -> appdata::AppDataResult<Vec<Report>> {
-        appdata::mysql::MySqlAppDataService::drift(self, Some(conn), app_code, storage).await
+    async fn tenant_clients(&self, conn: &Connection, app_code: &str) -> appdata::AppDataResult<Vec<String>> {
+        appdata::mysql::MySqlAppDataService::tenant_clients(self, Some(conn), app_code).await
     }
-    async fn repair_drift(&self, conn: &Connection, app_code: &str, storage: &Storage, approved: bool)
+    async fn drift(&self, conn: &Connection, app_code: &str, storage: &Storage, only: Option<&[String]>) -> appdata::AppDataResult<Vec<Report>> {
+        appdata::mysql::MySqlAppDataService::drift_among(self, Some(conn), app_code, storage, only).await
+    }
+    async fn repair_drift(&self, conn: &Connection, app_code: &str, storage: &Storage, approved: bool, only: Option<&[String]>)
         -> appdata::AppDataResult<Vec<DriftRepair>> {
-        appdata::mysql::MySqlAppDataService::repair_drift(self, Some(conn), app_code, storage, approved).await
+        appdata::mysql::MySqlAppDataService::repair_drift_among(self, Some(conn), app_code, storage, approved, only).await
     }
 }
 
@@ -158,8 +164,31 @@ impl Backend {
 struct Target {
     app: String,
     client: String,
+    /// How the caller reaches `client`.
+    reach: Reach,
     backend: Backend,
     storage: Option<Storage>,
+}
+
+/// How a caller reaches the client an operation acts on ([`AppDataService::client_reach`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reach {
+    /// The caller's own client.
+    Own,
+    /// A client the caller's client manages.
+    Managed,
+    /// A client that manages the caller's (only from inside a stored definition of the app).
+    Upward,
+    /// A caller who is not signed in.
+    Anonymous,
+}
+
+impl Reach {
+    /// The caller's own client or one it manages: builder rights (write access to the app)
+    /// may stand in for a storage's own gate only there (XCLIENT-AUDIT F5, F11).
+    fn at_or_below(self) -> bool {
+        matches!(self, Reach::Own | Reach::Managed)
+    }
 }
 
 /// What a step inside `genericOperation` can end with besides a value: Java's empty Mono,
@@ -393,53 +422,108 @@ impl AppDataService {
             .unwrap_or_default()
     }
 
-    /// `clientCode(clientCode)`: a signed-out caller gets its url client when it sent none, else
-    /// what it sent, checked by `[anonymous] client_pick`; a signed-in one its own client when it
-    /// sent none, or one it manages or is managed by.
-    async fn client_code(&self, client_code: Option<&str>) -> CoreResult<String> {
+    /// `clientCode(clientCode)` for `app`: the client whose rows an operation touches.
+    async fn client_code(&self, client_code: Option<&str>, app: &str) -> CoreResult<String> {
+        Ok(self.client_reach(client_code, app).await?.0)
+    }
+
+    /// The client an operation of `app` acts on, and how the caller reaches it
+    /// (XCLIENT-AUDIT F2, 2026-11-28):
+    /// - a signed-out caller: its url client when it sent none, else what it sent, checked by
+    ///   [`Self::anonymous_client_pick`];
+    /// - a signed-in one: its own client when it sent none or named its own; a client it
+    ///   manages (downward) when its own client may read the app (security's `hasReadAccess`,
+    ///   or the app its token was issued for); a client that manages it (its business, a
+    ///   partner, SYSTEM) only from inside a stored definition of `app`, whose own logic
+    ///   decides (a customer's page reading its business's rows through the app's server
+    ///   functions). A data route or a direct `CoreServices.Storage.*` execution naming a client
+    ///   above the caller, or any sideways client, is refused.
+    async fn client_reach(&self, client_code: Option<&str>, app: &str) -> CoreResult<(String, Reach)> {
         let ca = context::authentication();
         let blank = client_code.is_none_or(|c| c.trim().is_empty());
         if !ca.is_authenticated() {
             if blank {
-                return Ok(ca.url_client_code().unwrap_or_default().to_string());
+                return Ok((ca.url_client_code().unwrap_or_default().to_string(), Reach::Anonymous));
             }
             let cc = client_code.unwrap_or_default();
-            self.anonymous_client_pick(&ca, cc).await?;
-            return Ok(cc.to_string());
+            self.anonymous_client_pick(&ca, cc, app).await?;
+            return Ok((cc.to_string(), Reach::Anonymous));
         }
+        let own = ca.client_code().unwrap_or_default();
         if blank {
-            return Ok(ca.client_code().unwrap_or_default().to_string());
+            return Ok((own.to_string(), Reach::Own));
         }
         let cc = client_code.unwrap_or_default();
-        let own = ca.client_code().unwrap_or_default();
-        let manages = self.security.does_client_manage_client_code(cc, own).await.map_err(CoreError::from)?
-            || self.security.does_client_manage_client_code(own, cc).await.map_err(CoreError::from)?;
-        if manages {
-            Ok(cc.to_string())
-        } else {
-            Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc))
+        if cc == own {
+            return Ok((cc.to_string(), Reach::Own));
         }
+        if self.manages(own, cc).await? {
+            if self.may_use_app(&ca, app).await? {
+                return Ok((cc.to_string(), Reach::Managed));
+            }
+            return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc));
+        }
+        if context::in_definition_of(app) && self.manages(cc, own).await? {
+            return Ok((cc.to_string(), Reach::Upward));
+        }
+        Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc))
     }
 
-    /// A caller who is not signed in naming client `cc`: allowed when it is the url's client or
-    /// one that manages it (a tenant site reading its partner's or SYSTEM's shared rows), and for
-    /// event and webhook runs, which act for the client their event or provider named. Anything
-    /// else is counted and logged, and refused in enforce mode: a visitor of one site must not
-    /// read or write another tenant's rows.
-    async fn anonymous_client_pick(&self, ca: &crate::auth::Authentication, cc: &str) -> CoreResult<()> {
+    /// Whether `managing` is `client` or one of its managers. SYSTEM manages every client; an
+    /// unknown client or a failed answer is a "no".
+    async fn manages(&self, managing: &str, client: &str) -> CoreResult<bool> {
+        if managing.trim().is_empty() || client.trim().is_empty() {
+            return Ok(false);
+        }
+        if managing == client || managing == "SYSTEM" {
+            return Ok(true);
+        }
+        self.security.does_client_manage_client_code(managing, client).await.map_err(CoreError::from)
+    }
+
+    /// The caller's own client may use `app`: the app its token was issued for, or security's
+    /// `hasReadAccess` (owner or any access row).
+    async fn may_use_app(&self, ca: &crate::auth::Authentication, app: &str) -> CoreResult<bool> {
+        if app.trim().is_empty() {
+            return Ok(false);
+        }
+        if ca.verified_app_code() == Some(app) {
+            return Ok(true);
+        }
+        self.security.has_read_access(app, ca.client_code().unwrap_or_default()).await.map_err(CoreError::from)
+    }
+
+    /// A caller who is not signed in naming client `cc` for `app`.
+    ///
+    /// - Event and webhook runs (`_Event_Runner`, `_Webhook`) act for their run's client: they
+    ///   may name it or a client it manages, and a client above it only from inside a stored
+    ///   definition of `app` (an intake writing SYSTEM's routing rows). Anything else is refused
+    ///   whatever the mode, but `off` (XCLIENT-AUDIT F6: a test automation of client B named C).
+    /// - A visitor may name the url's client or one that manages it (a tenant site reading its
+    ///   partner's or SYSTEM's shared rows). Anything else is counted and logged, and refused in
+    ///   enforce mode: a visitor of one site must not read or write another tenant's rows.
+    async fn anonymous_client_pick(&self, ca: &crate::auth::Authentication, cc: &str, app: &str) -> CoreResult<()> {
         let mode = self.anonymous_client_pick;
         if mode == AnonymousMode::Off {
             return Ok(());
         }
         let url = ca.url_client_code().unwrap_or_default();
-        if cc == url {
-            return Ok(());
-        }
         let runner = ca
             .authorities()
             .iter()
             .any(|a| a == crate::events::EVENT_RUNNER_AUTHORITY || a == crate::events::WEBHOOK_AUTHORITY);
         if runner {
+            let own = ca.client_code().filter(|c| !c.trim().is_empty()).unwrap_or(url);
+            if cc == own || matches!(self.manages(own, cc).await, Ok(true)) {
+                return Ok(());
+            }
+            if context::in_definition_of(app) && matches!(self.manages(cc, own).await, Ok(true)) {
+                return Ok(());
+            }
+            tracing::warn!(app, run_client = own, client = cc, in_kirun = context::in_kirun(), "event or webhook run names a client it does not act for");
+            return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc));
+        }
+        if cc == url {
             return Ok(());
         }
         // SYSTEM manages every client; a failed check counts as a pick (report never fails a call).
@@ -448,7 +532,7 @@ impl AppDataService {
         }
         let app = context::owner_app_code()
             .or_else(|| ca.url_app_code().map(str::to_string))
-            .unwrap_or_default();
+            .unwrap_or_else(|| app.to_string());
         let enforce = mode == AnonymousMode::Enforce;
         metrics::counter!(ANONYMOUS_CLIENT_PICK, "app" => app.clone(), "mode" => if enforce { "enforce" } else { "report" })
             .increment(1);
@@ -457,6 +541,36 @@ impl AppDataService {
             return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc));
         }
         Ok(())
+    }
+
+    /// An app level storage keeps its one table with the url's client (the `clientCode`
+    /// header), so a signed-in caller must be related to that client (XCLIENT-AUDIT F4): its
+    /// own, or one it manages; a client above it (the business hosting the site, SYSTEM) for
+    /// reading when its own client may use the app, and for anything from inside a stored
+    /// definition of the app. A sideways url client is refused.
+    async fn app_level_tenant_check(&self, s: &Storage, gate: Gate) -> CoreResult<()> {
+        if !s.app_level() {
+            return Ok(());
+        }
+        let ca = context::authentication();
+        if !ca.is_authenticated() {
+            return Ok(());
+        }
+        let url = ca.url_client_code().unwrap_or_default();
+        let own = ca.client_code().unwrap_or_default();
+        if url.trim().is_empty() || url == own || self.manages(own, url).await? {
+            return Ok(());
+        }
+        let app = if s.app_code.trim().is_empty() { Self::app_code(None) } else { s.app_code.clone() };
+        if self.manages(url, own).await? {
+            if context::in_definition_of(&app) {
+                return Ok(());
+            }
+            if gate == Gate::Read && self.may_use_app(&ca, &app).await? {
+                return Ok(());
+            }
+        }
+        Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, url))
     }
 
     /// `connectionService.read("appData", ac, cc, APP_DATA)` and the engine it selects.
@@ -494,10 +608,10 @@ impl AppDataService {
     /// The four steps every entry point starts with.
     async fn target(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str) -> CoreResult<Target> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let (client, reach) = self.client_reach(client_code, &app).await?;
         let backend = self.backend(&app, &client).await?;
         let storage = self.storage_with_kirun_validation(storage_name, &app, &client).await?;
-        Ok(Target { app, client, backend, storage })
+        Ok(Target { app, client, reach, backend, storage })
     }
 
     /// `genericOperation`: 404 without a storage, the gate's FORBIDDEN without the authority,
@@ -513,6 +627,7 @@ impl AppDataService {
         if !has_authority(gate.expression(s))? {
             return Err(gate_refusal(gate.message(), &s.name));
         }
+        self.app_level_tenant_check(s, gate).await?;
         match op(s).await {
             Ok(v) => Ok(v),
             // Only a MySQL update of a row that went away completes empty; Java answers it with
@@ -1088,7 +1203,7 @@ impl AppDataService {
     pub async fn storage_fields(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str)
         -> CoreResult<serde_json::Map<String, serde_json::Value>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         let storage = self.storage_with_kirun_validation(storage_name, &app, &client).await?;
         let s = self.generic(storage.as_ref(), Gate::Read, |s| async move { Ok(s.clone()) }).await?;
         let raw = s
@@ -1428,8 +1543,15 @@ impl AppDataService {
         .await
     }
 
+    /// `deleteStorage`: drops the whole table. The storage's deleteAuth AND write access to the
+    /// app (a builder), on the caller's own client or one it manages, never a client above it
+    /// (XCLIENT-AUDIT F2, F5).
     pub async fn delete_storage(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str) -> CoreResult<bool> {
         let t = self.target(app_code, client_code, storage_name).await?;
+        if !t.reach.at_or_below() || !self.has_write_access(&t.app).await? {
+            let name = t.storage.as_ref().map(|s| s.name.as_str()).unwrap_or(storage_name);
+            return Err(gate_refusal(msg::FORBIDDEN_DELETE_STORAGE, name));
+        }
         self.generic(t.storage.as_ref(), Gate::Delete, |s| async {
             Ok(t.backend.engine.delete_storage(&ctx(), &t.client, t.backend.conn(), s).await?)
         })
@@ -1438,18 +1560,20 @@ impl AppDataService {
 
     // ------------------------------------------------------------------ builder operations
 
-    /// `clearAllRows`: every row, the history kept; the storage's deleteAuth or write access
-    /// to the app.
+    /// `clearAllRows`: every row, the history kept; the storage's deleteAuth, or write access
+    /// to the app on the caller's own client or one it manages (never a client above it:
+    /// XCLIENT-AUDIT F11).
     pub async fn clear_all_rows(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, dry_run: Option<bool>)
         -> CoreResult<i64> {
         let t = self.target(app_code, client_code, storage_name).await?;
         let Some(s) = t.storage.as_ref() else {
             return Err(CoreError::msg(StatusCode::NOT_FOUND, msg::STORAGE_NOT_FOUND, &[]));
         };
-        let allowed = has_authority(s.delete_auth.as_deref())? || self.has_write_access(&t.app).await?;
+        let allowed = has_authority(s.delete_auth.as_deref())? || (t.reach.at_or_below() && self.has_write_access(&t.app).await?);
         if !allowed {
             return Err(gate_refusal(msg::FORBIDDEN_DELETE_STORAGE, &s.name));
         }
+        self.app_level_tenant_check(s, Gate::Delete).await?;
         match t.backend.engine.delete_by_filter(&ctx(), &t.client, t.backend.conn(), s, &Query::default(), dry_run, None).await {
             Ok(n) => Ok(n),
             Err(AppDataError::Empty) => Err(CoreError::unknown("the operation produced nothing")),
@@ -1461,7 +1585,7 @@ impl AppDataService {
     pub async fn copy_live_data_to_draft(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, replace: Option<bool>)
         -> CoreResult<i64> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         self.can_write_app(&app).await?;
         let backend = self.backend(&app, &client).await?;
         let Some(storage) = self.storage_with_kirun_validation(storage_name, &app, &client).await? else {
@@ -1480,7 +1604,7 @@ impl AppDataService {
     /// storages that had any.
     pub async fn clear_draft_data(&self, app_code: Option<&str>, client_code: Option<&str>) -> CoreResult<IndexMap<String, i64>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         self.can_write_app(&app).await?;
         let backend = self.backend(&app, &client).await?;
         let storages = self.app_storages(&app, &client).await?;
@@ -1499,7 +1623,7 @@ impl AppDataService {
     pub async fn copy_app_to_draft(&self, app_code: Option<&str>, client_code: Option<&str>, filters: IndexMap<String, DraftCopyFilter>)
         -> CoreResult<IndexMap<String, i64>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         self.can_write_app(&app).await?;
         let backend = self.backend(&app, &client).await?;
         let storages = self.app_storages(&app, &client).await?;
@@ -1540,7 +1664,7 @@ impl AppDataService {
     pub async fn migration_status(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str)
         -> CoreResult<Option<Vec<TenantProgress>>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         let Some(conn) = self.defs.connection(CONNECTION_NAME, &app, &client, CONNECTION_TYPE).await? else {
             return Ok(None);
         };
@@ -1578,32 +1702,61 @@ impl AppDataService {
             .collect())
     }
 
-    /// `drift`: write access to the app; every MySQL server the app uses.
+    /// Which tenants' schemas a drift report or repair may touch (XCLIENT-AUDIT F12): every
+    /// tenant for the app's owner client or SYSTEM (`None`); for another client with write
+    /// access to the app, only its own schema and those of the clients it manages, so it
+    /// neither learns which clients use the app nor runs DDL in theirs.
+    async fn drift_scope(&self, app: &str, tenants: Vec<String>) -> CoreResult<Option<Vec<String>>> {
+        let ca = context::authentication();
+        let own = ca.client_code().unwrap_or_default().to_string();
+        if own == "SYSTEM" || ca.ca.is_system_client() {
+            return Ok(None);
+        }
+        let owner = self.security.app_explicit_info(app).await.map_err(CoreError::from)?;
+        if owner.get("clientCode").and_then(serde_json::Value::as_str) == Some(own.as_str()) {
+            return Ok(None);
+        }
+        let mut others: Vec<String> = tenants.into_iter().filter(|c| *c != own).collect();
+        others.sort();
+        others.dedup();
+        let mut allowed = self.security.filter_managed_client_codes(&own, &others).await.map_err(CoreError::from)?;
+        allowed.retain(|c| others.contains(c));
+        allowed.push(own);
+        Ok(Some(allowed))
+    }
+
+    /// `drift`: write access to the app; every MySQL server the app uses, limited to the
+    /// tenants [`Self::drift_scope`] allows.
     pub async fn drift(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str) -> CoreResult<Vec<Report>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         self.builder_only(&app).await?;
         let Some(storage) = self.storage_with_kirun_validation(storage_name, &app, &client).await? else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
         for conn in self.defs.all_app_data("MYSQL", &app).await? {
-            out.extend(self.engines.mysql_admin.drift(&conn, &app, &storage).await?);
+            let tenants = self.engines.mysql_admin.tenant_clients(&conn, &app).await?;
+            let only = self.drift_scope(&app, tenants).await?;
+            out.extend(self.engines.mysql_admin.drift(&conn, &app, &storage, only.as_deref()).await?);
         }
         Ok(out)
     }
 
+    /// `repairDrift`: as [`Self::drift`], on the tenants [`Self::drift_scope`] allows.
     pub async fn repair_drift(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, approved: bool)
         -> CoreResult<Vec<DriftRepair>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code).await?;
+        let client = self.client_code(client_code, &app).await?;
         self.builder_only(&app).await?;
         let Some(storage) = self.storage_with_kirun_validation(storage_name, &app, &client).await? else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
         for conn in self.defs.all_app_data("MYSQL", &app).await? {
-            out.extend(self.engines.mysql_admin.repair_drift(&conn, &app, &storage, approved).await?);
+            let tenants = self.engines.mysql_admin.tenant_clients(&conn, &app).await?;
+            let only = self.drift_scope(&app, tenants).await?;
+            out.extend(self.engines.mysql_admin.repair_drift(&conn, &app, &storage, approved, only.as_deref()).await?);
         }
         Ok(out)
     }
@@ -1615,9 +1768,12 @@ impl AppDataService {
         super::validator::kirun_schema(storage).map_err(CoreError::unknown)
     }
 
-    /// `downloadTemplate(appCode, clientCode, storage, type)`: the raw codes (no resolution),
-    /// the storage's createAuth.
+    /// `downloadTemplate(appCode, clientCode, storage, type)`: the storage's createAuth. The
+    /// client goes through [`Self::client_code`] as on every other data route (Java used the
+    /// raw header, which named any client: XCLIENT-AUDIT F9).
     pub async fn template_storage(&self, app_code: &str, client_code: &str, storage_name: &str) -> CoreResult<Storage> {
+        let client = self.client_code(Some(client_code), app_code).await?;
+        let client_code = client.as_str();
         let conn = self.defs.raw_connection(CONNECTION_NAME, app_code, client_code).await?;
         self.engines.for_connection(conn.as_ref())?;
         let storage = self.storage_with_kirun_validation(storage_name, app_code, client_code).await?;
