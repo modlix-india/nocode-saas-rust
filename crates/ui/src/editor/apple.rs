@@ -130,13 +130,18 @@ impl Apple {
         format!("{}.{}.{}", self.cfg.apple_bundle_id_prefix, sanitize(client), sanitize(app_name))
     }
 
-    /// `getAppleBundleIdByIdentifier`: Apple's id of a bundle id, if it has one.
+    /// `getAppleBundleIdByIdentifier`: Apple's id of a bundle id, if it has one. Apple's
+    /// `filter[identifier]` matches by prefix (`...system.adzump` also answers
+    /// `...system.adzumpaidev1`), so only the row whose identifier is exactly this one counts;
+    /// taking the first row gave AdZump another app's bundle and profile (prod, 2026-11-30).
     async fn bundle_id_by_identifier(&self, identifier: &str) -> Result<Option<(String, String)>> {
-        let req = self.http.get(self.url("/v1/bundleIds")).query(&[("filter[identifier]", identifier)]);
+        let req = self.http.get(self.url("/v1/bundleIds")).query(&[("filter[identifier]", identifier), ("limit", "200")]);
         let v = self.call(req, Self::retrieve_error("GET")).await?;
         Ok(v.get("data")
             .and_then(Value::as_array)
-            .and_then(|a| a.first())
+            .into_iter()
+            .flatten()
+            .find(|d| d["attributes"]["identifier"].as_str() == Some(identifier))
             .map(|d| (identifier.to_string(), d["id"].as_str().unwrap_or("").to_string())))
     }
 
