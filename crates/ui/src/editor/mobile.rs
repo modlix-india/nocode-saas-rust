@@ -484,6 +484,26 @@ impl MobileApps {
                 }
             }
         }
+        // The stored profile holds the certificate it was made with; the distribution
+        // certificate is renewed every year, and a build with the old one fails with a
+        // certificate mismatch. Every save asks Apple for the profile that builds with the
+        // configured certificate (made again when there is none). Apple not answering keeps
+        // the stored profile: the save itself never fails for it.
+        if platform && configured && has(&existing, "iosBundleId") && !self.apple.cfg.apple_certificate_id.trim().is_empty() {
+            let name = Self::app_name(&app);
+            let current = async {
+                let (_, apple_id) = self.apple.get_or_create_bundle_id(&client, &name).await?;
+                self.apple.provisioning_profile(&apple_id, &format!("{name} - {client} - App Store")).await
+            }
+            .await;
+            match current {
+                Ok(p) if !p.trim().is_empty() => {
+                    app.insert("iosProvisioningProfile".into(), JValue::Str(p));
+                }
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %format!("{e:#}"), client, app = name, "iOS profile check failed, the stored profile is kept"),
+            }
+        }
         Self::set_details_version(&mut app, &existing)?;
         self.prepare_push(&mut app, Some(&existing), &client).await?;
         self.save(&mut app).await?;

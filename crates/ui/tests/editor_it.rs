@@ -1854,7 +1854,12 @@ async fn profiles(State(f): State<Arc<FakeApple>>) -> Json<serde_json::Value> {
         .unwrap()
         .iter()
         .enumerate()
-        .map(|(i, (b, c))| serde_json::json!({"id": format!("P{i}"), "attributes": {"profileContent": c}, "relationships": {"bundleId": {"data": {"id": b}}}}))
+        .map(|(i, (b, c))| {
+            // "OLD..." profiles were made with an earlier certificate.
+            let cert = if c.starts_with("OLD") { "C0" } else { "C1" };
+            serde_json::json!({"id": format!("P{i}"), "attributes": {"profileContent": c, "profileState": "ACTIVE"},
+                "relationships": {"bundleId": {"data": {"id": b}}, "certificates": {"data": [{"type": "certificates", "id": cert}]}}})
+        })
         .collect();
     Json(serde_json::json!({"data": rows}))
 }
@@ -2055,6 +2060,42 @@ async fn an_ios_app_with_push_gets_the_capability_and_a_new_profile_once() {
     let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], other).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.obj().get("iosPushReady"), Some(&JValue::Bool(true)));
+}
+
+#[tokio::test]
+async fn a_save_after_the_certificate_is_renewed_replaces_the_old_profile() {
+    let (fake, url) = fake_apple().await;
+    let e = env_with(apple_cfg(&url, "C1"));
+    let ios = r#"{"details":{"name":"Shop App","ios":true,"iosPublishMode":"PLATFORM_ACCOUNT"}}"#;
+    let made = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], ios).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+
+    // Last year's certificate: Apple's profile and the stored one both hold it.
+    fake.profiles.lock().unwrap().clear();
+    fake.profiles.lock().unwrap().push(("B1".into(), "OLDPROFILE".into()));
+    let id = str_field(&made.obj(), "id").unwrap().to_string();
+    let mut row = e.raw(&ui::editor::mobile::MOBILE_APP, "mobileApp", &id);
+    row.insert("iosProvisioningProfile".into(), s("OLDPROFILE"));
+    use overridable::backend::Backend;
+    e.mem
+        .replace("mobileApp", overridable::write::persist::id_bson(&id), to_document(&ui::editor::mobile::MOBILE_APP, &row, None, &[]))
+        .await
+        .unwrap();
+    fake.calls.lock().unwrap().clear();
+
+    let mut stale = made.obj();
+    stale.insert("iosProvisioningProfile".into(), s("OLDPROFILE"));
+    let again = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &to_compact(&JValue::Object(stale))).await;
+    assert_eq!(again.status, StatusCode::OK, "{}", again.text());
+    assert_eq!(again.obj().get("iosProvisioningProfile"), Some(&s("PROFILE1")), "a profile with the configured certificate");
+    assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles", "delete P0", "profile B1"]));
+    assert_eq!(fake.profiles.lock().unwrap().len(), 1, "the old certificate's profile is gone");
+
+    // The next save finds the good one and changes nothing.
+    fake.calls.lock().unwrap().clear();
+    let third = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &again.text()).await;
+    assert_eq!(third.obj().get("iosProvisioningProfile"), Some(&s("PROFILE1")));
+    assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
 }
 
 // ── Firebase (Android push) ─────────────────────────────────────────
