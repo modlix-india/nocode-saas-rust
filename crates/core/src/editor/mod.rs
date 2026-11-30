@@ -447,6 +447,7 @@ pub fn assemble(cfg: &CoreConfig, exec: &crate::Exec) -> Result<(Arc<CoreEditor>
         .merge(crate::event_routes::router().with_state(exec.state.clone()))
         // `/api/core/functions/**` reaches core-editor at the gateway: the stored debug runs are served here.
         .merge(crate::debug_runs::router().with_state(exec.state.clone())), resolver);
+    let router = crate::internal_guard::guarded(router, &cfg.internal);
     Ok((st, router, recovery))
 }
 

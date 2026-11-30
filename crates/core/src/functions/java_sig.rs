@@ -88,7 +88,9 @@ mod tests {
 
     #[test]
     fn every_signature_reads_back_to_what_java_answers() {
-        assert_eq!(names().len(), 63);
+        // 64 since commit 718b675 (2026-11-19) added CoreServices.File.TemplateToDocx (CXZ-1959)
+        // without moving this count.
+        assert_eq!(names().len(), 64);
         for name in names() {
             let back = gson_signature(&signature(name).to_json(), false);
             assert_eq!(canon(&back, None), canon(json(name), None), "{name}");

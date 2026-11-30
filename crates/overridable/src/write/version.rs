@@ -172,9 +172,11 @@ impl VersionStore {
         let managed = if str_field(v, "clientCode") == Some(mine) {
             true
         } else {
-            let url = ca.url_client_code.as_deref().unwrap_or("");
+            // The header client only when it is the caller's or one it manages: a history is
+            // never read upward or sideways by naming its client (XCLIENT-AUDIT H1).
+            let url = self.store.trusted_url_client(ca, false).await?;
             let theirs = str_field(v, "clientCode").unwrap_or_default();
-            let order = self.store.inheritance_order(app, url, mine).await?;
+            let order = self.store.inheritance_order(app, &url, mine).await?;
             order.iter().any(|c| c == mine) && order.iter().any(|c| c == theirs)
         };
         if !managed {

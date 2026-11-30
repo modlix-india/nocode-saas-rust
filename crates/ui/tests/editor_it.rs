@@ -1711,7 +1711,9 @@ async fn a_mobile_app_gets_a_keystore_a_start_url_and_a_version_per_save() {
     assert_eq!(m.get("appCode"), Some(&s(APP)));
     assert_eq!(path(&m, &["details", "startURL"]), Some(&s("https://local.modlix.com/testapp/SYSTEM/page/")));
     assert_eq!(m.get("androidAlias"), Some(&s("modlix")));
-    assert!(str_field(&m, "androidKeystore").is_some_and(|k| k.len() > 100));
+    // The signing secrets are write only (XCLIENT-AUDIT C1): masked in every tenant reply.
+    assert_eq!(m.get("androidKeystore"), Some(&s(ui::editor::mobile::SECRET_MASK)));
+    assert_eq!(m.get("androidStorePass"), Some(&s(ui::editor::mobile::SECRET_MASK)));
     assert_eq!(m.get("createdBy"), Some(&s("7")));
     let id = made.id();
 
@@ -1740,12 +1742,22 @@ async fn a_mobile_app_gets_a_keystore_a_start_url_and_a_version_per_save() {
         .send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], r#"{"clientCode":"OTHER","details":{}}"#)
         .await;
     assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    // Another client naming this app's id: neither updated (nor its keystore handed over) nor
+    // deleted (XCLIENT-AUDIT C1, C2).
+    let takeover = e
+        .send("POST", "/api/ui/applications/testapp/mobileApps", Some("CLIA"), &[("x-test-auth", MOBILE)], &format!(r#"{{"id":"{id}","details":{{"name":"Mine"}}}}"#))
+        .await;
+    assert_eq!(takeover.status, StatusCode::FORBIDDEN);
+    assert!(!takeover.text().contains("modlix"));
+    let wipe = e.send("DELETE", &format!("/api/ui/applications/testapp/mobileApps/{id}"), Some("CLIA"), &[("x-test-auth", MOBILE)], "").await;
+    assert_eq!(wipe.status, StatusCode::FORBIDDEN);
 
     // The build machines' side.
     let not_system = e.send("GET", "/api/ui/applications/mobileApps/next", Some("CLIA"), &[("x-test-auth", MOBILE)], "").await;
     assert_eq!((not_system.status, not_system.coded()), (StatusCode::FORBIDDEN, ("UI.INTERNAL_ONLY".into(), "Cannot be used by clients other than SYSTEM Client.".into())));
     let next = as_mobile("GET", "/api/ui/applications/mobileApps/next".into(), "").await;
     assert_eq!(str_field(&next.obj(), "id"), Some(id.as_str()));
+    assert!(str_field(&next.obj(), "androidKeystore").is_some_and(|k| k.len() > 100), "the builders get the real keystore");
     let failed = e
         .send("POST", &format!("/api/ui/applications/mobileApps/status/{id}"), Some(SYSTEM), &[("x-test-auth", MOBILE)], r#"{"status":"SUCCESS","errorMessage":"boom"}"#)
         .await;

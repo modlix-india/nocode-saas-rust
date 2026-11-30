@@ -15,6 +15,17 @@ pub struct MultiConfig {
     pub ui: ServiceConfig,
     /// files-manage, for the purge only.
     pub files: ServiceConfig,
+    /// Where a `transportDefinitionURL` may point.
+    pub definition_url: DefinitionUrlConfig,
+}
+
+/// `transportDefinitionURL` targets (XCLIENT-AUDIT M2): only http(s) addresses that resolve to
+/// public IPs, fetched without redirects, unless `allow_private_hosts` (a local stack whose
+/// sites resolve to 127.0.0.1: `MODLIX__DEFINITION_URL__ALLOW_PRIVATE_HOSTS=true`).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct DefinitionUrlConfig {
+    pub allow_private_hosts: bool,
 }
 
 impl Default for MultiConfig {
@@ -27,6 +38,7 @@ impl Default for MultiConfig {
             core: ServiceConfig::default(),
             ui: ServiceConfig::default(),
             files: ServiceConfig::default(),
+            definition_url: DefinitionUrlConfig::default(),
         }
     }
 }

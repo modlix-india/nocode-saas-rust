@@ -571,18 +571,23 @@ async fn another_users_preference_needs_the_management_check() {
     with_scratch(|pool, _| async move {
         let r = rig(pool).await;
         let sec = &r.security;
-        sec.answer("GET", "/api/security/clients/internal/getClientByCode", Answer::json(json!({"id": 1, "code": "SYSTEM"})));
+        let url = "/api/notification/preference?appCode=rsapp&userId=7";
+        // Without User_READ / User_UPDATE another user's preference is refused before security
+        // is asked (XCLIENT-AUDIT H3).
+        assert_eq!(get(&r.app, url).await.coded(), is(StatusCode::FORBIDDEN, "NOTIF.USER_PREFERENCE_FORBIDDEN"));
+        let mut admin = context(true);
+        admin["user"]["stringAuthorities"] = json!(["Authorities.Logged_IN", "Authorities.User_READ", "Authorities.User_UPDATE"]);
+        sec.answer("GET", AUTH_PATH, Answer::json(admin));
         sec.answer("GET", "/api/security/users/internal/", Answer::json(json!({"id": 7, "clientId": 4})));
         sec.answer("GET", "/api/security/clients/internal/isUserClientManageClient", Answer::json(json!(true)));
-        let url = "/api/notification/preference?appCode=rsapp&userId=7";
         assert_eq!(post(&r.app, url, r#"{"x":1}"#).await.json(), json!({"x": 1}));
         assert_eq!(get(&r.app, url).await.json(), json!({"x": 1}));
         let row: (u64, u64) = sqlx::query_as("SELECT USER_ID, CREATED_BY FROM notification_preference").fetch_one(&r.pool).await.unwrap();
         assert_eq!(row, (7, 142), "stored for the named user, by the caller");
-        // The check's arguments, in Java's order: the named user, its client, the caller's client.
+        // The check's arguments: the caller's user and client manage the named user's client
+        // (Java asked the reverse).
         let check = sec.calls_to("/api/security/clients/internal/isUserClientManageClient").last().unwrap().clone();
-        assert_eq!(check.query, "appCode=appbuilder&userId=7&userClientId=4&targetClientId=1");
-        assert_eq!(sec.calls_to("/api/security/clients/internal/getClientByCode").last().unwrap().query, "clientCode=SYSTEM");
+        assert_eq!(check.query, "appCode=appbuilder&userId=142&userClientId=1&targetClientId=4");
         assert_eq!(sec.calls_to("/api/security/users/internal/").last().unwrap().path, "/api/security/users/internal/7");
 
         // Not managed: the 403 Java raises, in plain words.
@@ -610,11 +615,7 @@ async fn another_users_preference_needs_the_management_check() {
         let g = get(&r.app, url).await;
         assert_eq!((g.status, g.body.as_str()), (StatusCode::NOT_FOUND, sent.as_str()));
         assert_eq!(g.header("x-frame-options"), Some("SAMEORIGIN"));
-        // An unknown client code.
-        sec.answer("GET", "/api/security/clients/internal/getClientByCode", Answer::empty());
-        assert!(get(&r.app, url).await.is_internal_500());
-        // A negative id passes the checks in Java's order and then fails as a ULong.
-        sec.answer("GET", "/api/security/clients/internal/getClientByCode", Answer::json(json!({"id": 1})));
+        // A negative id passes the checks and then fails as a ULong.
         sec.answer("GET", "/api/security/users/internal/", Answer::json(json!({"id": -5, "clientId": 1})));
         sec.answer("GET", "/api/security/clients/internal/isUserClientManageClient", Answer::json(json!(true)));
         assert!(get(&r.app, "/api/notification/preference?appCode=rsapp&userId=-5").await.is_internal_500());
@@ -740,6 +741,18 @@ async fn push_devices_register_move_and_leave() {
         assert_eq!(post(&r.app, "/api/notification/push/devices?appCode=rsapp", &web).await.json()["registered"], true);
         assert_eq!(dao.devices_of("rsapp", &[142]).await.unwrap().len(), 1, "only the phone stays with 142");
         assert_eq!(dao.devices_of("rsapp", &[143]).await.unwrap()[0].platform.name(), "WEB");
+        // Someone with only the endpoint (not the browser's keys) cannot take it over
+        // (XCLIENT-AUDIT M6).
+        let mut thief = context(true);
+        thief["user"]["id"] = json!(144);
+        r.security.answer("GET", AUTH_PATH, Answer::json(thief));
+        let stolen = json!({"platform": "WEB", "token": "https://fcm.googleapis.com/fcm/send/abc", "keys": {"p256dh": "other", "auth": "other"}}).to_string();
+        post(&r.app, "/api/notification/push/devices?appCode=rsapp", &stolen).await;
+        assert!(dao.devices_of("rsapp", &[144]).await.unwrap().is_empty());
+        assert_eq!(dao.devices_of("rsapp", &[143]).await.unwrap().len(), 1, "the browser stays with 143");
+        let mut other = context(true);
+        other["user"]["id"] = json!(143);
+        r.security.answer("GET", AUTH_PATH, Answer::json(other));
 
         // Signing out removes only the caller's own device.
         let key = json!({"platform": "IOS", "token": "ABCDEF0123"}).to_string();

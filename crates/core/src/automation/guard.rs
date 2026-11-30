@@ -81,6 +81,39 @@ pub async fn check_steps(functions: Option<&OverridableService<CoreKind>>, ca: &
     Ok(())
 }
 
+/// [`check_steps`] for the test route of core-exec (XCLIENT-AUDIT F6), which has the definition
+/// store but not the editor's function service: a non-builder's steps may run only functions the
+/// app offers to automations (a stored copy carries the block) and that resolve for `client`.
+/// Before, a test skipped the save-time guard and could run any function, the storage
+/// functions included, as the client's event runner.
+pub async fn check_steps_in_store(store: &overridable::Store, ca: &ContextAuthentication, doc: &JMap, app: &str, client: &str)
+    -> Result<(), crate::error::CoreError> {
+    if builder(ca) {
+        return Ok(());
+    }
+    use overridable::DocType;
+    for (action, title) in function_steps(doc) {
+        let filter = mongodb::bson::doc! { "appCode": app, "name": &action, BLOCK: { "$exists": true, "$ne": null } };
+        let rows = store.find_docs(crate::docs::FunctionDoc.collection(), filter).await?;
+        let mut offered = false;
+        if !rows.is_empty() {
+            for draft in [false, true] {
+                if store.read(&crate::docs::FunctionDoc, &action, app, client, client, draft).await?.is_some() {
+                    offered = true;
+                    break;
+                }
+            }
+        }
+        if !offered {
+            return Err(crate::error::CoreError::new(
+                StatusCode::BAD_REQUEST,
+                format!("The step \"{title}\" runs {action}, which this app does not offer to automations. Choose another action, or ask the app's builder to offer it."),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

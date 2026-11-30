@@ -416,19 +416,38 @@ impl Dao {
     }
 }
 
+/// The device upsert. On a duplicate token every column changes only when [`MAY_MOVE`] holds;
+/// the condition stays true once it is (the update makes the row this request's), so the order
+/// of the assignments does not matter.
+const UPSERT_DEVICE_SQL: &str = concat!(
+    "INSERT INTO notification_push_device (USER_ID, CLIENT_ID, APP_CODE, PLATFORM, TOKEN, TOKEN_HASH, WEB_P256DH, WEB_AUTH, ",
+    "APP_IDENTIFIER, PROVIDER_ACCOUNT, APNS_ENV, USER_AGENT) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ",
+    "ON DUPLICATE KEY UPDATE ",
+    "CLIENT_ID = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(CLIENT_ID), CLIENT_ID), ",
+    "APP_CODE = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(APP_CODE), APP_CODE), ",
+    "APP_IDENTIFIER = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(APP_IDENTIFIER), APP_IDENTIFIER), ",
+    "PROVIDER_ACCOUNT = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(PROVIDER_ACCOUNT), PROVIDER_ACCOUNT), ",
+    "APNS_ENV = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(APNS_ENV), APNS_ENV), ",
+    "USER_AGENT = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(USER_AGENT), USER_AGENT), ",
+    "LAST_SEEN_AT = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), CURRENT_TIMESTAMP, LAST_SEEN_AT), ",
+    "USER_ID = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(USER_ID), USER_ID), ",
+    "WEB_P256DH = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(WEB_P256DH), WEB_P256DH), ",
+    "WEB_AUTH = IF(PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH)), VALUES(WEB_AUTH), WEB_AUTH)"
+);
+
+/// When a duplicate token may be taken over (see [`UPSERT_DEVICE_SQL`]).
+pub const MAY_MOVE: &str = "PLATFORM <> 'WEB' OR USER_ID = VALUES(USER_ID) OR (WEB_P256DH <=> VALUES(WEB_P256DH) AND WEB_AUTH <=> VALUES(WEB_AUTH))";
+
 impl Dao {
     /// Registers a device for the user, or refreshes it. A token already registered (by this user
     /// or another, as on a shared phone or browser) moves to this user and app: a device reaches
-    /// only whoever registered it last.
+    /// only whoever registered it last. A browser subscription moves to another user only when
+    /// the request carries the subscription's own keys (`p256dh` and `auth`, which only that
+    /// browser has); an endpoint alone no longer re-points another user's device
+    /// (XCLIENT-AUDIT M6). Native tokens still move: a shared phone registers the same token for
+    /// whoever signs in, and the token is read only on the device.
     pub async fn upsert_device(&self, d: &NewDevice<'_>) -> Result<()> {
-        sqlx::query(
-            "INSERT INTO notification_push_device (USER_ID, CLIENT_ID, APP_CODE, PLATFORM, TOKEN, TOKEN_HASH, WEB_P256DH, WEB_AUTH, \
-             APP_IDENTIFIER, PROVIDER_ACCOUNT, APNS_ENV, USER_AGENT) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
-             ON DUPLICATE KEY UPDATE USER_ID = VALUES(USER_ID), CLIENT_ID = VALUES(CLIENT_ID), APP_CODE = VALUES(APP_CODE), \
-             WEB_P256DH = VALUES(WEB_P256DH), WEB_AUTH = VALUES(WEB_AUTH), APP_IDENTIFIER = VALUES(APP_IDENTIFIER), \
-             PROVIDER_ACCOUNT = VALUES(PROVIDER_ACCOUNT), APNS_ENV = VALUES(APNS_ENV), USER_AGENT = VALUES(USER_AGENT), \
-             LAST_SEEN_AT = CURRENT_TIMESTAMP",
-        )
+        sqlx::query(UPSERT_DEVICE_SQL)
         .bind(d.user_id)
         .bind(d.client_id)
         .bind(d.app_code)
@@ -563,6 +582,17 @@ pub fn preference_map(stored: Option<&str>) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_web_token_moves_to_another_user_only_with_its_keys() {
+        // XCLIENT-AUDIT M6: every column of a duplicate is guarded by the same condition.
+        let (_, update) = UPSERT_DEVICE_SQL.split_once("ON DUPLICATE KEY UPDATE ").unwrap();
+        assert_eq!(update.matches(" = IF(").count(), 10, "{update}");
+        assert_eq!(update.matches(&format!(" = IF({MAY_MOVE}, ")).count(), 10, "{update}");
+        for col in ["USER_ID", "CLIENT_ID", "APP_CODE", "WEB_P256DH", "WEB_AUTH", "LAST_SEEN_AT"] {
+            assert!(update.contains(&format!("{col} = IF(")), "{col}");
+        }
+    }
 
     #[test]
     fn preference_column_reading() {

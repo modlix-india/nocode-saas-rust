@@ -276,10 +276,119 @@ impl Internal {
         Ok(Some(p))
     }
 
-    /// `ProfileService.read`.
+    /// `ProfileService.read`. XCLIENT-AUDIT X17 (2026-11-28): a profile the caller's client cannot
+    /// see (another tree's, a sibling's) reads as not found, as a missing one does.
     pub async fn profile_read(&self, ca: &ContextAuth, id: u64) -> AuthResult<Option<Profile>> {
         pre_authorize(ca, &["Authorities.Profile_READ"])?;
+        if !self.profile_readable_by(ca, id).await? {
+            return Ok(None);
+        }
         self.profile_read_unchecked(ca, id).await
+    }
+
+    /// May the caller read this profile: SYSTEM, a profile the caller's client can see (its own,
+    /// a managing client's, the app owner's), or one made by a client the caller's client manages.
+    async fn profile_readable_by(&self, ca: &ContextAuth, id: u64) -> AuthResult<bool> {
+        if ca.is_system_client() {
+            return Ok(true);
+        }
+        let own = ca.user.client_id();
+        if self.profile_visible_to_client(own, id, false).await? {
+            return Ok(true);
+        }
+        match self.db.profile(id).await? {
+            Some(row) => Ok(row.client_id.is_some() && self.is_client_being_managed_by(own, row.client_id.unwrap_or_default()).await?),
+            None => Ok(false),
+        }
+    }
+
+    /// XCLIENT-AUDIT X10 (2026-11-28): may a user of this client see (and so hold) the profile.
+    /// The client must reach the profile's app (owns it or has an access row); the root must be
+    /// made by the app's owner, by the client itself or by one of its managing clients (never a
+    /// sibling's or another tree's private profile); an override must be by the client or one of
+    /// its managing clients. With `honour_restrictions`, a client restricted to some profiles of
+    /// the app sees only those (`restrictClient`).
+    pub async fn profile_visible_to_client(&self, client_id: u64, profile_id: u64, honour_restrictions: bool) -> AuthResult<bool> {
+        let Some(p) = self.db.profile(profile_id).await? else { return Ok(false) };
+        let Some(app_id) = p.app_id else { return Ok(false) };
+        if !self.db.has_read_access_ids(app_id, client_id).await? {
+            return Ok(false);
+        }
+        let tree = self.dir().hierarchy(client_id).await?.client_ids();
+        let in_tree = |c: Option<u64>| c.is_some_and(|c| tree.contains(&c));
+        let root = match p.root_profile_id {
+            None => p,
+            Some(r) => {
+                if !in_tree(p.client_id) {
+                    return Ok(false);
+                }
+                match self.db.profile(r).await? {
+                    Some(root) if root.root_profile_id.is_none() => root,
+                    _ => return Ok(false),
+                }
+            }
+        };
+        if root.app_id != Some(app_id) {
+            return Ok(false);
+        }
+        let owner = self.dir().app_by_id(app_id).await?.client_id;
+        if !in_tree(root.client_id) && root.client_id != Some(owner) {
+            return Ok(false);
+        }
+        if honour_restrictions {
+            let allowed = self.db.restricted_profiles(client_id, app_id).await?;
+            if !allowed.is_empty() && !allowed.contains(&profile_id) && !allowed.contains(&root.id) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// XCLIENT-AUDIT X2 (2026-11-28): what a create or update with this body may write, decided on
+    /// the STORED rows, never on the body's ids. The body's client is already one the caller
+    /// manages and one that reaches the app.
+    /// - A new override (`rootProfileId`, no `id`): the root must be a root of the same app that
+    ///   the client can see, else it is not found (400, as before).
+    /// - An `id` of the client's own profile: edited in place, as stored (its root kept).
+    /// - An `id` handed down (by a managing client, SYSTEM or the app owner): the edit goes to the
+    ///   client's OWN copy, its override of that root, made when it has none. The original above
+    ///   is never written.
+    /// - An `id` the client cannot see (a sibling's, another tree's): not found.
+    /// Restrictions (`restrictClient`) are not applied here: a copy grants nothing, and holding a
+    /// profile still honours them.
+    async fn settle_profile_target(&self, p: &mut Profile, client_id: u64, app_id: u64) -> AuthResult<()> {
+        let root_missing = || AuthError::literal(StatusCode::BAD_REQUEST, "SEC.ROOT_PROFILE_NOT_FOUND", "Root profile not found");
+        let other_app = || refuse(StatusCode::FORBIDDEN, "forbidden_create", &[PROFILE]);
+        let Some(id) = p.id else {
+            if let Some(root_id) = p.root_profile_id {
+                let Some(root) = self.db.profile(root_id).await? else { return Err(root_missing()) };
+                if root.root_profile_id.is_some() || !self.profile_visible_to_client(client_id, root_id, false).await? {
+                    return Err(root_missing());
+                }
+                if root.app_id != Some(app_id) {
+                    return Err(other_app());
+                }
+            }
+            return Ok(());
+        };
+        let stored = self.db.profile(id).await?.ok_or_else(|| not_found(PROFILE, id))?;
+        if stored.client_id == Some(client_id) {
+            if stored.app_id != Some(app_id) {
+                return Err(other_app());
+            }
+            p.root_profile_id = stored.root_profile_id;
+            return Ok(());
+        }
+        if !self.profile_visible_to_client(client_id, id, false).await? {
+            return Err(not_found(PROFILE, id));
+        }
+        if stored.app_id != Some(app_id) {
+            return Err(other_app());
+        }
+        let root_id = stored.root_profile_id.unwrap_or(stored.id);
+        p.root_profile_id = Some(root_id);
+        p.id = self.db.profile_override_of(root_id, client_id).await?;
+        Ok(())
     }
 
     /// `ProfileDAO.readAll`: the ids the hierarchy sees (the client's restrictions, else every
@@ -299,6 +408,11 @@ impl Internal {
     /// `ProfileService.readAll(appId, pageable)`.
     pub async fn profile_page(&self, ca: &ContextAuth, app_id: u64, page: &Pageable) -> AuthResult<(Vec<Profile>, i64)> {
         pre_authorize(ca, &["Authorities.Profile_READ"])?;
+        // XCLIENT-AUDIT (2026-11-28): a client that does not reach the app (owner or an access
+        // row) sees none of its profiles; Java listed the owner's and SYSTEM's to anyone.
+        if !ca.is_system_client() && !self.db.has_read_access_ids(app_id, ca.user.client_id()).await? {
+            return Ok((vec![], 0));
+        }
         let h = self.dir().hierarchy(ca.user.client_id()).await?;
         let offset = usize::try_from(page.offset()).unwrap_or(usize::MAX);
         let size = usize::try_from(page.size).unwrap_or(usize::MAX);
@@ -429,6 +543,8 @@ impl Internal {
             Some(c) if !ca.is_system_client() && !self.caller_manages_client(ca, c).await? => return Err(forbidden()),
             Some(_) => {}
         }
+        let body_client = p.client_id.unwrap_or_default();
+        self.settle_profile_target(&mut p, body_client, app_id).await?;
         let h = self.dir().hierarchy(p.client_id.unwrap_or_default()).await?;
         self.check_profile_name(&mut p, &h).await?;
         if !self.has_access_to_roles(app_id, &h, &Self::distinct_role_ids(p.arrangement.as_ref())?).await? {
@@ -473,11 +589,34 @@ impl Internal {
         self.evict_profile(&p).await?;
         let again = self.profile_dao_read(id, &h).await?;
         let target = again.id.unwrap_or_default();
+        // The caller's view resolves to its own copy when it has one, else to the profile it was
+        // given from above. Only a copy (or root) owned by the caller's client, or by a client the
+        // caller manages, may be deleted: never one handed down by a managing client or SYSTEM
+        // (prod 2026-11-27: a self-registered client deleted SYSTEM's leadzumptwo profiles).
+        let owner = again.client_id.unwrap_or_default();
+        if !self.caller_manages_client(ca, owner).await? {
+            return Err(refuse(StatusCode::FORBIDDEN, "forbidden_delete", &[PROFILE]));
+        }
         if self.db.count_profile_overrides(target).await? != 0 {
             return Ok(false);
         }
         match self.db.delete_profile(target).await {
-            Ok(n) => Ok(n > 0),
+            Ok(n) => {
+                if n > 0 {
+                    // Leave a trail in the security audit log (none existed for profile deletes).
+                    crate::data::audit::entity_changed(
+                        &self.db,
+                        Some(ca.user.id()),
+                        crate::data::audit::object::PROFILE,
+                        crate::data::audit::action::DELETE,
+                        target,
+                        again.client_id,
+                        "Profile",
+                        again.name.as_deref(),
+                    );
+                }
+                Ok(n > 0)
+            }
             Err(sqlx::Error::Database(_)) => Err(refuse(StatusCode::FORBIDDEN, "delete_role_error", &[])),
             Err(e) => Err(e.into()),
         }
@@ -487,34 +626,50 @@ impl Internal {
     /// client has no access to the profile's app.
     pub async fn profile_restrict_client(&self, ca: &ContextAuth, profile_id: u64, client_id: u64) -> AuthResult<Option<bool>> {
         pre_authorize_all(ca, &["Authorities.Profile_READ", "Authorities.Client_UPDATE"])?;
-        if !self.caller_manages_client(ca, client_id).await? || !self.db.profile_app_access(profile_id, client_id).await? {
+        // XCLIENT-AUDIT X10: only to a profile the client can see; restricting a client to a
+        // sibling's private profile would make it listed, and its roles reachable, for that client.
+        if !self.caller_manages_client(ca, client_id).await?
+            || !self.db.profile_app_access(profile_id, client_id).await?
+            || !self.profile_visible_to_client(client_id, profile_id, false).await?
+        {
             return Ok(None);
         }
         Ok(Some(self.db.restrict_profile(profile_id, client_id).await?))
     }
 
-    /// `ProfileService.hasAccessToRoles(clientId, roleIds)`: the caller's hierarchy, and (as Java
-    /// passes it) the user's client id in the app id's place.
-    pub async fn user_has_access_to_roles(&self, ca: &ContextAuth, client_id: u64, role_ids: &[u64]) -> AuthResult<bool> {
-        let h = self.dir().hierarchy(ca.user.client_id()).await?;
-        self.has_access_to_roles(client_id, &h, role_ids).await
-    }
-
-    /// `ProfileDAO.hasAccessToProfiles`: every profile is of an app the client owns or can reach,
-    /// and not one of the client's restricted ones.
-    pub async fn has_access_to_profiles(&self, client_id: u64, profile_ids: &[u64]) -> AuthResult<bool> {
-        let (mut apps, restrictions) = self.db.client_app_ids_and_restrictions(client_id).await?;
-        let mut profiles: Vec<u64> = profile_ids.to_vec();
-        if !restrictions.is_empty() {
-            for (app, profile) in &restrictions {
-                apps.retain(|a| a != app);
-                profiles.retain(|p| p != profile);
+    /// XCLIENT-AUDIT X19 (2026-11-28): may a user of this client hold the role. Java's
+    /// `hasAccessToRoles(clientId, roleIds)` passed the user's client id as the APP id and read the
+    /// caller's hierarchy; here the role's own app and the user's client decide: the role is the
+    /// client's own or a managing client's (of an app the client reaches, or of no app), or it is
+    /// held (directly or as a sub-role) by a profile the client can see.
+    pub async fn client_can_hold_role(&self, client_id: u64, role: &Role) -> AuthResult<bool> {
+        let h = self.dir().hierarchy(client_id).await?;
+        let tree = h.client_ids();
+        if let Some(app) = role.app_id {
+            if !self.db.has_read_access_ids(app, client_id).await? {
+                return Ok(false);
+            }
+            if self.has_access_to_roles(app, &h, &[role.id]).await? {
+                return Ok(true);
             }
         }
-        if profiles.is_empty() {
+        if role.client_id.is_some_and(|c| tree.contains(&c)) {
             return Ok(true);
         }
-        Ok(self.db.count_profiles_outside_apps(&profiles, &apps).await? == 0)
+        let holders: Vec<u64> = self.db.role_closure(role.id, false).await?.into_iter().collect();
+        self.db.roles_in_visible_profiles(&holders, client_id, &tree).await
+    }
+
+    /// `ProfileDAO.hasAccessToProfiles`: every profile is one the client can see and hold
+    /// (XCLIENT-AUDIT X10, 2026-11-28: Java checked only the app, so a client could be given a
+    /// sibling's or SYSTEM's private profile of an app it reaches).
+    pub async fn has_access_to_profiles(&self, client_id: u64, profile_ids: &[u64]) -> AuthResult<bool> {
+        for p in profile_ids {
+            if !self.profile_visible_to_client(client_id, *p, true).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// `ProfileService.assignedProfiles` / `fillUser`: the user's profiles (of the app, when
@@ -670,6 +825,82 @@ mod live {
         // An override (and its root) left for the fixture's sweep to remove.
         let root2 = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz pr2 {run}")}))).await.unwrap().id.unwrap();
         s.profile_create(&sys, body(json!({"rootProfileId": root2, "appId": 2, "clientId": m, "name": "", "title": "Left"}))).await.unwrap();
+        fx.finish().await;
+    }
+
+    /// XCLIENT-AUDIT X2, X10, X17 (2026-11-28): a profile write by a foreign id lands only on the
+    /// caller's own copy; a sibling's private profile is not found, cannot be overridden, held,
+    /// restricted to, or read. ZZRUM and ZZRUI are siblings under ZZRUL.
+    #[tokio::test]
+    async fn cross_client_profiles_stay_with_their_owner() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let run = fx.run.clone();
+        let edit = &["Authorities.Profile_CREATE", "Authorities.Profile_UPDATE", "Authorities.Profile_READ", "Authorities.Client_UPDATE"];
+        let (e, x, a) = (fx.user(m, "pe").await, fx.user(i, "px").await, fx.user(c, "pa").await);
+        let on_m = fx.as_user(&e, "ZZRUM", edit);
+        let on_i = fx.as_user(&x, "ZZRUI", edit);
+        let on_c = fx.as_user(&a, "ZZRUL", edit);
+        // ZZRUL's profile (handed down to both) and ZZRUM's own, private one.
+        let parent = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz xp {run}"), "description": "Parent"}))).await.unwrap().id.unwrap();
+        let private = s.profile_create(&sys, body(json!({"appId": 2, "clientId": m, "name": format!("zz xm {run}"), "description": "Mine"}))).await.unwrap().id.unwrap();
+        let stored = |id: u64| async move { s.db.profile(id).await.unwrap().unwrap() };
+
+        // X2 attack: the sibling names ZZRUM's profile with its own clientId: not found, untouched.
+        let hijack = body(json!({"id": private, "appId": 2, "clientId": i, "name": format!("zz hijack {run}"), "description": "Hijacked"}));
+        assert_eq!(s.profile_create(&on_i, hijack).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(stored(private).await.description.as_deref(), Some("Mine"));
+        // ...nor may it make an override of it (the root is not one it can see).
+        let copy = body(json!({"rootProfileId": private, "appId": 2, "clientId": i, "name": "", "title": "T"}));
+        assert_eq!(s.profile_create(&on_i, copy).await.unwrap_err().status(), StatusCode::BAD_REQUEST);
+        // ...nor name ZZRUM as the client (it does not manage it).
+        let as_m = body(json!({"id": private, "appId": 2, "clientId": m, "name": "x"}));
+        assert_eq!(s.profile_create(&on_i, as_m).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+
+        // X2, the design rule: ZZRUM edits the profile handed down by ZZRUL by its id: the edit
+        // makes ZZRUM's OWN copy (an override), and ZZRUL's profile is not written.
+        let mine = body(json!({"id": parent, "appId": 2, "clientId": m, "name": "", "description": "Below"}));
+        let copy = s.profile_create(&on_m, mine).await.unwrap();
+        let copy_id = copy.id.unwrap();
+        assert_ne!(copy_id, parent);
+        let row = stored(copy_id).await;
+        assert_eq!((row.client_id, row.root_profile_id, row.description.as_deref()), (Some(m), Some(parent), Some("Below")));
+        assert_eq!(stored(parent).await.description.as_deref(), Some("Parent"), "the original above is untouched");
+        // Again by the root's id (or by its copy's): the same copy is edited, not doubled.
+        let again = body(json!({"id": parent, "appId": 2, "clientId": m, "name": "", "description": "Below 2"}));
+        assert_eq!(s.profile_create(&on_m, again).await.unwrap().id, Some(copy_id));
+        let by_copy = body(json!({"id": copy_id, "appId": 2, "clientId": m, "name": "", "description": "Below 3"}));
+        assert_eq!(s.profile_create(&on_m, by_copy).await.unwrap().id, Some(copy_id));
+        assert_eq!(fx.count(&format!("SELECT COUNT(*) FROM security_profile WHERE ROOT_PROFILE_ID = {parent} AND CLIENT_ID = {m}")).await, 1);
+        assert_eq!(stored(parent).await.description.as_deref(), Some("Parent"));
+        // The owner still edits its own in place, and a forged rootProfileId does not turn it
+        // into an override (the stored row decides).
+        let own_edit = body(json!({"id": private, "appId": 2, "clientId": m, "name": format!("zz xm {run}"), "description": "Edited", "rootProfileId": parent}));
+        let edited = s.profile_create(&on_m, own_edit).await.unwrap();
+        assert_eq!((edited.id, edited.root_profile_id), (Some(private), None));
+        assert_eq!(stored(private).await.description.as_deref(), Some("Edited"));
+        // The managing client edits the profile of the client below it in place, as before.
+        let from_c = body(json!({"id": private, "appId": 2, "clientId": m, "name": format!("zz xm {run}"), "description": "By parent"}));
+        let mut owner_c = on_c.clone();
+        owner_c.user.string_authorities.as_mut().unwrap().push("Authorities.ROLE_Owner".into());
+        assert_eq!(s.profile_create(&owner_c, from_c).await.unwrap().id, Some(private));
+
+        // X10: who may hold which profile.
+        assert!(!s.has_access_to_profiles(i, &[private]).await.unwrap(), "a sibling's private profile");
+        assert!(s.has_access_to_profiles(m, &[private]).await.unwrap(), "its own");
+        assert!(s.has_access_to_profiles(i, &[parent]).await.unwrap(), "a managing client's");
+        assert!(s.has_access_to_profiles(m, &[copy_id]).await.unwrap(), "its own copy");
+        assert!(!s.has_access_to_profiles(i, &[copy_id]).await.unwrap(), "a sibling's copy");
+        assert!(!s.has_access_to_profiles(c, &[private]).await.unwrap(), "a client below's private profile is not the parent's to hold");
+        // ...nor may a client be restricted to a sibling's profile (which would list it).
+        assert_eq!(s.profile_restrict_client(&sys, private, i).await.unwrap(), None);
+
+        // X17: read by id.
+        assert!(s.profile_read(&on_i, private).await.unwrap().is_none(), "a sibling's: not found");
+        assert!(s.profile_read(&on_m, private).await.unwrap().is_some());
+        assert!(s.profile_read(&on_c, private).await.unwrap().is_some(), "a client below's, read by its manager");
+        assert!(s.profile_read(&on_i, parent).await.unwrap().is_some(), "handed down");
         fx.finish().await;
     }
 }

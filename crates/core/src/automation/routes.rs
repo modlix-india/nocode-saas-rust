@@ -234,8 +234,19 @@ async fn test(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> Response
         let client = match automation.get("clientCode").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()) {
             Some(c) if c == own || ctx.auth.ca.is_system_client() => c.to_string(),
             Some(_) => return Ok(coded(StatusCode::FORBIDDEN, "You can only test your own automations.")),
-            None => own,
+            None => own.clone(),
         };
+        // XCLIENT-AUDIT F6: the caller's client must be allowed to use the app, and the steps
+        // must be ones the save-time guard would let it save.
+        if !ctx.auth.ca.is_system_client() {
+            let readable = st.inner().integrations.checks.security.has_read_access(&app, &own).await?.unwrap_or(false);
+            if !readable && ctx.auth.verified_app_code() != Some(app.as_str()) {
+                return Ok(coded(StatusCode::FORBIDDEN, "You can only test automations of an app your business uses."));
+            }
+        }
+        if let Err(e) = super::guard::check_steps_in_store(st.inner().definitions.store(), &ctx.auth.ca, &jdoc, &app, &client).await {
+            return Ok(coded(e.status(), &e.text()));
+        }
         let runner = event_runner(s, &app, &client, draft).await?;
         let engine = s.engine.clone();
         let auto = Value::Object(automation.clone());

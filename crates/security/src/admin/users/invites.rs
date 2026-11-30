@@ -509,6 +509,23 @@ impl Admin {
         }
     }
 
+    /// XCLIENT-AUDIT X10 (2026-11-28): may the inviter hand out this profile: SYSTEM; one its own
+    /// client may hold (its tree's or the app owner's, within its restrictions); or one made by a
+    /// client strictly below it.
+    async fn inviter_reaches_profile(&self, ca: &ContextAuth, profile_id: u64) -> AuthResult<bool> {
+        if ca.is_system_client() {
+            return Ok(true);
+        }
+        let own = ca.user.client_id();
+        if self.profile_visible_to_client(own, profile_id, true).await? {
+            return Ok(true);
+        }
+        match self.db.profile(profile_id).await?.and_then(|r| r.client_id) {
+            Some(c) if c != own => self.is_client_being_managed_by(own, c).await,
+            _ => Ok(false),
+        }
+    }
+
     /// `createInvite`.
     pub async fn invite_create(&self, ca: &ContextAuth, mut i: Invite) -> AuthResult<Value> {
         pre_authorize(ca, &["Authorities.User_CREATE"])?;
@@ -528,7 +545,10 @@ impl Admin {
             }
         }
         if let Some(p) = i.profile_id {
-            if !self.has_access_to_profiles(ca.user.client_id(), &[p]).await? {
+            // XCLIENT-AUDIT X10 (2026-11-28): the inviter must be able to read the profile (its
+            // client's tree, a client it manages, SYSTEM); the invited client must be able to hold
+            // it, checked below. Java checked only the inviter's app access.
+            if !self.inviter_reaches_profile(ca, p).await? {
                 return Err(refused());
             }
         }
@@ -1646,6 +1666,40 @@ mod live {
         let (st, v) = fx.http_with("POST", "/users/invite", &h, Some(json!({"clientId": m, "emailId": format!("zzrl{}u1@example.invalid", fx.run)}))).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         assert_eq!(rec.0.lock().unwrap().pop().map(|e| url_prefix(&e)), Some(expected));
+        fx.finish().await;
+    }
+
+    /// XCLIENT-AUDIT X10 (2026-11-28): an invite never hands out a sibling's private profile,
+    /// whoever sends it; a parent still invites into the client below with that client's profile.
+    #[tokio::test]
+    async fn invites_never_hand_out_a_siblings_profile() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let run = fx.run.clone();
+        let mail = |t: &str| format!("zzrl{run}{t}@example.invalid");
+        let mk = |client: u64, n: &str| {
+            super::super::profiles::profile_from_body(json!({"appId": 2, "clientId": client, "name": format!("zz {n} {run}")}).as_object().unwrap()).unwrap()
+        };
+        let of_m = s.profile_create(&sys, mk(m, "xim")).await.unwrap().id.unwrap();
+        let of_i = s.profile_create(&sys, mk(i, "xii")).await.unwrap().id.unwrap();
+        let new = |email: &str, p: u64| Invite { email_id: Some(email.to_string()), profile_id: Some(p), ..Default::default() };
+        let (e, a) = (fx.user(m, "xe").await, fx.user(c, "xa").await);
+        let mut on_m = fx.as_user(&e, "ZZRUM", &["Authorities.User_CREATE", "Authorities.ROLE_Owner"]);
+        on_m.url_app_code = None;
+        let mut on_c = fx.as_user(&a, "ZZRUL", &["Authorities.User_CREATE", "Authorities.ROLE_Owner"]);
+        on_c.url_app_code = None;
+        // Attack: ZZRUM's owner invites into its own client with ZZRUI's private profile.
+        assert_eq!(err(s.invite_create(&on_m, new(&mail("xs1"), of_i)).await).0, StatusCode::FORBIDDEN);
+        // ...nor does SYSTEM's say-so make ZZRUM able to hold it.
+        let into_m = Invite { client_id: Some(m), ..new(&mail("xs2"), of_i) };
+        assert_eq!(s.invite_create(&sys, into_m).await.unwrap_err().code(), "SEC.INVITE_PROFILE_NO_APP_ACCESS");
+        assert!(s.db.invite_with_identity(Some(m), Some(&mail("xs1")), None).await.unwrap().is_none(), "no invite written");
+        // Legit: its own profile, and ZZRUL's owner inviting into ZZRUM with ZZRUM's profile.
+        let own = s.invite_create(&on_m, new(&mail("xs3"), of_m)).await.unwrap();
+        assert!(s.invite_revoke(&sys, own["userRequest"]["inviteCode"].as_str().unwrap()).await.unwrap());
+        let below = s.invite_create(&on_c, Invite { client_id: Some(m), ..new(&mail("xs4"), of_m) }).await.unwrap();
+        assert!(s.invite_revoke(&sys, below["userRequest"]["inviteCode"].as_str().unwrap()).await.unwrap());
         fx.finish().await;
     }
 

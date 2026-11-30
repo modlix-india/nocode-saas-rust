@@ -266,15 +266,21 @@ impl<K: Kind> OverridableService<K> {
             return Ok(false);
         };
         let mine = ca.client_code();
+        // An EXPLICIT app's owner and explicit owner share its base copies: everyone reads them,
+        // but only those two write them. Any other edit row holder wrote the owner's base copy
+        // that every client of the app inherits (XCLIENT-AUDIT F13, A2); it now writes only
+        // what it manages, as for any other app.
+        let explicit_writer = explicit.client_code.as_deref() == Some(mine) || explicit.explicit_owner_client_code.as_deref() == Some(mine);
         let managed = if mine == client {
             true
-        } else if explicit.is_explicit() {
+        } else if explicit.is_explicit() && (!write || explicit_writer) {
             explicit.client_code.as_deref() == Some(client) || explicit.explicit_owner_client_code.as_deref() == Some(client)
         } else if write {
             dir.does_client_manage_client_code(mine, client).await?
         } else {
-            let url = ca.url_client_code.as_deref().unwrap_or("");
-            let order = self.commons().store.inheritance_order(app, url, mine).await?;
+            // The header client only where the caller may follow it (XCLIENT-AUDIT H1).
+            let url = self.commons().store.trusted_url_client(ca, true).await?;
+            let order = self.commons().store.inheritance_order(app, &url, mine).await?;
             order.iter().any(|c| c == mine) && order.iter().any(|c| c == client)
         };
         if !managed {
@@ -339,6 +345,9 @@ impl<K: Kind> OverridableService<K> {
         if entity.get("clientCode").is_none_or(JValue::is_null) {
             entity.insert("clientCode".into(), JValue::Str(ca.client_code().to_string()));
         }
+        if !self.base_client_allowed(ca, &entity).await? {
+            return Err(self.commons().messages.refusal(ca, StatusCode::FORBIDDEN, msg::FORBIDDEN_CREATE, &[self.object_name()]));
+        }
         self.check_if_exists(&entity).await?;
         let allowed = self
             .access_check(ca, Method::Create, str_field(&entity, "appCode"), str_field(&entity, "clientCode"), true)
@@ -360,6 +369,27 @@ impl<K: Kind> OverridableService<K> {
         self.evict_recursively_of(&read).await?;
         self.kind().after_create(self.commons(), &read).await?;
         Ok(read)
+    }
+
+    /// A `baseClientCode` the new object may stand on (XCLIENT-AUDIT H2): none, the client's
+    /// own base ([`Self::base_client_code_of`]) or one of its managing clients, or a client
+    /// whose objects in the app the caller may read (a fork of what it read). A body naming any
+    /// other client made the caller's row merge that client's private copy on every read.
+    async fn base_client_allowed(&self, ca: &ContextAuthentication, entity: &JMap) -> AppResult<bool> {
+        let Some(base) = str_field(entity, "baseClientCode").filter(|b| !b.trim().is_empty()) else {
+            return Ok(true);
+        };
+        let (app, client) = (str_field(entity, "appCode").unwrap_or(""), str_field(entity, "clientCode").unwrap_or(""));
+        if base == client || app.trim().is_empty() {
+            return Ok(true);
+        }
+        if self.base_client_code_of(app, client).await?.as_deref() == Some(base) {
+            return Ok(true);
+        }
+        if self.commons().directory().client_hierarchy_codes(client).await?.iter().skip(1).any(|c| c == base) {
+            return Ok(true);
+        }
+        self.access_check(ca, Method::Read, Some(app), Some(base), false).await
     }
 
     /// `checkIfExists`: 409 when the client already has an object of that name.
@@ -554,11 +584,15 @@ impl<K: Kind> OverridableService<K> {
 
     /// `createForClient`: a live derived copy of `id` for `client`; `None` for an unknown id
     /// (Java answers an empty 200).
+    /// The source is read as the caller may read it ([`Self::read`]: a 404 for one it may not,
+    /// which `readInternal` never asked: XCLIENT-AUDIT H2), so a kind's reply rules apply to the
+    /// copy too (another client's connection comes without its credentials).
     pub async fn create_for_client(&self, ca: &ContextAuthentication, id: &str, client: &str) -> AppResult<Option<JMap>> {
-        match self.read_internal(id).await? {
-            Some(merged) => Ok(Some(self.fork_from(ca, merged, client, None).await?)),
-            None => Ok(None),
+        if self.find_by_id(id).await?.is_none() {
+            return Ok(None);
         }
+        let source = self.read(ca, id).await?;
+        Ok(Some(self.fork_from(ca, source, client, None).await?))
     }
 
     /// `forkForClient`: a never-published derived copy of `base`, seeded with its merged

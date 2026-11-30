@@ -369,6 +369,20 @@ impl Admin {
         Ok(u)
     }
 
+    /// XCLIENT-AUDIT X17 (2026-11-28): `GET users/{id}/app/{appId}/assignedProfiles` had no check
+    /// at all. One's own user, SYSTEM, or a user of a client the caller's client is or manages
+    /// (any level); anyone else is not found.
+    pub async fn require_user_visible(&self, ca: &ContextAuth, id: u64) -> AuthResult<()> {
+        if id == ca.user.id() && ca.authenticated {
+            return Ok(());
+        }
+        let u = self.user_dao_read(id).await?;
+        if ca.is_system_client() || self.is_client_being_managed_by(ca.user.client_id(), u.client_id).await? {
+            return Ok(());
+        }
+        Err(super::common::not_found("User", id))
+    }
+
     /// `AbstractSecurityUpdatableDataService.update(entity)` with `UserService.updatableEntity`.
     pub async fn user_store_update(&self, ca: &ContextAuth, entity: &User) -> AuthResult<User> {
         self.user_store_write(ca, entity, has_any(ca, &["Authorities.User_UPDATE"])).await
@@ -506,6 +520,17 @@ impl Admin {
             // `getClientTypeNCodeNClientLevel(null)`: the cache key cannot be made.
             return Err(AuthError::internal("Cannot invoke \"Object.toString()\" because \"args[0]\" is null"));
         }
+        // XCLIENT-AUDIT X3 (2026-11-28): every check runs on the STORED user's client. Java checked
+        // the body's `clientId`, so a caller naming its own client could rewrite any user's e-mail
+        // (and take the account over with a password reset). A body naming another client is
+        // refused; a user the caller cannot read is not found.
+        if e.client_id != existing.client_id {
+            return Err(refused());
+        }
+        if e.id != ca.user.id() && !ca.is_system_client() && !self.caller_manages_client(ca, existing.client_id).await? {
+            let (caller, target) = (self.dir().hierarchy(ca.user.client_id()).await?, self.dir().hierarchy(existing.client_id).await?);
+            return Err(if may_read_user_of(&caller, &target) { refused() } else { super::common::not_found("User", e.id) });
+        }
         let Some(client_type) = self.dir().type_code_level(e.client_id).await? else { return Err(refused()) };
         let same_ids = existing.user_name() == e.user_name() && existing.email_id() == e.email_id() && existing.phone_number() == e.phone_number();
         // The stored (raw) identifiers against the edit's, as `Objects.equals` on the getters.
@@ -636,7 +661,14 @@ impl Admin {
             return self.users_page(ca, page, cond, fill).await;
         }
         let sub_org = self.current_user_sub_org(ca).await?;
-        let managed: Vec<u64> = self.db.client_ids_of_managers(&sub_org).await?.into_iter().filter(|c| *c != own).collect();
+        // XCLIENT-AUDIT X9 (2026-11-28): only clients below the caller's own; a manager row naming
+        // SYSTEM, a parent or a sibling (made before managers.rs checked the hierarchy) shows nothing.
+        let mut managed: Vec<u64> = Vec::new();
+        for c in self.db.client_ids_of_managers(&sub_org).await? {
+            if c != own && self.is_client_being_managed_by(own, c).await? {
+                managed.push(c);
+            }
+        }
         let ids_in = crate::internal::clients::ids_in;
         let any = |conditions: Vec<Cond>| Cond::Complex { and: false, conditions, negate: false };
         let sub_cond = ids_in("id", &sub_org);
@@ -814,13 +846,16 @@ impl Admin {
         if !ca.is_system_client() && !self.caller_manages_client(ca, u.client_id).await? {
             return Err(refused());
         }
-        if !self.user_has_access_to_roles(ca, u.client_id, &[role_id]).await? {
+        // XCLIENT-AUDIT X19 (2026-11-28): the role as stored (a role the caller cannot see is not
+        // found), and whether the USER's client may hold it in the role's own app; Java passed the
+        // user's client id as the app id and checked the caller's hierarchy.
+        let role = self.role_read_checked(ca, role_id).await?;
+        if !self.client_can_hold_role(u.client_id, &role).await? {
             return Err(refused());
         }
         if !self.sub_org_allows(ca, u.client_id, user_id).await? {
             return Err(refused());
         }
-        let role = self.role_read_checked(ca, role_id).await?;
         let added = self.db.add_role_to_user(user_id, role_id).await?;
         if added {
             assignment(&self.db, None, object::USER, true, user_id, Some(u.client_id), format!("{ASSIGNED_ROLE}{}", role.name.unwrap_or_else(|| "null".into())));
@@ -1073,6 +1108,7 @@ rp2!(remove_profile, "/users/{userId}/removeProfile/{profileId}", |s, r, ca, u, 
 
 rp2!(assigned_profiles, "/users/{userId}/app/{appId}/assignedProfiles", |s, r, ca, u, a| {
     let (u, a) = (to_u64(&u)?, to_u64(&a)?);
+    s.require_user_visible(&ca, u).await?;
     let list = s.assigned_profiles(&ca, u, Some(a), true).await?;
     Ok(json(&Value::Array(list.iter().map(|p| p.to_json()).collect())))
 });
@@ -1600,6 +1636,79 @@ mod live {
         assert!(s.user_assign_profile(&owner, u.id, root).await.unwrap());
         assert!(s.user_remove_profile(&owner, u.id, root).await.unwrap());
         assert!(s.db.assigned_profile_ids(u.id, Some(2)).await.unwrap().is_empty());
+        fx.finish().await;
+    }
+
+    /// XCLIENT-AUDIT X3, X17, X19 (2026-11-28): `PUT users/{id}` decides on the STORED user's
+    /// client (a body naming the caller's own client no longer opens another client's user to an
+    /// e-mail rewrite); assigned profiles are read only for a visible user; a role is held only
+    /// when the user's client may hold it in the role's own app.
+    #[tokio::test]
+    async fn cross_client_user_edits_and_roles() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let a = fx.user(c, "xa").await;
+        let e = fx.user(m, "xe").await;
+        let x = fx.user(i, "xx").await;
+        let editor = &["Authorities.User_READ", "Authorities.User_UPDATE", "Authorities.Role_READ", "Authorities.Profile_READ"];
+        let mut on_i = fx.as_user(&x, "ZZRUI", editor);
+        on_i.user.string_authorities.as_mut().unwrap().push(OWNER_ROLE.into());
+        let mut on_m = fx.as_user(&e, "ZZRUM", editor);
+        on_m.user.string_authorities.as_mut().unwrap().push(OWNER_ROLE.into());
+        let mut on_c = fx.as_user(&a, "ZZRUL", editor);
+        on_c.user.string_authorities.as_mut().unwrap().push(OWNER_ROLE.into());
+        let steal = format!("zzrl{}xsteal@example.invalid", fx.run);
+
+        // X3 attack: the sibling's owner rewrites ZZRUM's user's e-mail naming its own client.
+        let mut forged = s.user_dao_read(e.id).await.unwrap();
+        forged.client_id = i;
+        forged.email_id = Some(steal.clone());
+        assert_eq!(status(s.user_update(&on_i, &forged).await).0, StatusCode::FORBIDDEN, "body client is not the stored one");
+        // ...or naming the user's real client: not found (a sibling's user is not readable).
+        forged.client_id = m;
+        assert_eq!(status(s.user_update(&on_i, &forged).await).0, StatusCode::NOT_FOUND);
+        // ...or upward: ZZRUM's owner on ZZRUL's user, with its own client or ZZRUL's.
+        let mut up = s.user_dao_read(a.id).await.unwrap();
+        up.email_id = Some(steal.clone());
+        up.client_id = m;
+        assert_eq!(status(s.user_update(&on_m, &up).await).0, StatusCode::FORBIDDEN);
+        up.client_id = c;
+        assert_eq!(status(s.user_update(&on_m, &up).await).0, StatusCode::FORBIDDEN, "readable (its direct manager), not editable");
+        // ...and PATCH with a clientId: the same refusal.
+        let o = |v: serde_json::Value| v.as_object().unwrap().clone();
+        assert_eq!(status(s.user_patch(&on_m, a.id, &o(json!({"clientId": m, "emailId": steal}))).await).0, StatusCode::FORBIDDEN);
+        assert_eq!(s.user_dao_read(e.id).await.unwrap().email_id, e.email_id, "untouched");
+        assert_eq!(s.user_dao_read(a.id).await.unwrap().email_id, a.email_id, "untouched");
+        // Legit: ZZRUL's owner edits ZZRUM's user (a client below), and one's own record.
+        let mut fine = s.user_dao_read(e.id).await.unwrap();
+        fine.last_name = Some("Managed".into());
+        assert_eq!(s.user_update(&on_c, &fine).await.unwrap().last_name.as_deref(), Some("Managed"));
+        let mut me = s.user_dao_read(x.id).await.unwrap();
+        me.last_name = Some("Self".into());
+        assert_eq!(s.user_update(&on_i, &me).await.unwrap().last_name.as_deref(), Some("Self"));
+
+        // X17: assigned profiles only of a visible user.
+        assert_eq!(status(s.require_user_visible(&on_i, e.id).await).0, StatusCode::NOT_FOUND, "a sibling's user");
+        assert_eq!(status(s.require_user_visible(&on_m, a.id).await).0, StatusCode::NOT_FOUND, "a managing client's user");
+        s.require_user_visible(&on_c, e.id).await.unwrap();
+        s.require_user_visible(&on_i, x.id).await.unwrap();
+        s.require_user_visible(&sys, e.id).await.unwrap();
+
+        // X19: a role of ZZRUM (no app) is not ZZRUI's to hold, ZZRUL's is (a managing client's).
+        let role_m = s.role_create(&sys, Role { client_id: Some(m), name: Some(format!("zz xrm {}", fx.run)), ..Default::default() }).await.unwrap();
+        let role_c = s.role_create(&sys, Role { client_id: Some(c), name: Some(format!("zz xrc {}", fx.run)), ..Default::default() }).await.unwrap();
+        assert!(!s.client_can_hold_role(i, &role_m).await.unwrap());
+        assert!(s.client_can_hold_role(m, &role_m).await.unwrap());
+        assert!(!s.client_can_hold_role(c, &role_m).await.unwrap(), "a role below is not the parent's");
+        assert!(s.client_can_hold_role(i, &role_c).await.unwrap());
+        assert_eq!(status(s.user_assign_role(&sys, x.id, role_m.id).await).0, StatusCode::FORBIDDEN);
+        assert!(s.user_assign_role(&sys, x.id, role_c.id).await.unwrap());
+        assert!(s.user_remove_role(&sys, x.id, role_c.id).await.unwrap());
+        // The owner of ZZRUM cannot even see ZZRUL's private role (not in any profile it sees).
+        assert_eq!(status(s.user_assign_role(&on_m, e.id, role_c.id).await).0, StatusCode::NOT_FOUND);
+        assert!(s.user_assign_role(&on_m, e.id, role_m.id).await.unwrap());
+        assert!(s.user_remove_role(&on_m, e.id, role_m.id).await.unwrap());
         fx.finish().await;
     }
 

@@ -497,9 +497,15 @@ pub async fn add_client_access_after_registration(s: &AdminState, ca: &ContextAu
 /// `addFilesAccessPath(ca, client, appCode)`: the app's file access paths for the new client,
 /// made in the files service. `None` for an unknown app.
 pub async fn add_files_access_path(s: &AdminState, files: &dyn Files, ca: &ContextAuth, client: &Client, app_code: Option<&str>) -> AuthResult<Option<bool>> {
+    add_files_access_path_from(s, files, ca.logged_in_from_client_id.unwrap_or(0), client, app_code).await
+}
+
+/// `add_files_access_path` with the registration rows of `url_client_id` (the URL client of an
+/// anonymous sign-up, the caller's own client otherwise).
+async fn add_files_access_path_from(s: &AdminState, files: &dyn Files, url_client_id: u64, client: &Client, app_code: Option<&str>) -> AuthResult<Option<bool>> {
     let Some(app) = app_by_code(s, app_code).await? else { return Ok(None) };
     let level = s.client_level_type(client.id(), app.id).await?;
-    let k = RegKey::of(app.id, app.client_id, ca.logged_in_from_client_id.unwrap_or(0), client, level);
+    let k = RegKey::of(app.id, app.client_id, url_client_id, client, level);
     let rows = k.rows(s, "security_app_reg_file_access", "ACCESS_NAME, WRITE_ACCESS, PATH, ALLOW_SUB_PATH_ACCESS, RESOURCE_TYPE", "").await?;
     for r in rows {
         let path = AccessPath {
@@ -1096,6 +1102,17 @@ fn stored_secret(u: &User, t: Option<SecretType>) -> AuthResult<Option<String>> 
 pub async fn evoke_registration_events(s: &AdminState, info: &RequestInfo, ca: &ContextAuth, r: RegRequest) -> AuthResult<Option<bool>> {
     let t = r.input_pass_type();
     let Some(user_id) = r.user_id else { return Err(err(StatusCode::NOT_FOUND, OBJECT_NOT_FOUND, &["User", "null"])) };
+    // X15: only the user themself, or a caller managing their client, may replay the events; an
+    // anonymous caller naming any user id would otherwise add failed sign-in attempts to that
+    // user (towards a lockout) and publish their registration events.
+    let target_client = s.dir().user(user_id).await?.map(|u| u.client_id);
+    let sees = match target_client {
+        Some(c) if ca.authenticated => super::guard::sees_client(s, ca, c).await?,
+        _ => false,
+    };
+    if !super::guard::may_evoke_events(ca.authenticated, ca.user.id(), user_id, sees) {
+        return Err(err(StatusCode::NOT_FOUND, OBJECT_NOT_FOUND, &["User", &user_id.to_string()]));
+    }
     let (user, _) = s.user_for_context(ca.url_app_code.as_deref(), user_id).await?;
     let Some(client) = s.dir().client(user.client_id).await? else { return Ok(None) };
     let secret = stored_secret(&user, t)?;
@@ -1109,18 +1126,45 @@ pub async fn evoke_registration_events(s: &AdminState, info: &RequestInfo, ca: &
 /// `registerApp(appCode, clientId, userId)`: an existing client, through its owner, registered
 /// on one more app. 409 when the user is not an owner or the app or client is unknown.
 pub async fn register_app(s: &AdminState, files: &dyn Files, ca: &ContextAuth, app_code: &str, client_id: u64, user_id: u64) -> AuthResult<bool> {
+    // The social sign-up join: the registering context, whose client is the site's URL client.
+    register_app_from(s, files, ca, ca.logged_in_from_client_id.unwrap_or(0), app_code, client_id, user_id).await
+}
+
+/// `POST clients/appRegister` (X5): `Client_UPDATE`; the caller manages the client (SYSTEM, its
+/// own or a managed one); the user belongs to that client; the app takes registrations
+/// (`REGISTRATION_TYPE`) for the caller's client; and the registration rows are the caller's own
+/// client's (the token client), never the URL client it signed in on.
+pub async fn app_register(s: &AdminState, files: &dyn Files, ca: &ContextAuth, app_code: &str, client_id: u64, user_id: u64) -> AuthResult<bool> {
+    super::common::pre_authorize(ca, "Authorities.Client_UPDATE")?;
+    let none = || err(StatusCode::CONFLICT, NO_REGISTRATION_AVAILABLE, &[]);
+    if !super::guard::sees_client(s, ca, client_id).await? {
+        return Err(super::guard::hidden("Client", client_id));
+    }
+    let user_client = s.dir().user(user_id).await?.map(|u| u.client_id);
+    if user_client != Some(client_id) {
+        return Err(super::guard::hidden("User", user_id));
+    }
+    let Some(app) = s.dir().app_by_code(app_code).await? else { return Err(none()) };
+    let own = ca.user.client_id();
+    let reg_prop = app_prop(s, ca, own, None, Some(&app.app_code), REG_TYPE).await?;
+    if reg_prop_refuses(&reg_prop) {
+        return Err(no_registration());
+    }
+    register_app_from(s, files, ca, own, app_code, client_id, user_id).await
+}
+
+async fn register_app_from(s: &AdminState, files: &dyn Files, ca: &ContextAuth, lif: u64, app_code: &str, client_id: u64, user_id: u64) -> AuthResult<bool> {
     let none = || err(StatusCode::CONFLICT, NO_REGISTRATION_AVAILABLE, &[]);
     if !s.check_if_user_is_owner(user_id).await? {
         return Err(none());
     }
     let Some(app) = s.dir().app_by_code(app_code).await? else { return Err(none()) };
     let Some(client) = s.dir().client(client_id).await? else { return Err(none()) };
-    let lif = ca.logged_in_from_client_id.unwrap_or(0);
     add_client_registration_objects(s, app.id, app.client_id, lif, &client).await?;
     if add_client_access_after_registration(s, ca, Some(&app.app_code), lif, &client).await?.is_none() {
         return Err(none());
     }
-    if add_files_access_path(s, files, ca, &client, Some(app_code)).await?.is_none() {
+    if add_files_access_path_from(s, files, lif, &client, Some(app_code)).await?.is_none() {
         return Err(none());
     }
     s.add_default_profiles(app.id, app.client_id, lif, &client, user_id).await?;
@@ -1176,7 +1220,7 @@ web_route!(app_register_route, AdminState, "/clients/appRegister", true, |s, r, 
     let client_id = to_u64(req_str(&r.params, "clientId")?)?;
     let user_id = to_u64(req_str(&r.params, "userId")?)?;
     let files = FilesUpstream(s.files.as_ref());
-    Ok(json_resp(&Value::Bool(register_app(&s, &files, &ca, &app_code, client_id, user_id).await?)))
+    Ok(json_resp(&Value::Bool(app_register(&s, &files, &ca, &app_code, client_id, user_id).await?)))
 });
 
 #[cfg(test)]

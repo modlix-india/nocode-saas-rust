@@ -524,6 +524,7 @@ impl AppDataService {
         if !has_authority(Gate::Read.expression(s))? || !has_authority(Gate::Update.expression(s))? {
             return Err(super::gate_refusal(Gate::Update.message(), &s.name));
         }
+        self.app_level_tenant_check(s, Gate::Update).await?;
         let Some(current) = t.backend.engine.lock_row(&ctx(), &t.client, t.backend.conn(), s, id).await? else {
             return Err(CoreError::from(appdata::AppDataError::object_not_found(&s.name, id)));
         };
@@ -574,6 +575,7 @@ impl AppDataService {
         if !has_authority(Gate::Create.expression(s))? {
             return Err(super::gate_refusal(Gate::Create.message(), &s.name));
         }
+        self.app_level_tenant_check(s, Gate::Create).await?;
         Ok(t.backend.engine.next_sequence(&ctx(), &t.client, t.backend.conn(), s, key, start).await?)
     }
 }

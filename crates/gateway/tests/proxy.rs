@@ -398,6 +398,20 @@ async fn url_codes_in_front_of_api_count_for_a_real_app_and_client() {
     assert_eq!(codes_of(&b), ("a".into(), "C".into()));
     assert_eq!(calls(), before);
 
+    // XCLIENT-AUDIT G1: an internal path through the public edge (nginx's X-Real-IP), or from a
+    // peer outside the platform's networks, never reaches a unit.
+    let (s, _, _) = call(
+        &app,
+        req("GET", "/api/ui/internal/cache", &[("host", "leadzump.ai"), ("clientcode", "C"), ("appcode", "a"), ("x-real-ip", "1.2.3.4")], ""),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let mut outside = req("GET", "/api/files/internal/secured/createKey", &[("host", "leadzump.ai"), ("clientcode", "C"), ("appcode", "a")], "");
+    outside.extensions_mut().insert(ConnectInfo("203.0.113.9:4000".parse::<SocketAddr>().unwrap()));
+    let (s, _, _) = call(&app, outside).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    assert_eq!(calls(), before, "refused before any lookup");
+
     // Security failing: the host decides, and the failure is not cached.
     *fake.access_down.lock().unwrap() = true;
     let (s, _, b) = call(&app, get("/leadzump/NEW/api/x")).await;

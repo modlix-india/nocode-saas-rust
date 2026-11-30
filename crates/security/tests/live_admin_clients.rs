@@ -479,9 +479,10 @@ async fn scratch_client_lifecycle() {
         eprintln!("skipped: no ZZPRUS scratch client");
         return;
     };
-    // A second client with the same code: the insert itself is refused.
+    // A second client with the same code: refused as a conflict before the insert
+    // (XCLIENT-AUDIT 2026-11-28; Java answered the insert's 500).
     let r = l.call("POST", "/clients", &sys(), Some(json!({"code": "ZZPRUS", "name": "ZZ", "typeCode": "BUS", "businessType": "COMMON", "timeZone": "Asia/Kolkata"}))).await;
-    assert_eq!(r.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(r.status, StatusCode::CONFLICT);
     // A parent the caller does not manage, and no authority to create at all.
     let r = l.call("POST", "/clients", &owner(), Some(json!({"name": "ZZ", "parentClientId": 1}))).await;
     assert_eq!((r.status, r.message().as_str()), (StatusCode::FORBIDDEN, "Cannot create Client under the selected parent for the selected client"));
@@ -631,10 +632,18 @@ async fn scratch_registration() {
     let r = l.call("POST", "/clients/register", &on_app, Some(indv.clone())).await;
     assert_eq!((r.status, r.message()), (StatusCode::CONFLICT, format!("User {email} already exists. Please try to login / reset your password.")));
 
-    // The events again: nothing to sign in with for OTP; no type at all is Java's NPE.
-    let r = l.call("GET", "/clients/register/events", &on_app, Some(json!({"userId": uid, "passType": "OTP"}))).await;
+    // The events again. XCLIENT-AUDIT X15: Java let an anonymous caller name any user id (adding
+    // failed sign-in attempts to that user and publishing their events); now only the user, or a
+    // caller managing their client, may: anonymous is the user's 404.
+    for body in [json!({"userId": uid, "passType": "OTP"}), json!({"userId": uid})] {
+        let r = l.call("GET", "/clients/register/events", &on_app, Some(body)).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{}", r.body);
+    }
+    // SYSTEM (which manages the new client): nothing to sign in with for OTP; no type at all is
+    // Java's NPE.
+    let r = l.call("GET", "/clients/register/events", &sys(), Some(json!({"userId": uid, "passType": "OTP"}))).await;
     assert_eq!((r.status, r.body.as_str()), (StatusCode::OK, ""));
-    assert_eq!(l.status("GET", "/clients/register/events", &on_app, Some(json!({"userId": uid}))).await, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(l.status("GET", "/clients/register/events", &sys(), Some(json!({"userId": uid}))).await, StatusCode::INTERNAL_SERVER_ERROR);
     let r = l.call("GET", "/clients/register/events", &on_app, Some(json!({}))).await;
     assert_eq!((r.status, r.message().as_str()), (StatusCode::NOT_FOUND, "User with id null not found"));
 
@@ -675,6 +684,9 @@ async fn scratch_registration() {
 /// data: `(method, path, user, clientCode, appCode, other headers, body, status)`. Ids that vary
 /// with the data are placeholders read here as the script reads them. Writes nothing (the
 /// refusals stop before any write); the renewal sweep is only sent as a non-SYSTEM caller.
+/// XCLIENT-AUDIT 2026-11-28 departs from Java on purpose: FIN (user 110) reading SYSTEM's or an
+/// unmanaged client's policy row by id is 404 (X17, Java 200), and its certificate request on
+/// another client's URL is that URL's 404 before the "request exists" 409 is said (X16).
 #[rustfmt::skip]
 const SWEEP: &[(&str, &str, Option<u64>, Option<&str>, Option<&str>, &[(&str, &str)], Option<&str>, u16)] = &[
     ("GET", "/clientOtpPolicy?size=3", Some(142), Some("SYSTEM"), Some("appbuilder"), &[], None, 200),
@@ -794,20 +806,20 @@ const SWEEP: &[(&str, &str, Option<u64>, Option<&str>, Option<&str>, &[(&str, &s
     ("POST", "/ssl/external", Some(142), Some("SYSTEM"), Some("appbuilder"), &[], Some("{\"urlId\": 1, \"crtKeyUpload\": \"k\", \"crt\": \"garbage\"}"), 400),
     ("GET", "/clientOtpPolicy?size=3", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
     ("POST", "/clientOtpPolicy/query", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"size\": 2, \"sort\": [{\"property\": \"id\", \"direction\": \"DESC\"}]}"), 200),
-    ("GET", "/clientOtpPolicy/{OTP_0}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
-    ("GET", "/clientOtpPolicy/{OTP_1}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
+    ("GET", "/clientOtpPolicy/{OTP_0}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
+    ("GET", "/clientOtpPolicy/{OTP_1}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("GET", "/clientOtpPolicy/999999", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("GET", "/clientOtpPolicy/x", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 400),
     ("GET", "/clientPasswordPolicy?size=3", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
     ("POST", "/clientPasswordPolicy/query", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"size\": 2, \"sort\": [{\"property\": \"id\", \"direction\": \"DESC\"}]}"), 200),
-    ("GET", "/clientPasswordPolicy/{PASSWORD_0}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
-    ("GET", "/clientPasswordPolicy/{PASSWORD_1}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
+    ("GET", "/clientPasswordPolicy/{PASSWORD_0}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
+    ("GET", "/clientPasswordPolicy/{PASSWORD_1}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("GET", "/clientPasswordPolicy/999999", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("GET", "/clientPasswordPolicy/x", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 400),
     ("GET", "/clientPinPolicy?size=3", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
     ("POST", "/clientPinPolicy/query", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"size\": 2, \"sort\": [{\"property\": \"id\", \"direction\": \"DESC\"}]}"), 200),
-    ("GET", "/clientPinPolicy/{PIN_0}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
-    ("GET", "/clientPinPolicy/{PIN_1}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 200),
+    ("GET", "/clientPinPolicy/{PIN_0}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
+    ("GET", "/clientPinPolicy/{PIN_1}", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("GET", "/clientPinPolicy/999999", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("GET", "/clientPinPolicy/x", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 400),
     ("GET", "/client-activities/1?size=2", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 403),
@@ -904,7 +916,7 @@ const SWEEP: &[(&str, &str, Option<u64>, Option<&str>, Option<&str>, &[(&str, &s
     ("DELETE", "/ssl/request?urlId=999999", Some(110), Some("FIN"), Some("appbuilder"), &[], None, 404),
     ("POST", "/ssl", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"domainNames\": [], \"urlId\": 1}"), 400),
     ("POST", "/ssl", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"urlId\": 1}"), 500),
-    ("POST", "/ssl", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"domainNames\": [\"x.com\"], \"urlId\": {URL_CERT}}"), 409),
+    ("POST", "/ssl", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"domainNames\": [\"x.com\"], \"urlId\": {URL_CERT}}"), 404),
     ("POST", "/ssl/external", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"urlId\": 1}"), 400),
     ("POST", "/ssl/external", Some(110), Some("FIN"), Some("appbuilder"), &[], Some("{\"urlId\": 1, \"crtKeyUpload\": \"k\", \"crt\": \"garbage\"}"), 400),
     ("GET", "/ssl/token/{TOKEN}", Some(142), Some("SYSTEM"), Some("appbuilder"), &[], None, 200),

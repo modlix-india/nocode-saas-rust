@@ -45,6 +45,8 @@ pub struct CoreConfig {
     pub crypto: crate::field_crypto::CryptoConfig,
     /// `[anonymous]`: what callers who are not signed in may do.
     pub anonymous: AnonymousSection,
+    /// `[internal]`: the guard on the `/internal` routes (`crate::internal_guard`).
+    pub internal: crate::internal_guard::InternalSection,
     /// `[ratelimit]`: how many function runs a minute one address may make without signing in
     /// (`crate::ratelimit`; enforce, 600 a minute, unless set).
     pub ratelimit: platform::ratelimit::RateLimitConfig,
@@ -74,6 +76,7 @@ impl Default for CoreConfig {
             seal: crate::seal_certs::SealConfig::default(),
             crypto: crate::field_crypto::CryptoConfig::default(),
             anonymous: AnonymousSection::default(),
+            internal: crate::internal_guard::InternalSection::default(),
             ratelimit: platform::ratelimit::RateLimitConfig::default(),
         }
     }

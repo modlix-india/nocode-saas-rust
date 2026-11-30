@@ -312,7 +312,7 @@ mod tests {
         assert!(e.text().contains("can only be called from a server function"), "{}", e.text());
         // Inside a definition but anonymous: refused before any call.
         let anon = Arc::new(context::RequestContext::default());
-        let e = context::with_request(anon, context::with_run(context::RunScope { owner_app_code: Some("hrms".into()) }, key.internal_execute(&args)))
+        let e = context::with_request(anon, context::with_run(context::RunScope { owner_app_code: Some("hrms".into()), ..Default::default() }, key.internal_execute(&args)))
             .await
             .unwrap_err();
         assert_eq!(e.status(), StatusCode::FORBIDDEN);
@@ -357,7 +357,7 @@ mod tests {
         let run = |f: Java<CreateSecuredKey>, args: Map<Value>| async move {
             use crate::functions::CoreFunction;
             let req = crate::testing::request(crate::testing::user(&[]), false, None);
-            context::with_request(req, context::with_run(context::RunScope { owner_app_code: Some("hrms".into()) }, async move { f.internal_execute(&args).await })).await
+            context::with_request(req, context::with_run(context::RunScope { owner_app_code: Some("hrms".into()), ..Default::default() }, async move { f.internal_execute(&args).await })).await
         };
         let args = |pairs: &[(&str, Value)]| -> Map<Value> { pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect() };
         let out = run(Java::new(CreateSecuredKey { files: files.clone() }), args(&[("path", Value::from("hrms/employees/7/a b.pdf")), ("accessLimit", Value::from(2))]))
@@ -381,7 +381,7 @@ mod tests {
         let save = Java::new(SaveSecuredFile { files });
         let a = args(&[("path", Value::from("hrms/x")), ("fileName", Value::from("a.txt")), ("base64", Value::from("data:text/plain;base64,aGVsbG8="))]);
         let req = crate::testing::request(crate::testing::user(&[]), false, None);
-        let out = context::with_request(req, context::with_run(context::RunScope { owner_app_code: Some("hrms".into()) }, save.internal_execute(&a))).await.unwrap().next().unwrap();
+        let out = context::with_request(req, context::with_run(context::RunScope { owner_app_code: Some("hrms".into()), ..Default::default() }, save.internal_execute(&a))).await.unwrap().next().unwrap();
         assert_eq!(out.get_result()["file"]["name"], Value::from("a.txt"));
         let sent = seen.lock()[1].clone();
         assert!(sent.starts_with("clientCode=SYSTEM&override=false&filePath=%2Fhrms%2Fx&fileName=a.txt|hello"), "{sent}");

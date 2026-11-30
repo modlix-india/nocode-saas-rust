@@ -189,6 +189,18 @@ pub async fn read(s: &AdminState, id: u64) -> AuthResult<Row> {
     entity::read_by_id(&s.db, &APP, id).await
 }
 
+/// `GET applications/{id}` (X17): the app when the caller may see it (SYSTEM, the owner or a
+/// client managing the owner, or a client holding an access row), else the same 404 as a
+/// missing app.
+pub async fn read_visible(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<Row> {
+    let app = read(s, id).await?;
+    let owner = entity::u64_of(&app, "clientId").unwrap_or(0);
+    if super::guard::sees_client(s, ca, owner).await? || super::dao::has_access_by_id(&s.db.pool, id, Some(ca.user.client_id()), false).await? {
+        return Ok(app);
+    }
+    Err(not_found(id))
+}
+
 /// `AppDAO.getByAppCode` (uncached).
 pub async fn by_code(s: &AdminState, code: &str) -> AuthResult<Option<Row>> {
     let sql = format!("SELECT {} FROM security_app WHERE security_app.APP_CODE = ? LIMIT 1", APP.select_list());
@@ -249,6 +261,11 @@ pub async fn find_any_apps(s: &AdminState, ca: &ContextAuth, pageable: &Pageable
         return Err(super::common::unpaged_empty_page());
     }
     let client = ca.logged_in_from_client_id.unwrap_or(0);
+    // The URL client's ANY apps are offered only to clients below it (R1: the URL client is the
+    // caller's choice, so a sibling's host must not list the sibling's apps).
+    if !s.is_client_being_managed_by(client, ca.user.client_id()).await? {
+        return Ok(page_of(vec![], pageable, 0));
+    }
     let base = cond.map(|c| crate::condition::to_sql(c, &APP.filter)).transpose()?.flatten();
     let any = Sql::text(format!("security_app.CLIENT_ID = {client} AND security_app.APP_ACCESS_TYPE = 'ANY'"));
     let sql = match base {
@@ -577,6 +594,12 @@ pub async fn add_client_access(s: &AdminState, ca: &ContextAuth, app_id: u64, cl
     let previous = level_of(&access_row(s, "APP_ID = ? AND CLIENT_ID = ?", app_id, Some(client_id)).await?);
     let user_client = ca.user.client_id();
     let app_client = entity::u64_of(&app, "clientId").unwrap_or(0);
+    // X6: SYSTEM, the owner, or a manager of the owner; edit access only from the owner (or
+    // SYSTEM). Never a self grant on someone else's ANY app.
+    let manages_owner = user_client != app_client && s.caller_manages_client(ca, app_client).await?;
+    if !super::guard::may_grant_access(ca.is_system_client(), user_client, app_client, manages_owner, write) {
+        return Err(refused());
+    }
     if !(ca.is_system_client() && app_client == user_client) {
         if !s.is_client_being_managed_by(app_client, client_id).await? {
             return Err(refused());
@@ -870,7 +893,8 @@ async fn delete_everything_related(s: &AdminState, app_id: u64, app_code: &str) 
 pub async fn delete_everything(s: &AdminState, ca: &ContextAuth, id: u64, force: bool) -> AuthResult<bool> {
     let app = read(s, id).await?;
     let app_client = entity::u64_of(&app, "clientId").unwrap_or(0);
-    let allowed = if ca.is_system_client() || app_client == ca.user.client_id() || Some(app_client) == ca.logged_in_from_client_id {
+    // X4: SYSTEM or the owner client only; the URL client signed in on is never a reason.
+    let allowed = if super::guard::may_delete_everything(ca.is_system_client(), ca.user.client_id(), app_client) {
         if force {
             true
         } else {
