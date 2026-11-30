@@ -162,21 +162,62 @@ impl Apple {
         }
     }
 
-    /// `getExistingProvisioningProfile`: the App Store profile of a bundle id, `""` when there
-    /// is none or Apple cannot be asked.
+    /// Every App Store profile of a bundle id, with its certificates and state, across all
+    /// pages (Apple returns 20 a page by default; a team with more profiles than that hid
+    /// the later ones).
+    async fn bundle_profiles(&self, bundle_apple_id: &str) -> Result<Vec<Value>> {
+        let mut req = self.http.get(self.url("/v1/profiles")).query(&[
+            ("filter[profileType]", "IOS_APP_STORE"),
+            ("include", "bundleId,certificates"),
+            ("limit", "200"),
+        ]);
+        let mut out = Vec::new();
+        for _ in 0..50 {
+            let v = self.call(req, |_, _, body| format!("Apple API error: {body}")).await?;
+            out.extend(
+                v.get("data")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter(|p| p["relationships"]["bundleId"]["data"]["id"].as_str() == Some(bundle_apple_id))
+                    .cloned(),
+            );
+            match v["links"]["next"].as_str().filter(|n| !n.is_empty()) {
+                Some(next) => req = self.http.get(next),
+                None => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// A profile builds with the configured certificate: Apple calls it `ACTIVE` and it holds
+    /// that certificate. One made with an earlier certificate (renewed every year) fails the
+    /// build with a certificate mismatch, so it is never reused.
+    fn usable(&self, p: &Value) -> bool {
+        p["attributes"]["profileState"].as_str() == Some("ACTIVE")
+            && p["relationships"]["certificates"]["data"]
+                .as_array()
+                .is_some_and(|c| c.iter().any(|c| c["id"].as_str() == Some(self.cfg.apple_certificate_id.trim())))
+    }
+
+    fn content(p: &Value) -> String {
+        p["attributes"]["profileContent"].as_str().unwrap_or("").to_string()
+    }
+
+    /// `getExistingProvisioningProfile`: the bundle's App Store profile that builds with the
+    /// configured certificate, `""` when there is none or Apple cannot be asked.
     async fn existing_profile(&self, bundle_apple_id: &str) -> String {
-        let req = self
-            .http
-            .get(self.url("/v1/profiles"))
-            .query(&[("filter[profileType]", "IOS_APP_STORE"), ("include", "bundleId")]);
-        let Ok(v) = self.call(req, |_, _, body| format!("Apple API error: {body}")).await else { return String::new() };
-        v.get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .find(|p| p["relationships"]["bundleId"]["data"]["id"].as_str() == Some(bundle_apple_id))
-            .map(|p| p["attributes"]["profileContent"].as_str().unwrap_or("").to_string())
-            .unwrap_or_default()
+        let Ok(found) = self.bundle_profiles(bundle_apple_id).await else { return String::new() };
+        found.iter().find(|p| self.usable(p)).map(Self::content).unwrap_or_default()
+    }
+
+    async fn delete_profiles(&self, ids: Vec<String>) -> Result<()> {
+        for id in ids {
+            self.call(self.http.delete(self.url(&format!("/v1/profiles/{id}"))), |_, _, body| format!("Apple API error: {body}"))
+                .await
+                .context("Failed to delete the old provisioning profile")?;
+        }
+        Ok(())
     }
 
     /// `createNewProvisioningProfile`.
@@ -210,16 +251,18 @@ impl Apple {
         }
     }
 
-    /// `createProvisioningProfile`: the existing profile, or a new one; `""` without a
-    /// configured certificate.
+    /// `createProvisioningProfile`: the bundle's profile that builds with the configured
+    /// certificate, or a new one, the stale ones (another certificate, expired, invalid)
+    /// deleted first so the new one can take the name; `""` without a configured certificate.
     pub async fn provisioning_profile(&self, bundle_apple_id: &str, profile_name: &str) -> Result<String> {
         if blank(&self.cfg.apple_certificate_id) {
             return Ok(String::new());
         }
-        let existing = self.existing_profile(bundle_apple_id).await;
-        if !blank(&existing) {
-            return Ok(existing);
+        let found = self.bundle_profiles(bundle_apple_id).await.unwrap_or_default();
+        if let Some(p) = found.iter().find(|p| self.usable(p)) {
+            return Ok(Self::content(p));
         }
+        self.delete_profiles(found.iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect()).await?;
         self.new_profile(bundle_apple_id, profile_name).await
     }
 
@@ -244,21 +287,8 @@ impl Apple {
         if blank(&self.cfg.apple_certificate_id) {
             return Ok(String::new());
         }
-        let req = self.http.get(self.url("/v1/profiles")).query(&[("filter[profileType]", "IOS_APP_STORE"), ("include", "bundleId")]);
-        let v = self.call(req, |_, _, body| format!("Apple API error: {body}")).await?;
-        let old: Vec<String> = v
-            .get("data")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter(|p| p["relationships"]["bundleId"]["data"]["id"].as_str() == Some(bundle_apple_id))
-            .filter_map(|p| p["id"].as_str().map(str::to_string))
-            .collect();
-        for id in old {
-            self.call(self.http.delete(self.url(&format!("/v1/profiles/{id}"))), |_, _, body| format!("Apple API error: {body}"))
-                .await
-                .context("Failed to delete the old provisioning profile")?;
-        }
+        let old = self.bundle_profiles(bundle_apple_id).await?;
+        self.delete_profiles(old.iter().filter_map(|p| p["id"].as_str().map(str::to_string)).collect()).await?;
         self.new_profile(bundle_apple_id, profile_name).await
     }
 
