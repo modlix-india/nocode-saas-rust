@@ -1827,11 +1827,11 @@ async fn certificates(State(f): State<Arc<FakeApple>>, h: HeaderMap) -> axum::re
 async fn bundle_ids(State(f): State<Arc<FakeApple>>, Query(q): Query<HashMap<String, String>>) -> Json<serde_json::Value> {
     let id = q.get("filter[identifier]").cloned().unwrap_or_default();
     f.calls.lock().unwrap().push(format!("find {id}"));
-    let found = f.bundles.lock().unwrap().get(&id).cloned();
-    Json(match found {
-        Some(apple) => serde_json::json!({"data": [{"id": apple}]}),
-        None => serde_json::json!({"data": []}),
-    })
+    // Apple matches the identifier by prefix: every bundle that starts with it answers.
+    let mut rows: Vec<(String, String)> =
+        f.bundles.lock().unwrap().iter().filter(|(k, _)| k.starts_with(&id)).map(|(k, v)| (k.clone(), v.clone())).collect();
+    rows.sort_by_key(|(k, _)| std::cmp::Reverse(k.len()));
+    Json(serde_json::json!({"data": rows.iter().map(|(k, v)| serde_json::json!({"id": v, "attributes": {"identifier": k}})).collect::<Vec<_>>()}))
 }
 
 async fn create_bundle(State(f): State<Arc<FakeApple>>, Json(b): Json<serde_json::Value>) -> axum::response::Response {
@@ -2060,6 +2060,23 @@ async fn an_ios_app_with_push_gets_the_capability_and_a_new_profile_once() {
     let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], other).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.obj().get("iosPushReady"), Some(&JValue::Bool(true)));
+}
+
+#[tokio::test]
+async fn a_bundle_id_that_only_starts_like_ours_is_not_taken() {
+    let (fake, url) = fake_apple().await;
+    let e = env_with(apple_cfg(&url, "C1"));
+    // Another app's bundle whose identifier starts with ours (AdZump vs adzumpaidev1 on prod).
+    fake.bundles.lock().unwrap().insert("com.modlix.apps.system.shopappdev1".into(), "B9".into());
+    let ios = r#"{"details":{"name":"Shop App","ios":true,"iosPublishMode":"PLATFORM_ACCOUNT"}}"#;
+    let made = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], ios).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    assert_eq!(made.obj().get("iosBundleId"), Some(&s("com.modlix.apps.system.shopapp")));
+    assert_eq!(
+        *fake.calls.lock().unwrap(),
+        names(&["find com.modlix.apps.system.shopapp", "create com.modlix.apps.system.shopapp", "profiles", "profile B1"]),
+        "our own bundle is made and the profile is for it, not for B9"
+    );
 }
 
 #[tokio::test]
