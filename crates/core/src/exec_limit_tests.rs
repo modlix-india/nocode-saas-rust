@@ -103,10 +103,22 @@ impl FunctionSource for Definitions {
     }
 }
 
+/// `runaway` with `inPlace = true` on the append and no write-back `Context.Set` (kirun 2.3): the
+/// loop runs to `Arguments.n`.
+fn append_in_place() -> Value {
+    let mut d = runaway("appendInPlace");
+    let steps = d["steps"].as_object_mut().unwrap();
+    steps.remove("set");
+    steps["insert"]["parameterMap"]["inPlace"] = json!({"one": {"key": "one", "type": "VALUE", "value": true}});
+    steps["loop"]["parameterMap"]["to"] = json!({"one": {"key": "one", "type": "EXPRESSION", "expression": "Arguments.n"}});
+    d["parameters"] = json!({"n": {"parameterName": "n", "schema": {"type": "LONG"}}});
+    d
+}
+
 /// What `exec::repositories` layers for an app: KIRun's functions, then the app's definitions.
 fn repositories() -> Repositories {
     let mut defs: HashMap<String, Arc<dyn Function>> = HashMap::new();
-    for d in [runaway("runaway"), add_one(), outer()] {
+    for d in [runaway("runaway"), add_one(), outer(), append_in_place()] {
         let name = format!("Test.{}", d["name"].as_str().unwrap());
         defs.insert(name, Arc::new(DefinitionFunction::new(d, None, None, Duration::from_secs(300)).unwrap()));
     }
@@ -190,6 +202,22 @@ async fn the_step_limit_is_a_second_guard() {
     // Within its steps a function runs as before.
     let mut out = run(&settings(0, 200), "addOne", json!({"n": 1})).await.unwrap().unwrap();
     assert_eq!(out.next().unwrap().get_result()["result"], json!(2));
+}
+
+/// The step functions are wrapped (`LimitedStep`, `TracedStep`); the wrappers must hand `inPlace` on,
+/// or the runtime copies and, with the write-back gone, the appends are lost.
+#[tokio::test]
+async fn in_place_steps_change_the_context_through_the_wrappers() {
+    let mut out = run(&settings(30, 0), "appendInPlace", json!({"n": 50})).await.unwrap().unwrap();
+    let expected: Vec<i64> = (0..50).collect();
+    assert_eq!(out.next().unwrap().get_result()["value"], json!(expected));
+}
+
+/// An in-place step cannot await the budget, but it still counts against it.
+#[tokio::test]
+async fn in_place_steps_count_against_the_step_limit() {
+    let e = run(&settings(0, 200), "appendInPlace", json!({"n": 1_000_000_000_i64})).await.unwrap_err();
+    assert_eq!(e.code().unwrap().code, STEP_LIMIT_CODE, "{e:?}");
 }
 
 #[tokio::test]

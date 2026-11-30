@@ -231,6 +231,19 @@ pub async fn step() -> kirun::Result<()> {
     }
 }
 
+/// [`step`] for a step that cannot await (kirun's `execute_in_place` runs under the context lock):
+/// the step still counts and a stopped run still stops; it only skips the occasional yield, which the
+/// other steps around it give.
+pub fn step_sync() -> kirun::Result<()> {
+    let Ok(gate) = BUDGET.try_with(|b| b.step()) else { return Ok(()) };
+    match gate {
+        Gate::Go | Gate::Yield => Ok(()),
+        Gate::Stop => Err(kirun::KIRunError::runtime(
+            BUDGET.try_with(|b| b.error().text()).unwrap_or_else(|_| "Function execution stopped".into()),
+        )),
+    }
+}
+
 /// Runs `run` (one execution of `function` for the app and client) within the limits. The
 /// outermost call of a task holds the budget, logs a stop and drops a run stuck past the limit;
 /// a call inside it shares that budget. `Err` only when the run was stopped.
@@ -309,6 +322,17 @@ impl Function for LimitedStep {
 
     fn as_any(&self) -> Option<&dyn Any> {
         self.inner.as_any()
+    }
+
+    // `inPlace` (kirun 2.3): without these the runtime sees a function that cannot change its source
+    // in place, copies it, and a definition that dropped its write-back loses the change.
+    fn in_place(&self) -> Option<kirun::function::InPlaceSpec> {
+        self.inner.in_place()
+    }
+
+    fn execute_in_place(&self, target: &mut kirun::Value, args: &Map<kirun::Value>) -> kirun::Result<()> {
+        step_sync()?;
+        self.inner.execute_in_place(target, args)
     }
 }
 

@@ -418,6 +418,30 @@ impl Function for TracedStep {
     fn as_any(&self) -> Option<&dyn Any> {
         self.inner.as_any()
     }
+
+    // `inPlace` (kirun 2.3): without these the runtime sees a function that cannot change its source
+    // in place, copies it, and a definition that dropped its write-back loses the change.
+    fn in_place(&self) -> Option<kirun::function::InPlaceSpec> {
+        self.inner.in_place()
+    }
+
+    fn execute_in_place(&self, target: &mut kirun::Value, args: &Map<kirun::Value>) -> kirun::Result<()> {
+        let result = self.inner.execute_in_place(target, args);
+        if result.is_err() {
+            // The same trace `execute` leaves for a failed step (no nested frame: in place runs nothing).
+            if let Ok(parent) = FRAME.try_with(Arc::clone) {
+                let definition = DEFINITION.try_with(|d| d.to_string()).unwrap_or_default();
+                let sig = self.inner.get_signature();
+                parent.add([StepTrace {
+                    function_name: definition,
+                    statement_name: String::new(),
+                    step_function: format!("{}.{}", sig.get_namespace(), sig.get_name()),
+                    arguments: None,
+                }]);
+            }
+        }
+        result
+    }
 }
 
 #[cfg(test)]
