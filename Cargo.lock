@@ -2823,9 +2823,9 @@ dependencies = [
 
 [[package]]
 name = "kirun"
-version = "2.2.2"
+version = "2.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2733a27102fd480b026d91cc677e6cc3a640b04c5f3f0f205714f669eb8a6c2f"
+checksum = "03ce6cd2a52c2ca6fbe73846a9b0eb53439ece204a6a771f70950b8a67e7e791"
 dependencies = [
  "async-trait",
  "chrono",
