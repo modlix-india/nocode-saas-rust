@@ -38,6 +38,8 @@ pub struct DefinitionFunction {
     definition: Value,
     execution_authorization: Option<String>,
     owner_app_code: Option<String>,
+    /// The client whose stored copy this is (`clientCode` of the resolved document).
+    owner_client_code: Option<String>,
     timeout: Duration,
 }
 
@@ -49,7 +51,18 @@ impl DefinitionFunction {
         timeout: Duration,
     ) -> Result<Self, KIRunError> {
         let fd = FunctionDefinition::from_value(&definition)?;
-        Ok(Self { fd, definition, execution_authorization, owner_app_code, timeout })
+        Ok(Self { fd, definition, execution_authorization, owner_app_code, owner_client_code: None, timeout })
+    }
+
+    /// The client whose stored copy this definition is: it runs with that client in scope
+    /// ([`context::owner_client_code`]).
+    pub fn with_owner_client(mut self, client_code: Option<String>) -> Self {
+        self.owner_client_code = client_code.filter(|c| !c.trim().is_empty());
+        self
+    }
+
+    pub fn owner_client_code(&self) -> Option<&str> {
+        self.owner_client_code.as_deref()
     }
 
     pub fn execution_authorization(&self) -> Option<&str> {
@@ -146,6 +159,7 @@ impl Function for DefinitionFunction {
                 .clone()
                 .filter(|o| !o.trim().is_empty())
                 .or_else(context::owner_app_code),
+            owner_client_code: self.owner_client_code.clone().or_else(context::owner_client_code),
         };
         let execution_id = own.get_execution_id().to_string();
         let mut own = crate::step_trace::instrument(own);

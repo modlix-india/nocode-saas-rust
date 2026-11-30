@@ -225,6 +225,8 @@ async fn setup() -> (Router, F, String) {
         files_up: None,
         http: reqwest::Client::new(),
         port: 8110,
+        // The fake services and definitions are on 127.0.0.1.
+        allow_private_definition_urls: true,
     };
     (app_of(state), fake, base)
 }
@@ -535,6 +537,33 @@ async fn definition_addresses() {
 }
 
 #[tokio::test]
+async fn definition_addresses_on_private_hosts_are_refused() {
+    // XCLIENT-AUDIT M2: with private hosts not allowed, a definition on 127.0.0.1 (where every
+    // service's internal routes are) is never fetched.
+    let (_, fake, base) = setup().await;
+    let up = Upstream::fixed(&[&base]);
+    let state = AppState {
+        security: SecurityClient::new(up.clone(), 0).unwrap(),
+        security_up: up.clone(),
+        core_up: up.clone(),
+        ui_up: up,
+        files_up: None,
+        http: reqwest::Client::new(),
+        port: 8110,
+        allow_private_definition_urls: false,
+    };
+    let app = app_of(state);
+    let before = calls(&fake).len();
+    let update = |url: String| req("POST", "/api/multi/application/update", Some(json!({"appCode": "a", "transportDefinitionURL": url})));
+    let (s, _, b) = call(&app, update(format!("{base}/definition.json"))).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert_eq!(coded(&b).0, "MULTI.DEFINITION_URL_FAILED");
+    assert!(json_of(&b)["debugMessage"].as_str().unwrap().contains("not a public one"), "{}", String::from_utf8_lossy(&b));
+    let after: Vec<String> = calls(&fake).into_iter().skip(before).collect();
+    assert!(!after.iter().any(|c| c.contains("definition")), "{after:?}");
+}
+
+#[tokio::test]
 async fn services_that_do_not_answer() {
     let (_, fake, base) = setup().await;
     let dead = Upstream::fixed(&["http://127.0.0.1:1"]);
@@ -547,6 +576,7 @@ async fn services_that_do_not_answer() {
         files_up: None,
         http: timeout.map(|t| reqwest::Client::builder().timeout(t).build().unwrap()).unwrap_or_default(),
         port: 8110,
+        allow_private_definition_urls: true,
     };
 
     // Security unreachable: the caller cannot even be checked.

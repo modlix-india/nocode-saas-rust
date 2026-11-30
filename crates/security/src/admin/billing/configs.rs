@@ -3,7 +3,8 @@
 //!
 //! Mutations need the caller and the config's client to have write access to the app, and the
 //! caller to manage the config's client; reads of a config are limited to the caller's own and
-//! managed clients; the bundle reads are open (they are what a buyer picks from). The generic
+//! managed clients; a bundle is read by the config's client, its managers and the clients below
+//! it (what a buyer picks from), never by a sibling (XCLIENT-AUDIT X17). The generic
 //! lists are refused. `PATCH` reaches `update(entity)` from inside the service, so (as in Java)
 //! it skips the `@PreAuthorize` the controller's `PUT` goes through.
 
@@ -253,6 +254,40 @@ impl Billing<'_> {
     pub async fn bundles_of_config(&self, config: u64) -> AuthResult<Vec<Rec>> {
         let f = Find { not_deleted: true, order_by: Some("DISPLAY_ORDER"), ..Find::eq(vec![("BILLING_CONFIG_ID", Val::Id(config))]) };
         self.store.find(&BUNDLE, &f).await
+    }
+
+    /// X17: a config's bundles are visible to SYSTEM, to whoever may see the config (its client,
+    /// or a caller managing it), and to the clients it sells to (any client below the config's
+    /// client, which is what a buyer picks from). A sibling or unrelated client is not.
+    async fn bundles_visible(&self, ca: &ContextAuth, config: &Rec) -> AuthResult<bool> {
+        if self.can_see(ca, config).await? {
+            return Ok(true);
+        }
+        match config.u64("clientId") {
+            Some(c) => self.internal.is_client_being_managed_by(c, ca.user.client_id()).await,
+            None => Ok(false),
+        }
+    }
+
+    /// `GET billing-bundles/{id}` (X17): the bundle, or the same 404 as a missing one when the
+    /// caller may not see its config.
+    pub async fn bundle_read_visible(&self, ca: &ContextAuth, id: u64) -> AuthResult<Rec> {
+        let bundle = self.read(&BUNDLE, Some(id)).await?;
+        let config = self.store.by_id(&CONFIG, bundle.u64("billingConfigId").unwrap_or(0)).await?;
+        match config {
+            Some(c) if self.bundles_visible(ca, &c).await? => Ok(bundle),
+            _ => Err(super::service::not_found(BUNDLE.pojo, Some(id))),
+        }
+    }
+
+    /// `GET billing-bundles/config/{id}` (X17): the config's bundles, or its 404 when the caller
+    /// may not see them.
+    pub async fn bundles_of_config_visible(&self, ca: &ContextAuth, config: u64) -> AuthResult<Vec<Rec>> {
+        let c = self.read(&CONFIG, Some(config)).await?;
+        if !self.bundles_visible(ca, &c).await? {
+            return Err(super::service::not_found(CONFIG.pojo, Some(config)));
+        }
+        self.bundles_of_config(config).await
     }
 
     /// `findServingByCodes`: the ACTIVE bundles of the config governing the URL's app and

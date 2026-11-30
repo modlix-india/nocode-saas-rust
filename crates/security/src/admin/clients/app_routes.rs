@@ -5,7 +5,7 @@
 //! | `GET applications/dependencies`, `GET applyAppCodeSuffix` / `applyAppCodePrefix` | anyone |
 //! | `GET`, `POST query`, `POST accessible/query`, `GET {id}` | `Application_READ` |
 //! | `POST` | `Application_CREATE` |
-//! | `PUT`/`PATCH {id}`, `POST property` | `Application_UPDATE` |
+//! | `PUT`/`PATCH {id}`, `POST property`, `POST`/`PATCH`/`DELETE {id}/access` | `Application_UPDATE` |
 //! | `DELETE {id}`, `DELETE everything/{id}`, `DELETE property`, `DELETE property/{id}` | `Application_DELETE` |
 //! | the rest (access, dependencies, clients, lookups) | signed in, checked by the service |
 
@@ -125,7 +125,7 @@ web_route!(create, AdminState, "/applications", true, |s, r, ca| {
 web_route_path!(read, AdminState, "/applications/{id}", true, |s, r, ca, id| {
     let id = to_u64(&id)?;
     pre_authorize(&ca, "Authorities.Application_READ")?;
-    Ok(json_resp(&apps::json_of(&apps::read(&s, id).await?)))
+    Ok(json_resp(&apps::json_of(&apps::read_visible(&s, &ca, id).await?)))
 });
 
 web_route_path!(put, AdminState, "/applications/{id}", true, |s, r, ca, id| {
@@ -268,18 +268,22 @@ web_route_path!(add_access, AdminState, "/applications/{id}/access", true, |s, r
     let id = to_u64(&id)?;
     let body = object_body(&r.body)?;
     let (client, write) = (prop_u64(&body, "clientId")?, prop_bool(&body, "writeAccess")?);
+    // X6: granting access changes the app, so it needs the app update authority.
+    pre_authorize(&ca, "Authorities.Application_UPDATE")?;
     Ok(bool_json(apps::add_client_access(&s, &ca, id, client, write).await?))
 });
 
 web_route_path!(update_access, AdminState, "/applications/{id}/access", true, |s, r, ca, _id| {
     let body = object_body(&r.body)?;
     let (access, write) = (prop_u64(&body, "id")?, prop_bool(&body, "writeAccess")?);
+    pre_authorize(&ca, "Authorities.Application_UPDATE")?;
     Ok(bool_json(apps::update_client_access(&s, &ca, access, write).await?))
 });
 
 web_route_path!(remove_access, AdminState, "/applications/{id}/access", true, |s, r, ca, id| {
     let id = to_u64(&id)?;
     let access = req_u64(&r.params, "accessId")?;
+    pre_authorize(&ca, "Authorities.Application_UPDATE")?;
     Ok(bool_json(apps::remove_client_access(&s, &ca, id, access).await?))
 });
 

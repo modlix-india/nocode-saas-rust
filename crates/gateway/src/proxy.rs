@@ -51,6 +51,8 @@ pub type HttpClient = Client<HttpConnector, Body>;
 pub struct Gateway {
     pub routes: Routes,
     pub resolver: Resolver,
+    /// Who may reach the units' `/internal` routes (`internal.rs`).
+    pub internal: crate::internal::InternalGuard,
     pub client: HttpClient,
     pub default_timeout: Duration,
 }
@@ -192,6 +194,13 @@ pub async fn handle(
     // at Lighthouse either (`pool::is_lighthouse`), so its other paths fall through to the ui.
     if parts.uri.path() == "/eureka" || parts.uri.path().starts_with("/eureka/") {
         return error("COMMON.NOT_FOUND", "the registry's API is not served through the gateway".into(), "registry-blocked");
+    }
+
+    // The units' internal routes have no authentication of their own: never through the public
+    // edge, and only to the platform's own networks (XCLIENT-AUDIT G1).
+    if let Some(why) = gw.internal.refusal(parts.uri.path(), &parts.headers, client.ip()) {
+        tracing::warn!(path = parts.uri.path(), peer = %client.ip(), why, "internal route refused");
+        return error("COMMON.NOT_FOUND", why.into(), "internal-blocked");
     }
 
     // The Spring gateway has no CORS configuration, so it refuses every preflight itself (an

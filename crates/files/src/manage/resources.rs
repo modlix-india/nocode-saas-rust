@@ -36,7 +36,18 @@ fn ok_or_empty(d: Option<Value>) -> Response {
     }
 }
 
+/// A decoded path that could step out of its folder once the object store or a proxy
+/// normalizes it (`MINE/../VICTIM/file`): `.` or `..` segments, or a backslash.
+pub(crate) fn steps_out(rp: &str) -> bool {
+    has_dot_segment(rp) || rp.contains('\\')
+}
+
 async fn require_write(cx: &Ctx, kind: Kind, rp: &str, cc: &str) -> AppResult<()> {
+    // Every write (delete, folder, upload, import, copy) goes through here: refuse a path with
+    // dot segments before anything is written or deleted (XCLIENT-AUDIT M5).
+    if steps_out(rp) {
+        return Err(forbidden_path(kind, rp));
+    }
     if has_write_access(&cx.st, cx.ca(), rp, cc, kind).await.app()? {
         Ok(())
     } else {
@@ -165,6 +176,9 @@ pub async fn upload(cx: &mut Ctx, kind: Kind, req: Request) -> AppResult<Respons
             None => original.clone(),
             Some(n) => name_with_extension(&original, n),
         };
+        if steps_out(&file_name) {
+            return Err(forbidden_path(kind, &format!("{rp}/{file_name}")));
+        }
         require_write_target(cx, kind, &rp, &format!("{rp}/{file_name}"), &cc).await?;
         let fd = Fs::new(&cx.st, kind)
             .create_from_file(&cc, &rp, Some(&file_name), &part.file.path, part.size, overwrite, "inline", None)
@@ -325,6 +339,18 @@ pub async fn create_key(cx: &Ctx) -> AppResult<Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_paths_with_dot_segments_are_refused() {
+        assert!(steps_out("../VICTIM/file.pdf"));
+        assert!(steps_out("a/../../VICTIM/x"));
+        assert!(steps_out("a/./b"));
+        assert!(steps_out(".."));
+        assert!(steps_out("a\\..\\b"));
+        assert!(!steps_out("folder/file.v2.pdf"));
+        assert!(!steps_out("..hidden/x..y/.env"));
+        assert!(!steps_out(""));
+    }
 
     #[test]
     fn names_keep_the_uploaded_extension() {

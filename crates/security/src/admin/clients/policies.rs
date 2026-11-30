@@ -344,14 +344,35 @@ pub async fn policy_for_codes(s: &AdminState, t: PolicyType, client_code: &str, 
     Ok(Some(client_app_policy(s, t, client.id(), app.id).await?))
 }
 
-/// `canUpdatePolicy(ca, appId)`: the caller manages the app's client, its client has edit access,
-/// or it is SYSTEM. An unknown app is the DAO's 404.
-async fn can_update_policy(s: &AdminState, ca: &ContextAuth, app_id: Option<u64>) -> AuthResult<bool> {
+/// `canUpdatePolicy(ca, clientId, appId)` (X4b): SYSTEM; or the caller manages the policy row's
+/// client and its own (token) client may write the app (edit access, or it manages the app's
+/// owner). The URL client signed in on (`loggedInFromClientId`) plays no part. An unknown app is
+/// the DAO's 404.
+async fn can_update_policy(s: &AdminState, ca: &ContextAuth, row_client: Option<u64>, app_id: Option<u64>) -> AuthResult<bool> {
     let Some(app_id) = app_id else { return Ok(false) };
     let app = s.dir().app_by_id(app_id).await?;
-    let managed = s.caller_manages_client(ca, app.client_id).await?;
-    let edit = super::dao::has_access_by_id(&s.db.pool, app_id, ca.logged_in_from_client_id, true).await?;
-    Ok(managed || edit || ca.is_system_client())
+    if ca.is_system_client() {
+        return Ok(true);
+    }
+    let Some(row_client) = row_client else { return Ok(false) };
+    let manages_row = s.caller_manages_client(ca, row_client).await?;
+    if !manages_row {
+        return Ok(false);
+    }
+    let edit = super::dao::has_access_by_id(&s.db.pool, app_id, Some(ca.user.client_id()), true).await?;
+    let manages_owner = !edit && s.caller_manages_client(ca, app.client_id).await?;
+    Ok(super::guard::may_write_policy(false, manages_row, edit, manages_owner))
+}
+
+/// `GET {id}` (X17): the policy when the caller may see its client (SYSTEM, own or managed),
+/// else the same 404 as a missing row.
+pub async fn read_visible(s: &AdminState, ca: &ContextAuth, t: PolicyType, id: u64) -> AuthResult<Row> {
+    let e = t.entity();
+    let r = entity::read_by_id(&s.db, e, id).await?;
+    match entity::u64_of(&r, "clientId") {
+        Some(c) if super::guard::sees_client(s, ca, c).await? => Ok(r),
+        _ => Err(e.not_found(id)),
+    }
 }
 
 fn forbidden(t: PolicyType) -> AuthError {
@@ -369,6 +390,16 @@ fn fmt_id(v: Option<&Value>) -> String {
         Some(Value::Number(n)) => n.to_string(),
         _ => "null".into(),
     }
+}
+
+/// The stored row a write acts on: 404 when the caller may not see its client, 403 when it may
+/// not write it (X4b).
+async fn stored_for_write(s: &AdminState, ca: &ContextAuth, t: PolicyType, id: u64) -> AuthResult<Row> {
+    let stored = read_visible(s, ca, t, id).await?;
+    if !can_update_policy(s, ca, entity::u64_of(&stored, "clientId"), entity::u64_of(&stored, "appId")).await? {
+        return Err(forbidden(t));
+    }
+    Ok(stored)
 }
 
 /// `create(entity)`.
@@ -389,7 +420,8 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, t: PolicyType, mut entity:
         entity.insert("appId".into(), Value::from(app.id));
     }
     if entity.get("clientId").is_none_or(Value::is_null) {
-        entity.insert("clientId".into(), ca.logged_in_from_client_id.map(Value::from).unwrap_or(Value::Null));
+        // The caller's own (token) client, never the URL client it signed in on (X4b).
+        entity.insert("clientId".into(), Value::from(ca.user.client_id()));
     }
     let client_id = entity.get("clientId").and_then(Value::as_u64);
     let app_id = entity.get("appId").and_then(Value::as_u64);
@@ -400,7 +432,7 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, t: PolicyType, mut entity:
             }
         }
     }
-    if !can_update_policy(s, ca, app_id).await? {
+    if !can_update_policy(s, ca, client_id, app_id).await? {
         return Err(forbidden(t));
     }
     entity.insert("createdBy".into(), Value::Null);
@@ -422,10 +454,7 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, t: PolicyType, mut entity:
 pub async fn update(s: &AdminState, ca: &ContextAuth, t: PolicyType, entity: &Row) -> AuthResult<Row> {
     let e = t.entity();
     let id = entity::u64_of(entity, "id").ok_or_else(|| e.not_found("null"))?;
-    let stored = entity::read_by_id(&s.db, e, id).await?;
-    if !can_update_policy(s, ca, entity::u64_of(&stored, "appId")).await? {
-        return Err(forbidden(t));
-    }
+    let stored = stored_for_write(s, ca, t, id).await?;
     // `canBeUpdated`: the count over the client-check joins with no restriction, so any existing row.
     let mut existing = stored.clone();
     t.copy_updatable(&mut existing, entity);
@@ -446,10 +475,7 @@ pub async fn update(s: &AdminState, ca: &ContextAuth, t: PolicyType, entity: &Ro
 /// then this logs and evicts again, as Java does.
 pub async fn patch(s: &AdminState, ca: &ContextAuth, t: PolicyType, id: u64, fields: &serde_json::Map<String, Value>) -> AuthResult<Row> {
     let e = t.entity();
-    let stored = entity::read_by_id(&s.db, e, id).await?;
-    if !can_update_policy(s, ca, entity::u64_of(&stored, "appId")).await? {
-        return Err(forbidden(t));
-    }
+    let stored = stored_for_write(s, ca, t, id).await?;
     let mut patched = stored.clone();
     e.patch(&mut patched, fields)?;
     let updated = update(s, ca, t, &patched).await?;
@@ -467,10 +493,7 @@ pub async fn patch(s: &AdminState, ca: &ContextAuth, t: PolicyType, id: u64, fie
 /// `delete(id)`.
 pub async fn delete(s: &AdminState, ca: &ContextAuth, t: PolicyType, id: u64) -> AuthResult<u64> {
     let e = t.entity();
-    let stored = entity::read_by_id(&s.db, e, id).await?;
-    if !can_update_policy(s, ca, entity::u64_of(&stored, "appId")).await? {
-        return Err(forbidden(t));
-    }
+    let stored = stored_for_write(s, ca, t, id).await?;
     let n = entity::delete(&s.db, e, id).await?;
     crate::data::audit::activity(
         &s.db,
@@ -584,7 +607,7 @@ async fn read(t: PolicyType, State(s): State<AdminState>, Path(id): Path<String>
         let (_, ca) = start(&s, req, true).await?;
         let id = to_u64(&id)?;
         pre_authorize(&ca, "Authorities.Application_READ")?;
-        Ok(json_resp(&t.to_json(&entity::read_by_id(&s.db, t.entity(), id).await?)))
+        Ok(json_resp(&t.to_json(&read_visible(&s, &ca, t, id).await?)))
     }.await)
 }
 

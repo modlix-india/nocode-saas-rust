@@ -36,7 +36,8 @@ pub fn router(state: AppState) -> Router {
 /// [`router`], with the function executions (the execute routes and the webhook) run on `pool`
 /// when there is one ([`crate::run_pool`]); the other routes stay on the server's runtime.
 pub fn router_on(state: AppState, pool: Option<RunPool>) -> Router {
-    crate::unmapped::without_allow_header(routes(state, pool))
+    let internal = state.inner().config.internal.clone();
+    crate::internal_guard::guarded(crate::unmapped::without_allow_header(routes(state, pool)), &internal)
 }
 
 fn routes(state: AppState, pool: Option<RunPool>) -> Router {
@@ -285,8 +286,41 @@ fn resolve_codes(q: &RepoQuery) -> (String, String) {
     (app, client)
 }
 
-async fn function_repository(st: &AppState, q: &RepoQuery) -> Result<Arc<dyn FunctionSource>, CoreError> {
+/// [`resolve_codes`], refused (403) when the client named is not the url's client and the caller
+/// is not a signed-in user of it, of a client managing it, or of one it manages (XCLIENT-AUDIT
+/// F7b: anyone could list another client's functions and read their signatures and schemas).
+/// A page on a client's own site asks for that client's repository, which stays open.
+async fn checked_codes(st: &AppState, q: &RepoQuery) -> Result<(String, String), CoreError> {
     let (app, client) = resolve_codes(q);
+    let auth = context::authentication();
+    let url = auth.url_client_code().unwrap_or_default();
+    let own = auth.client_code().unwrap_or_default();
+    if client.is_empty() || client == url || client == own {
+        return Ok((app, client));
+    }
+    let refused = || {
+        CoreError::coded(StatusCode::FORBIDDEN, "CORE.REPOSITORY_CLIENT_FORBIDDEN", format!("The definitions of {client} are not yours to list"))
+            .param("client", client.clone())
+    };
+    if !auth.is_authenticated() || own.is_empty() {
+        return Err(refused());
+    }
+    if own == "SYSTEM" {
+        return Ok((app, client));
+    }
+    let security = &st.inner().integrations.checks.security;
+    let manages = |a: &str, b: &str| {
+        let (a, b) = (a.to_string(), b.to_string());
+        async move { security.does_client_manage_client_code(&a, &b).await.map(|r| r.unwrap_or(false)) }
+    };
+    if manages(own, &client).await? || manages(&client, own).await? {
+        return Ok((app, client));
+    }
+    Err(refused())
+}
+
+async fn function_repository(st: &AppState, q: &RepoQuery) -> Result<Arc<dyn FunctionSource>, CoreError> {
+    let (app, client) = checked_codes(st, q).await?;
     let s = st.inner();
     let app_repo = app_function_repository(&s.definitions, &app, &client).await?;
     let remote = s.remote.repositories(&app, &client).await?;
@@ -305,7 +339,7 @@ async fn function_repository(st: &AppState, q: &RepoQuery) -> Result<Arc<dyn Fun
 }
 
 async fn schema_repository(st: &AppState, q: &RepoQuery) -> Result<Arc<dyn SchemaSource>, CoreError> {
-    let (app, client) = resolve_codes(q);
+    let (app, client) = checked_codes(st, q).await?;
     let s = st.inner();
     let app_repo = app_schema_repository(&s.definitions, &app, &client).await?;
     let remote = s.remote.repositories(&app, &client).await?;

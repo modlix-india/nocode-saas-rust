@@ -564,15 +564,16 @@ pub async fn create_request(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, req
     let Some(url_id) = req.url_id.filter(|_| !domains.is_empty() && domains.iter().all(|d| !d.trim().is_empty())) else {
         return Err(err(StatusCode::BAD_REQUEST, BAD_CERT_REQUEST, &[]));
     };
-    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_ssl_request WHERE URL_ID = ?").bind(url_id).fetch_one(&s.db.pool).await?;
-    if exists != 0 {
-        return Err(err(StatusCode::CONFLICT, REQUEST_EXISTING, &[]));
-    }
+    // X16: the URL must be the caller's (its 404 otherwise) before anything about it is said.
     let url = if ca.is_system_client() {
         String::new()
     } else {
         entity::str_of(&super::urls::read(s, ca, url_id).await?, "urlPattern").unwrap_or("").to_lowercase()
     };
+    let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_ssl_request WHERE URL_ID = ?").bind(url_id).fetch_one(&s.db.pool).await?;
+    if exists != 0 {
+        return Err(err(StatusCode::CONFLICT, REQUEST_EXISTING, &[]));
+    }
     validate_domain_names(domains, &url)?;
     if !ssl.acme.configured() {
         return Err(credentials());
@@ -586,9 +587,23 @@ pub async fn create_request(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, req
     Ok(order)
 }
 
+/// X16: the request, once its URL is known to be the caller's (SYSTEM, own or managed client);
+/// a request of someone else's URL is the URL's 404, before anything is changed.
+async fn owned_request(s: &AdminState, ca: &ContextAuth, request_id: u64) -> AuthResult<Row> {
+    let request = entity::read_by_id(&s.db, &REQUEST, request_id).await?;
+    super::urls::read(s, ca, entity::u64_of(&request, "urlId").unwrap_or(0)).await?;
+    Ok(request)
+}
+
+/// `GET ssl/certificate` (X16): `createCertificateInternal` for a request of the caller's URL.
+pub async fn create_certificate_for(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, request_id: u64) -> AuthResult<bool> {
+    owned_request(s, ca, request_id).await?;
+    create_certificate(s, ssl, request_id).await
+}
+
 /// `createChallenges(requestId)`.
 pub async fn create_challenges(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, request_id: u64) -> AuthResult<Option<Value>> {
-    let request = entity::read_by_id(&s.db, &REQUEST, request_id).await?;
+    let request = owned_request(s, ca, request_id).await?;
     create_challenges_for(s, ssl, &request).await?;
     let order = order_of_url(s, ca, entity::u64_of(&request, "urlId").unwrap_or(0)).await?;
     evict_last_updated(s).await;
@@ -598,7 +613,7 @@ pub async fn create_challenges(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, 
 /// `triggerChallenge(challengeId)`.
 pub async fn trigger_challenge(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, challenge_id: u64) -> AuthResult<Option<Value>> {
     let challenge = entity::read_by_id(&s.db, &CHALLENGE, challenge_id).await?;
-    let request = entity::read_by_id(&s.db, &REQUEST, entity::u64_of(&challenge, "requestId").unwrap_or(0)).await?;
+    let request = owned_request(s, ca, entity::u64_of(&challenge, "requestId").unwrap_or(0)).await?;
     let order = bind_order(s, ssl, &request).await?;
     set_order_url(s, entity::u64_of(&request, "id").unwrap_or(0), &order.location).await?;
     let domain = entity::str_of(&challenge, "domain").unwrap_or("");
@@ -865,7 +880,7 @@ web_route!(query, AdminState, "/ssl/query", true, |s, r, ca| {
 web_route!(certificate_route, AdminState, "/ssl/certificate", true, |s, r, ca| {
     let id = req_u64(&r.params, "requestId")?;
     pre_authorize(&ca, "Authorities.Client_UPDATE")?;
-    Ok(super::common::bool_json(create_certificate(&s, &s.hosting.ssl(), id).await?))
+    Ok(super::common::bool_json(create_certificate_for(&s, &ca, &s.hosting.ssl(), id).await?))
 });
 
 web_route!(trigger_route, AdminState, "/ssl/request/challenge", true, |s, r, ca| {

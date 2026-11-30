@@ -167,6 +167,11 @@ impl Billing<'_> {
         reason: Option<&str>,
     ) -> AuthResult<Option<ChargeResult>> {
         let (app, row) = self.wallet_op(ca, app, url_client, client).await?;
+        // X14: an admin grant never lands in the caller's own wallet (SYSTEM excepted), as
+        // `adjust` already refuses.
+        if !crate::admin::clients::guard::may_credit_wallet(ca.is_system_client(), ca.user.client_id(), row) {
+            return Err(forbidden("credit your own wallet"));
+        }
         let Some(wallet) = self.wallet_or_create(ca, row, app).await? else { return Ok(None) };
         let config = self.rule_config(None, row, app).await?;
         let lot = NewLot { source: "GRANT", reference_type: Some("ADJUST".into()), reference_id: None, expires_at: self.internal.purchase_expiry(&config, self.now_local()) };

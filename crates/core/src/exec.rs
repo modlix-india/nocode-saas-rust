@@ -202,7 +202,7 @@ async fn run_in_with(
             execution_id,
             debug_id,
             app_code: d.app_code.to_string(),
-            client_code: d.client_code.to_string(),
+            client_code: debug_run_client(d.client_code, auth.client_code()),
             namespace: namespace.unwrap_or("").to_string(),
             name: name.to_string(),
             user_id: Some(auth.user_id()).filter(|u| *u != 0),
@@ -214,6 +214,16 @@ async fn run_in_with(
     match result {
         Ok(output) => Ok(Some(output)),
         Err(e) => Err(step_failure(context::raised_or_unknown(&e), &full_name(namespace, name), &traces)),
+    }
+}
+
+/// The client a stored debug run is filed under: the client the run was for (the `clientCode`
+/// header) when it is the caller's own, else the caller's own client, so naming another client
+/// in the header never writes into that client's debug-run list (XCLIENT-AUDIT F10).
+fn debug_run_client(run_client: &str, caller_client: Option<&str>) -> String {
+    match caller_client.filter(|c| !c.trim().is_empty()) {
+        Some(own) if own != run_client => own.to_string(),
+        _ => run_client.to_string(),
     }
 }
 
@@ -494,6 +504,15 @@ mod tests {
     use super::java_number::*;
     use super::*;
     use serde_json::json;
+
+    /// XCLIENT-AUDIT F10.
+    #[test]
+    fn a_debug_run_is_filed_under_the_callers_client() {
+        assert_eq!(debug_run_client("FIN", Some("FIN")), "FIN");
+        assert_eq!(debug_run_client("OTHER", Some("FIN")), "FIN");
+        assert_eq!(debug_run_client("FIN", None), "FIN");
+        assert_eq!(debug_run_client("FIN", Some(" ")), "FIN");
+    }
 
     #[test]
     fn java_value_of() {

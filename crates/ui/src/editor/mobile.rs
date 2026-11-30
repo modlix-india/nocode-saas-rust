@@ -196,6 +196,23 @@ pub fn to_json(app: &JMap) -> JValue {
     JValue::Object(out)
 }
 
+/// The signing secrets of a mobile app: write only. Only the SYSTEM builders (`next`) read them
+/// back; every reply to a tenant shows [`SECRET_MASK`] in their place (XCLIENT-AUDIT C1).
+pub const SECRET_FIELDS: [&str; 4] = ["androidKeystore", "androidStorePass", "androidKeyPass", "iosCertificatePassword"];
+/// What a reply shows for a stored secret, and what a save sends back to keep it.
+pub const SECRET_MASK: &str = "********";
+
+/// The app as a reply to a tenant: [`to_json`] with the signing secrets masked.
+pub fn to_reply(app: &JMap) -> JValue {
+    let mut m = app.clone();
+    for f in SECRET_FIELDS {
+        if str_field(&m, f).is_some_and(|s| !s.is_empty()) {
+            m.insert(f.into(), JValue::Str(SECRET_MASK.into()));
+        }
+    }
+    to_json(&m)
+}
+
 /// A nested class as Spring Data stores it: its fields in order, nulls left out.
 fn stored_nested(pojo: &Pojo, m: &JMap) -> JMap {
     let mut out = JMap::new();
@@ -277,7 +294,7 @@ impl MobileApps {
         }
         let cc = ca.client_code.as_deref().or(client).unwrap_or("");
         let docs = self.backend.find(COLLECTION, Find::new(doc! {"appCode": app, "clientCode": cc})).await?;
-        Ok(JValue::Array(docs.iter().map(|d| to_json(&decode(d))).collect()))
+        Ok(JValue::Array(docs.iter().map(|d| to_reply(&decode(d))).collect()))
     }
 
     /// `updateMobileApp` and `MobileAppService.update`.
@@ -291,6 +308,25 @@ impl MobileApps {
         if app.get("clientCode").is_none_or(JValue::is_null) {
             app.insert("clientCode".into(), ca.client_code.clone().map(JValue::Str).unwrap_or_default());
         }
+        // An edit by id: the stored record must be this client's app of this path app (the
+        // client is the caller's or one it manages, checked above). Without it any holder of
+        // the authority took over another tenant's record and its signing keys (XCLIENT-AUDIT C1).
+        let existing = match str_field(&app, "id").map(str::to_string) {
+            None => None,
+            Some(id) => {
+                let Some(existing) = self.find_by_id(&id).await? else { return Ok(None) };
+                if str_field(&existing, "clientCode") != str_field(&app, "clientCode") || str_field(&existing, "appCode") != str_field(&app, "appCode") {
+                    return Err(self.forbidden());
+                }
+                // A masked secret sent back means "keep the stored one".
+                for f in SECRET_FIELDS {
+                    if str_field(&app, f) == Some(SECRET_MASK) {
+                        app.insert(f.into(), existing.get(f).cloned().unwrap_or_default());
+                    }
+                }
+                Some(existing)
+            }
+        };
         app.insert("status".into(), JValue::Str("PENDING".into()));
         let clock = Clock::now();
         let user = JValue::Str(ca.user.id.to_string());
@@ -317,7 +353,7 @@ impl MobileApps {
         }
         app.insert("details".into(), JValue::Object(details));
         app.insert("updatedBy".into(), user);
-        self.store(app).await
+        Ok(self.store(app, existing).await?.map(|a| to_reply(&a)))
     }
 
     fn keystore(&self, app: &mut JMap) -> AppResult<()> {
@@ -371,9 +407,10 @@ impl MobileApps {
 
     /// `MobileAppService.update`: a keystore for a new app (or one without), the iOS
     /// configuration when it is due, then the save.
-    async fn store(&self, mut app: JMap) -> AppResult<Option<JValue>> {
+    /// `existing` is the stored record of the app's id, already checked by [`Self::update`].
+    async fn store(&self, mut app: JMap, existing: Option<JMap>) -> AppResult<Option<JMap>> {
         let client = str_field(&app, "clientCode").unwrap_or("null").to_string();
-        let Some(id) = str_field(&app, "id").map(str::to_string) else {
+        let Some(existing) = existing else {
             self.keystore(&mut app)?;
             if Self::platform_ios(&app) && self.apple.configured_for_bundle_id() {
                 let (bundle, team, profile) = self
@@ -389,9 +426,8 @@ impl MobileApps {
             }
             self.prepare_push(&mut app, None, &client).await?;
             self.save(&mut app).await?;
-            return Ok(Some(to_json(&app)));
+            return Ok(Some(app));
         };
-        let Some(existing) = self.find_by_id(&id).await? else { return Ok(None) };
         if existing.get("androidKeystore").is_none_or(JValue::is_null) {
             self.keystore(&mut app)?;
         } else {
@@ -416,7 +452,7 @@ impl MobileApps {
             }
             self.prepare_push(&mut app, Some(&existing), &client).await?;
             self.save(&mut app).await?;
-            return Ok(Some(to_json(&app)));
+            return Ok(Some(app));
         }
         if platform && has(&existing, "iosBundleId") && !has(&existing, "iosProvisioningProfile") && configured {
             Self::set_details_version(&mut app, &existing)?;
@@ -439,7 +475,7 @@ impl MobileApps {
             }
             self.prepare_push(&mut app, Some(&existing), &client).await?;
             self.save(&mut app).await?;
-            return Ok(Some(to_json(&app)));
+            return Ok(Some(app));
         }
         if Self::platform_account(&app) {
             for f in ["iosBundleId", "iosTeamId", "iosProvisioningProfile"] {
@@ -451,7 +487,7 @@ impl MobileApps {
         Self::set_details_version(&mut app, &existing)?;
         self.prepare_push(&mut app, Some(&existing), &client).await?;
         self.save(&mut app).await?;
-        Ok(Some(to_json(&app)))
+        Ok(Some(app))
     }
 
     /// Push for an app that has `pushNotifications` (Rust only), before it is saved. The keys
@@ -519,16 +555,23 @@ impl MobileApps {
         Ok(())
     }
 
-    /// `deleteMobileApp`: the app's client needs write access to the app.
-    pub async fn delete(&self, ca: &ContextAuthentication, id: &str) -> AppResult<bool> {
+    /// `deleteMobileApp`: the record must be of the path's app, its client the caller's or one
+    /// the caller manages, and that client needs write access to the app. (Java asked whether
+    /// the caller manages the client and went on whatever it heard: XCLIENT-AUDIT C2.)
+    pub async fn delete(&self, ca: &ContextAuthentication, path_app: &str, id: &str) -> AppResult<bool> {
         let refused = || self.err(StatusCode::FORBIDDEN, msg::UNABLE_TO_DELETE, &["Mobile Application", id]);
         let Some(app) = self.find_by_id(id).await? else { return Err(refused()) };
         let (a, c) = (str_field(&app, "appCode").unwrap_or(""), str_field(&app, "clientCode").unwrap_or(""));
+        if a != path_app || c.is_empty() {
+            return Err(refused());
+        }
+        let mine = ca.client_code();
+        if mine.is_empty() || (c != mine && !self.directory.does_client_manage_client_code(mine, c).await?) {
+            return Err(refused());
+        }
         if !self.directory.has_write_access(a, c).await? {
             return Err(refused());
         }
-        // Java asks whether the caller manages the app's client and goes on whatever it hears.
-        self.directory.does_client_manage_client_code(ca.client_code(), c).await?;
         self.backend.delete_one(COLLECTION, overridable::Store::id_filter(id)).await?;
         Ok(true)
     }
@@ -606,5 +649,169 @@ mod tests {
         let stored = stored_nested(&APP_DETAILS, details);
         assert!(!stored.contains_key("description"));
         assert_eq!(stored["splashScreen"].as_object().unwrap().len(), 2);
+    }
+
+    // ── XCLIENT-AUDIT C1, C2 ───────────────────────────────────────────
+
+    use overridable::backend::memory::{FakeDirectory, MemBackend};
+
+    fn service(dir: Arc<FakeDirectory>) -> (MobileApps, Arc<MemBackend>) {
+        let backend = Arc::new(MemBackend::new());
+        let cfg = crate::editor::config::EditorSection::default();
+        let http = reqwest::Client::new();
+        let m = MobileApps {
+            backend: backend.clone(),
+            directory: dir,
+            messages: Arc::new(crate::editor::kinds::ui_messages()),
+            apple: Apple::new(cfg.clone(), http.clone()),
+            firebase: Firebase::new(&cfg, http),
+            app_code_suffix: String::new(),
+            key_bits: 512,
+        };
+        (m, backend)
+    }
+
+    fn caller(client: &str) -> ContextAuthentication {
+        let mut ca = ContextAuthentication { authenticated: true, client_code: Some(client.into()), ..Default::default() };
+        ca.user.id = 7;
+        ca.user.string_authorities = vec![MOBILE_APP_CREATE.into()];
+        ca
+    }
+
+    /// A stored app of `client` in `app` with a keystore; answers its id.
+    fn victim(backend: &MemBackend, app: &str, client: &str) -> String {
+        let id = backend.put_raw(
+            COLLECTION,
+            doc! {"appCode": app, "clientCode": client, "status": "SUCCESS", "androidKeystore": "VICTIMJKS",
+            "androidStorePass": "vsp", "androidKeyPass": "vkp", "androidAlias": "va",
+            "iosCertificatePassword": "vcp", "details": {"name": "V", "version": 3}},
+        );
+        overridable::write::transport::id_string(&id)
+    }
+
+    fn body(v: &str) -> JMap {
+        read_body(v.as_bytes()).unwrap()
+    }
+
+    fn isolated() -> Arc<FakeDirectory> {
+        let d = Arc::new(FakeDirectory::new());
+        d.isolate_tenants();
+        d
+    }
+
+    #[tokio::test]
+    async fn update_by_a_foreign_id_is_refused_and_leaks_nothing() {
+        let (m, backend) = service(isolated());
+        let id = victim(&backend, "shop", "VICTIM");
+        // Same app, caller's own client (the default), the victim's id.
+        let mut b = body(&format!(r#"{{"id":"{id}","details":{{"name":"X"}}}}"#));
+        b.insert("appCode".into(), JValue::from("shop"));
+        let e = m.update(&caller("ATTACK"), b).await.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+        let stored = backend.all(COLLECTION);
+        assert_eq!(stored[0].get_str("clientCode").unwrap(), "VICTIM", "the record is not re-homed");
+        assert_eq!(stored[0].get_str("androidKeystore").unwrap(), "VICTIMJKS");
+        // Naming the victim's client in the body is refused by the manages check.
+        let mut b = body(&format!(r#"{{"id":"{id}","clientCode":"VICTIM","details":{{"name":"X"}}}}"#));
+        b.insert("appCode".into(), JValue::from("shop"));
+        assert_eq!(m.update(&caller("ATTACK"), b).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn update_by_id_under_another_path_app_is_refused() {
+        let (m, backend) = service(isolated());
+        let id = victim(&backend, "shop", "OWNER");
+        let mut b = body(&format!(r#"{{"id":"{id}","details":{{"name":"X"}}}}"#));
+        b.insert("appCode".into(), JValue::from("other"));
+        assert_eq!(m.update(&caller("OWNER"), b).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn owner_updates_its_own_app_and_never_sees_the_secrets() {
+        let (m, backend) = service(isolated());
+        let id = victim(&backend, "shop", "OWNER");
+        // The form sends back what the list showed: masks.
+        let mut b = body(&format!(
+            r#"{{"id":"{id}","androidKeystore":"{SECRET_MASK}","iosCertificatePassword":"{SECRET_MASK}","details":{{"name":"Y","version":3}}}}"#
+        ));
+        b.insert("appCode".into(), JValue::from("shop"));
+        let reply = m.update(&caller("OWNER"), b).await.unwrap().unwrap();
+        let r = reply.as_object().unwrap();
+        for f in SECRET_FIELDS {
+            assert_eq!(r[f], JValue::from(SECRET_MASK), "{f} is masked in the reply");
+        }
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("androidKeystore").unwrap(), "VICTIMJKS", "the keystore is kept");
+        assert_eq!(stored.get_str("iosCertificatePassword").unwrap(), "vcp", "a masked password keeps the stored one");
+        assert_eq!(stored.get_str("status").unwrap(), "PENDING");
+        // The list masks too; the SYSTEM builders' `next` still gets the real values.
+        let list = m.list(&caller("OWNER"), "shop", None).await.unwrap();
+        let JValue::Array(list) = list else { panic!("a list") };
+        assert_eq!(list[0].as_object().unwrap()["androidStorePass"], JValue::from(SECRET_MASK));
+        let mut sys = caller("SYSTEM");
+        sys.client_type_code = Some("SYS".into());
+        let next = m.next(&sys).await.unwrap().unwrap();
+        assert_eq!(next.as_object().unwrap()["androidKeystore"], JValue::from("VICTIMJKS"));
+    }
+
+    #[tokio::test]
+    async fn a_manager_updates_its_customers_app() {
+        let dir = isolated();
+        dir.set(|a| {
+            a.managed.insert(("PARENT".into(), "CHILD".into()));
+        });
+        let (m, backend) = service(dir);
+        let id = victim(&backend, "shop", "CHILD");
+        let mut b = body(&format!(r#"{{"id":"{id}","clientCode":"CHILD","details":{{"name":"Y","version":3}}}}"#));
+        b.insert("appCode".into(), JValue::from("shop"));
+        assert!(m.update(&caller("PARENT"), b).await.unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_new_app_gets_a_keystore_but_the_reply_masks_it() {
+        let (m, backend) = service(isolated());
+        let mut b = body(r#"{"details":{"name":"N"}}"#);
+        b.insert("appCode".into(), JValue::from("shop"));
+        let reply = m.update(&caller("OWNER"), b).await.unwrap().unwrap();
+        assert_eq!(reply.as_object().unwrap()["androidKeystore"], JValue::from(SECRET_MASK));
+        let stored = &backend.all(COLLECTION)[0];
+        assert_ne!(stored.get_str("androidKeystore").unwrap(), SECRET_MASK);
+        assert_eq!(stored.get_str("clientCode").unwrap(), "OWNER");
+    }
+
+    #[tokio::test]
+    async fn delete_of_a_foreign_record_is_refused() {
+        let (m, backend) = service(isolated());
+        let id = victim(&backend, "shop", "VICTIM");
+        // The victim's own write access used to be the only check.
+        assert_eq!(m.delete(&caller("ATTACK"), "shop", &id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(backend.all(COLLECTION).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn delete_under_another_path_app_or_without_write_is_refused() {
+        let dir = isolated();
+        let (m, backend) = service(dir.clone());
+        let id = victim(&backend, "shop", "OWNER");
+        assert_eq!(m.delete(&caller("OWNER"), "other", &id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        dir.set(|a| {
+            a.write_by.insert(("shop".into(), "OWNER".into()), false);
+        });
+        assert_eq!(m.delete(&caller("OWNER"), "shop", &id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(backend.all(COLLECTION).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn owner_and_manager_delete() {
+        let dir = isolated();
+        dir.set(|a| {
+            a.managed.insert(("PARENT".into(), "CHILD".into()));
+        });
+        let (m, backend) = service(dir);
+        let own = victim(&backend, "shop", "OWNER");
+        assert!(m.delete(&caller("OWNER"), "shop", &own).await.unwrap());
+        let child = victim(&backend, "shop", "CHILD");
+        assert!(m.delete(&caller("PARENT"), "shop", &child).await.unwrap());
+        assert!(backend.all(COLLECTION).is_empty());
     }
 }

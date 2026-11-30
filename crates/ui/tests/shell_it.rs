@@ -1034,7 +1034,10 @@ async fn cache_endpoints_without_redis() {
     let all = s.call(get_req("/api/ui/internal/cache").method("DELETE")).await;
     assert_eq!(all.text(), "false", "no Redis: the SSR invalidation could not be sent");
     assert_eq!(s.call(get_req("/api/ui/newdeployment")).await.status, StatusCode::BAD_REQUEST);
-    let nd = s.call(get_req("/api/ui/newdeployment").user("SYSTEM", "Authorities.Logged_IN")).await;
+    // Signed in is not enough: a SYSTEM admin only (XCLIENT-AUDIT M4).
+    let plain = s.call(get_req("/api/ui/newdeployment").user("SYSTEM", "Authorities.Logged_IN")).await;
+    assert_eq!(plain.status, StatusCode::FORBIDDEN);
+    let nd = s.call(get_req("/api/ui/newdeployment").user("SYSTEM", "Authorities.Logged_IN,Authorities.Application_UPDATE")).await;
     assert_eq!(nd.text(), "1");
     // Other methods are the ** mappings.
     assert!(s.call(gw("/api/ui/internal/cache/x")).await.text().contains("<title>"));

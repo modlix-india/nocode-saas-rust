@@ -963,7 +963,7 @@ async fn internal_read_page(State(st): State<AppState>, Path(storage): Path<Stri
         let query = get_query(&p, INTERNAL_IGNORE_PARAMS)?;
         let svc = service(&st);
         context::with_request(ctx, async {
-            context::with_run(RunScope { owner_app_code: None }, async {
+            context::with_run(RunScope { owner_app_code: None, ..Default::default() }, async {
                 svc.read_page(Some(&app), Some(&client), &storage, &query).await
             })
             .await

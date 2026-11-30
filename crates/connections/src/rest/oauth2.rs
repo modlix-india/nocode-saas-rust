@@ -392,20 +392,59 @@ pub async fn access_token_for(
     access_token(svc, caller, Some(app), Some(client), &conn).await
 }
 
-/// Whether the caller may change the business's token for the connection: its `consentAuth`
-/// is absent or blank (as before the field existed), or the caller's authorities satisfy it.
+/// Held by whoever may change a connection (`Authorities.Connection_UPDATE`).
+pub const CONNECTION_UPDATE: &str = "Authorities.Connection_UPDATE";
+/// Held by a client's owner.
+pub const ROLE_OWNER: &str = "Authorities.ROLE_Owner";
+
+/// Whether the caller may change the business's token for the connection: the caller's
+/// authorities satisfy its `consentAuth`; when that is absent or blank, only a caller who may
+/// change connections (`Connection_UPDATE`) or the client's owner (`ROLE_Owner`). Before
+/// XCLIENT-AUDIT F3 (2026-11-28) a blank `consentAuth`, which every connection made before the
+/// field had, let any caller through, anonymous ones included.
 fn satisfies_consent_auth(check: &dyn AuthorityCheck, caller: &Caller, conn: &Connection) -> bool {
+    match conn.consent_auth.as_deref().filter(|e| !java::is_blank(e)) {
+        None => caller.has_authority(CONNECTION_UPDATE) || caller.has_authority(ROLE_OWNER),
+        Some(expression) => check.has_authority(Some(expression), &caller.authorities),
+    }
+}
+
+/// The revoke gate: as [`satisfies_consent_auth`], but a blank `consentAuth` still lets any
+/// signed-in caller drop its own business's token (revoking touches only the caller's own
+/// client's token and lets no one in).
+fn satisfies_revoke_auth(check: &dyn AuthorityCheck, caller: &Caller, conn: &Connection) -> bool {
     match conn.consent_auth.as_deref().filter(|e| !java::is_blank(e)) {
         None => true,
         Some(expression) => check.has_authority(Some(expression), &caller.authorities),
     }
 }
 
+/// XCLIENT-AUDIT F3: a consent may be started only by a signed-in caller whose own client is
+/// the url's client or manages it (the business whose connection it is). The token it stores
+/// is always the caller's own client's.
+async fn check_consent_caller(svc: &Connections, caller: &Caller, url_client: &str) -> ConnResult<()> {
+    let refuse = |code: &'static str, message: String| Err(ConnError::coded(StatusCode::FORBIDDEN, code, message));
+    if !caller.authenticated || caller.user_id.is_none_or(|u| u == 0) {
+        return refuse("CORE.CONNECTION_CONSENT_SIGN_IN", "Sign in to connect an account".into());
+    }
+    let own = caller.client_code();
+    if own == url_client || caller.system_client {
+        return Ok(());
+    }
+    let manages = match &svc.hierarchy {
+        Some(h) => h.does_client_manage_client_code(own, url_client).await?,
+        None => false,
+    };
+    if manages {
+        return Ok(());
+    }
+    refuse("CORE.CONNECTION_CONSENT_CLIENT", format!("A consent for {url_client} cannot be started by a user of {own}"))
+}
+
 /// Rust only: the connection's `consentAuth` gate on starting a consent, which replaces the
-/// business's token for the connection. Absent or blank lets every caller through, as before
-/// the field existed; otherwise the caller's authorities must satisfy the expression, or the
-/// consent is refused (403) before a state row or a URL is made. The callback is not gated:
-/// it only completes a consent this check already let start.
+/// business's token for the connection ([`satisfies_consent_auth`]: absent or blank is the
+/// connection editors and the owner only); a refusal is 403 before a state row or a URL is
+/// made. The callback completes only a consent this check let start, for the same user.
 pub fn check_consent_auth(check: &dyn AuthorityCheck, caller: &Caller, conn: &Connection) -> ConnResult<()> {
     if satisfies_consent_auth(check, caller, conn) {
         return Ok(());
@@ -434,6 +473,7 @@ pub async fn evoke_consent(
     let (Some(app), Some(url_client)) = (caller.url_app_code.as_deref(), caller.url_client_code.as_deref()) else {
         return Ok(None);
     };
+    check_consent_caller(svc, caller, url_client).await?;
     let Some(conn) = connection::read(svc.store.as_ref(), caller, connection_name, app, url_client, ConnectionType::RestApi).await? else {
         return Ok(None);
     };
@@ -496,6 +536,9 @@ pub async fn oauth2_callback(
     let callback_uri = format!("{base_page}{request_path}");
 
     let Some(core_token) = svc.tokens.by_state(state).await? else { return Ok(CallbackOutcome::Empty) };
+    if !state_started_by(&core_token, caller) {
+        return Ok(CallbackOutcome::Empty);
+    }
     let (Some(t_client), Some(t_app), Some(t_conn)) =
         (core_token.client_code.clone(), core_token.app_code.clone(), core_token.connection_name.clone())
     else {
@@ -569,6 +612,19 @@ pub async fn oauth2_callback(
     Ok(CallbackOutcome::Redirect(location))
 }
 
+/// XCLIENT-AUDIT F3: a consent state completes only when a signed-in user started it, and, when
+/// the browser finishing it carries a sign-in, only for that same user. (The provider's
+/// redirect usually reaches the callback without the app's token; the state, random and known
+/// only to the browser that started the consent, then binds it.) A state an anonymous caller
+/// made before the fix never completes.
+fn state_started_by(state: &CoreToken, caller: &Caller) -> bool {
+    let Some(started_by) = state.user_id.filter(|u| *u != 0) else { return false };
+    if caller.authenticated {
+        return caller.user_id == Some(started_by);
+    }
+    true
+}
+
 async fn invalid_callback(svc: &Connections, caller: &Caller, state: Option<&str>, base_page: &str) -> ConnResult<CallbackOutcome> {
     let Some(core_token) = svc.tokens.by_state(state).await? else { return Ok(CallbackOutcome::FoundWithoutLocation) };
     let (Some(t_client), Some(t_app), Some(t_conn)) =
@@ -588,7 +644,7 @@ async fn invalid_callback(svc: &Connections, caller: &Caller, state: Option<&str
 /// consent replaces it. Absent or blank lets every caller through, as before; a refusal is 403
 /// `CORE.CONNECTION_REVOKE_FORBIDDEN`.
 pub fn check_revoke_auth(check: &dyn AuthorityCheck, caller: &Caller, conn: &Connection) -> ConnResult<()> {
-    if satisfies_consent_auth(check, caller, conn) {
+    if satisfies_revoke_auth(check, caller, conn) {
         return Ok(());
     }
     Err(ConnError::coded(
@@ -744,12 +800,34 @@ mod tests {
         Caller { present: true, authorities: authorities.iter().map(|a| a.to_string()).collect(), ..Default::default() }
     }
 
+    /// XCLIENT-AUDIT F3: without a `consentAuth` only a connection editor or the owner may
+    /// start a consent (it let every caller through, anonymous ones included).
     #[test]
-    fn no_consent_auth_lets_every_caller_start_a_consent() {
+    fn no_consent_auth_is_the_connection_editors_and_the_owner_only() {
         for c in [gated(None), gated(Some("")), gated(Some("   "))] {
-            assert!(check_consent_auth(&AnyOf, &holding(&[]), &c).is_ok());
-            assert!(check_consent_auth(&crate::context::NoEvaluator, &Caller::default(), &c).is_ok());
+            assert!(check_consent_auth(&AnyOf, &holding(&[CONNECTION_UPDATE]), &c).is_ok());
+            assert!(check_consent_auth(&crate::context::NoEvaluator, &holding(&[ROLE_OWNER]), &c).is_ok());
+            assert!(check_consent_auth(&AnyOf, &holding(&["Authorities.Logged_IN"]), &c).is_err());
+            assert!(check_consent_auth(&crate::context::NoEvaluator, &Caller::default(), &c).is_err());
         }
+    }
+
+    fn state(user: Option<u64>) -> CoreToken {
+        CoreToken { user_id: user, state: Some("s".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_consent_state_completes_only_for_the_user_who_started_it() {
+        let anonymous = Caller { present: true, ..Default::default() };
+        let signed_in = |id| Caller { present: true, authenticated: true, user_id: Some(id), ..Default::default() };
+        // The provider's redirect without the app's token: the state binds it.
+        assert!(state_started_by(&state(Some(110)), &anonymous));
+        assert!(state_started_by(&state(Some(110)), &signed_in(110)));
+        // Another signed-in user finishing someone else's consent.
+        assert!(!state_started_by(&state(Some(110)), &signed_in(120)));
+        // A state an anonymous caller made (before the fix) never completes.
+        assert!(!state_started_by(&state(None), &anonymous));
+        assert!(!state_started_by(&state(Some(0)), &signed_in(0)));
     }
 
     #[test]

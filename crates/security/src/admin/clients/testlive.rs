@@ -112,7 +112,7 @@ pub async fn remove_app(s: &AdminState, sys: &ContextAuth, id: u64) {
     }
     let intgs: Vec<u64> = sqlx::query_scalar(&format!("SELECT ID FROM security_app_reg_integration WHERE APP_ID = {id}")).fetch_all(&s.db.pool).await.unwrap_or_default();
     for iid in intgs {
-        let _ = super::integrations::delete(s, iid).await;
+        let _ = super::integrations::delete(s, sys, iid).await;
     }
     for (table, t) in [
         ("security_client_pin_policy", super::policies::PolicyType::Pin),

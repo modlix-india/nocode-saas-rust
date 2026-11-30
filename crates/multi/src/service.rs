@@ -36,6 +36,9 @@ pub struct AppState {
     pub files_up: Option<Upstream>,
     pub http: reqwest::Client,
     pub port: u16,
+    /// `[definition_url] allow_private_hosts`: a `transportDefinitionURL` may reach private,
+    /// loopback and link local addresses (a local stack only).
+    pub allow_private_definition_urls: bool,
 }
 
 pub type Shared = Arc<AppState>;
@@ -495,6 +498,66 @@ async fn update_impl(s: &AppState, h: &HeaderMap, body: BodyArg) -> Res<Response
     Ok(Json(json!(done)).into_response())
 }
 
+/// An address a server side fetch may reach: not loopback, private, link local (cloud metadata),
+/// shared (CGNAT), unspecified, broadcast, multicast, documentation or reserved.
+pub fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || (o[0] == 198 && (o[1] & 0xFE) == 18)
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || o[0] >= 240)
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let seg = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (seg[0] & 0xFE00) == 0xFC00
+                || (seg[0] & 0xFFC0) == 0xFE80
+                || (seg[0] == 0x2001 && seg[1] == 0x0DB8)
+                || (seg[0] == 0x64 && seg[1] == 0xFF9B))
+        }
+    }
+}
+
+/// The `transportDefinitionURL` to fetch and, unless private hosts are allowed, the checked
+/// address to pin its host to. `Err` says why it is refused.
+pub async fn checked_definition_url(url: &str, allow_private: bool) -> Result<(reqwest::Url, Option<(String, std::net::SocketAddr)>), String> {
+    let parsed = reqwest::Url::parse(url.trim()).map_err(|e| format!("not an address: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("only http and https addresses are fetched".into());
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or("no host")?.to_string();
+    if allow_private {
+        return Ok((parsed, None));
+    }
+    let port = parsed.port_or_known_default().ok_or("no port")?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let addrs: Vec<std::net::SocketAddr> = match bare.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![std::net::SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((bare.as_str(), port)).await.map_err(|e| format!("host does not resolve: {e}"))?.collect(),
+    };
+    let Some(first) = addrs.first().copied() else { return Err("host does not resolve".into()) };
+    if let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
+        return Err(format!("the address {} is not a public one", bad.ip()));
+    }
+    Ok((parsed, Some((bare, first))))
+}
+
 /// The definition behind `transportDefinitionURL`: an address that cannot be reached, answers
 /// an error or sends more than 50 MB (Java's codec limit) is the caller's to fix, a 400.
 async fn download_definition(s: &AppState, url: &str) -> Res<Vec<u8>> {
@@ -505,8 +568,17 @@ async fn download_definition(s: &AppState, url: &str) -> Res<Vec<u8>> {
             None => c,
         })
     };
-    // A caller's address: timed under one fixed target, never by its host or path.
-    let resp = platform::meter::send("definition-url", s.http.get(url)).await.map_err(|e| failed(None, e.to_string()))?;
+    // A caller's address (XCLIENT-AUDIT M2): http(s) only, every address the host resolves to
+    // public, the connection pinned to the checked address (no second lookup to rebind) and
+    // no redirects; otherwise any signed in user made the server GET internal routes.
+    let (target, pinned) = checked_definition_url(url, s.allow_private_definition_urls).await.map_err(|why| failed(None, why))?;
+    let mut client = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(std::time::Duration::from_secs(600));
+    if let Some((host, addr)) = pinned {
+        client = client.resolve(&host, addr);
+    }
+    let client = client.build().map_err(|e| failed(None, e.to_string()))?;
+    // Timed under one fixed target, never by its host or path.
+    let resp = platform::meter::send("definition-url", client.get(target)).await.map_err(|e| failed(None, e.to_string()))?;
     let status = resp.status();
     if !status.is_success() {
         return Err(failed(Some(StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::BAD_GATEWAY)), format!("answered {status}")));
@@ -768,5 +840,46 @@ mod purge_tests {
         for bad in ["", "a/b", "a?x=1", "..", "a b", "a%2F"] {
             assert!(!purge_code_ok(bad), "{bad}");
         }
+    }
+}
+
+#[cfg(test)]
+mod definition_url_tests {
+    use super::*;
+
+    #[test]
+    fn private_and_metadata_addresses_are_not_public() {
+        for ip in [
+            "127.0.0.1", "10.0.0.5", "172.16.3.4", "192.168.1.1", "169.254.169.254", "0.0.0.0", "100.64.0.1", "255.255.255.255", "::1", "fd00::1",
+            "fe80::1", "::ffff:127.0.0.1", "::ffff:10.1.2.3", "224.0.0.1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in ["8.8.8.8", "140.238.1.2", "2606:4700::1111"] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip}");
+        }
+    }
+
+    #[tokio::test]
+    async fn definition_urls_reach_public_hosts_only() {
+        for url in [
+            "http://127.0.0.1:8080/api/files/internal/secured/createKey",
+            "http://localhost:8106/api/ui/internal/cache",
+            "http://169.254.169.254/opc/v2/instance/",
+            "http://[::1]/x",
+            "http://10.0.0.7/x.json",
+            "file:///etc/passwd",
+            "gopher://example.com/x",
+            "not a url",
+        ] {
+            assert!(checked_definition_url(url, false).await.is_err(), "{url}");
+        }
+        // A literal public address passes and is pinned.
+        let (u, pinned) = checked_definition_url("https://8.8.8.8/t.zip", false).await.unwrap();
+        assert_eq!(u.as_str(), "https://8.8.8.8/t.zip");
+        assert_eq!(pinned.unwrap().1, "8.8.8.8:443".parse().unwrap());
+        // A local stack may allow private hosts; the scheme is still checked.
+        assert!(checked_definition_url("http://127.0.0.1:8080/x.json", true).await.is_ok());
+        assert!(checked_definition_url("file:///etc/passwd", true).await.is_err());
     }
 }
