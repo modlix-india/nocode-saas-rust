@@ -134,7 +134,8 @@ impl Definitions {
                 str_field(&r.entity, "appCode").map(str::to_string),
                 self.timeout,
             )
-            .map_err(CoreError::from)?,
+            .map_err(CoreError::from)?
+            .with_owner_client(str_field(&r.entity, "clientCode").map(str::to_string)),
         );
         self.functions.insert(PARSED, r.unique_id.clone(), Parsed::new(f.clone(), r.entity.get("definition"))).await;
         Ok(Some(f))

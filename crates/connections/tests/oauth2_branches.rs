@@ -159,6 +159,11 @@ async fn consent_and_callback_edges() {
     let c = caller();
     let mut c2 = caller();
     c2.url_app_code = Some("app".into());
+    // XCLIENT-AUDIT F3: with no consentAuth only a connection editor or the owner starts a
+    // consent, so the caller below holds Connection_UPDATE; a plain user is refused first.
+    let mut plain = c2.clone();
+    plain.authorities = vec!["Authorities.Logged_IN".into()];
+    c2.authorities = vec!["Authorities.Connection_UPDATE".into()];
     let svc = service(
         vec![
             oauth(port, "CLIENT_CREDENTIALS", json!({})),
@@ -167,6 +172,10 @@ async fn consent_and_callback_edges() {
         ],
         tokens.clone(),
         Functions::answering(None),
+    );
+    assert_eq!(
+        oauth2::evoke_consent(&svc, &plain, "oa", Some("h")).await.unwrap_err().message(),
+        "Consent for the connection oa is not allowed: the caller does not satisfy its consentAuth"
     );
     assert_eq!(
         oauth2::evoke_consent(&svc, &c2, "oa", Some("h")).await.unwrap_err().message(),
@@ -183,6 +192,7 @@ async fn consent_and_callback_edges() {
     tokens
         .create(&CoreToken {
             state: Some("gone".into()),
+            user_id: Some(142),
             client_code: Some("SYSTEM".into()),
             app_code: Some("app".into()),
             connection_name: Some("missing".into()),
@@ -193,6 +203,19 @@ async fn consent_and_callback_edges() {
     tokens
         .create(&CoreToken {
             state: Some("ok".into()),
+            user_id: Some(142),
+            client_code: Some("SYSTEM".into()),
+            app_code: Some("app".into()),
+            connection_name: Some("oa".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    // A state with every code but no starting user (what an anonymous evoke left before
+    // XCLIENT-AUDIT F3) never completes, whoever finishes it.
+    tokens
+        .create(&CoreToken {
+            state: Some("anon".into()),
             client_code: Some("SYSTEM".into()),
             app_code: Some("app".into()),
             connection_name: Some("oa".into()),
@@ -201,6 +224,7 @@ async fn consent_and_callback_edges() {
         .await
         .unwrap();
     let path = "/api/core/connections/oauth/callback";
+    assert_eq!(oauth2::oauth2_callback(&svc, &c, Some("x"), Some("anon"), Some("h"), path).await.unwrap(), CallbackOutcome::Empty);
     assert_eq!(oauth2::oauth2_callback(&svc, &c, Some("x"), Some("bare"), Some("h"), path).await.unwrap(), CallbackOutcome::Empty);
     assert_eq!(oauth2::oauth2_callback(&svc, &c, Some("x"), Some("gone"), Some("h"), path).await.unwrap(), CallbackOutcome::Empty);
     assert_eq!(oauth2::oauth2_callback(&svc, &c, Some("x"), Some("ok"), Some("h"), path).await.unwrap(), CallbackOutcome::Empty);
@@ -227,6 +251,8 @@ async fn callback_with_a_lifetime_token_and_no_refresh() {
     tokens
         .create(&CoreToken {
             state: Some("s".into()),
+            // The signed-in owner who started the consent (evoke records it).
+            user_id: Some(142),
             client_code: Some("SYSTEM".into()),
             app_code: Some("app".into()),
             connection_name: Some("oa".into()),
@@ -236,7 +262,10 @@ async fn callback_with_a_lifetime_token_and_no_refresh() {
         .unwrap();
     let conn = oauth(port, "AUTHORIZATION_CODE", json!({"isLifeTimeToken": true, "tokenDetails": {"url": format!("http://127.0.0.1:{port}/token"), "methodType": "POST"}}));
     let svc = service(vec![conn], tokens.clone(), Functions::answering(None));
-    let out = oauth2::oauth2_callback(&svc, &caller(), Some("c"), Some("s"), Some("app.example.com"), "/cb").await.unwrap();
+    // The provider redirects the owner's browser, which reaches the callback without the app's
+    // token: the state, bound to the user who started it, completes it.
+    let browser = connections::context::Caller { present: true, ..Default::default() };
+    let out = oauth2::oauth2_callback(&svc, &browser, Some("c"), Some("s"), Some("app.example.com"), "/cb").await.unwrap();
     assert_eq!(out, CallbackOutcome::Redirect("https://app.example.com/page?oa=success".into()));
     let rows = tokens.rows.lock().clone();
     assert_eq!(rows.len(), 1, "no refresh token in the answer, no refresh row");

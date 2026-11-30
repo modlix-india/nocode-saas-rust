@@ -211,6 +211,8 @@ enum Source {
 pub struct TemplateToPdf {
     pub templates: Arc<dyn TemplateSource>,
     pub files: Arc<FilesCalls>,
+    /// For the seal's client ([`super::support::seal_client`]); `None` in tests.
+    pub security: Option<Arc<crate::clients::SecurityCalls>>,
 }
 
 impl TemplateToPdf {
@@ -350,8 +352,9 @@ impl JavaFunction for TemplateToPdf {
         let mut seal_info: Option<(bool, Value)> = None;
         if matches!(args.get("seal"), Some(Value::Bool(true))) || matches!(args.get("seal"), Some(Value::String(s)) if s.eq_ignore_ascii_case("true")) {
             // Whose certificate: the client of the request's host (the business whose app this is: staff,
-            // its buyers and link signers all call on its host), never a client named by the caller.
-            let seal_client = context::request().and_then(|r| r.auth.url_client_code().map(str::to_string)).unwrap_or_else(|| client.clone());
+            // its buyers and link signers all call on its host) when the caller is related to it,
+            // never a client the caller merely named in the header (XCLIENT-AUDIT F7).
+            let seal_client = super::support::seal_client(self.security.as_deref(), &client).await;
             seal_info = Some(match crate::pdf_render::seal_for(bytes.clone(), &app, &seal_client).await {
                 Ok(crate::pdf_render::Sealed::Yes(sealed, result)) => {
                     bytes = sealed;
@@ -412,7 +415,7 @@ impl JavaFunction for TemplateToDocx {
         let overwrite = arg_bool(args, "fileOverride")?;
         require_context_key()?;
 
-        let inner = TemplateToPdf { templates: self.templates.clone(), files: self.files.clone() };
+        let inner = TemplateToPdf { templates: self.templates.clone(), files: self.files.clone(), security: None };
         let Some((app, client)) = resolve_app_and_client(&app_code, &client_code)? else {
             return Err(empty_result(TEMPLATE_TO_DOCX));
         };
@@ -433,7 +436,7 @@ impl JavaFunction for TemplateToDocx {
 pub fn all(deps: &Deps) -> Vec<Arc<dyn kirun::function::Function>> {
     vec![
         Java::function(FileToBase64 { files: deps.files.clone() }),
-        Java::function(TemplateToPdf { templates: deps.defs.clone(), files: deps.files.clone() }),
+        Java::function(TemplateToPdf { templates: deps.defs.clone(), files: deps.files.clone(), security: Some(deps.security.clone()) }),
         // Rust only (CXZ-1959): the same template as an editable Word file.
         Java::function(TemplateToDocx { templates: deps.defs.clone(), files: deps.files.clone() }),
     ]
@@ -509,7 +512,7 @@ mod tests {
 
     impl Fixture {
         fn to_pdf(&self) -> Java<TemplateToPdf> {
-            Java::new(TemplateToPdf { templates: self.templates.clone(), files: self.files.clone() })
+            Java::new(TemplateToPdf { templates: self.templates.clone(), files: self.files.clone(), security: None })
         }
 
         fn to_base64(&self) -> Java<FileToBase64> {
@@ -679,7 +682,7 @@ mod tests {
     #[tokio::test]
     async fn template_to_docx_looks_the_template_up_as_to_pdf_does() {
         let f = fixture().await;
-        let t = TemplateToPdf { templates: f.templates.clone(), files: f.files.clone() };
+        let t = TemplateToPdf { templates: f.templates.clone(), files: f.files.clone(), security: None };
         let none = serde_json::Map::new();
         // No security context: blank codes resolve to nothing.
         assert_eq!(t.convert_docx("invoice", "", "", &none).await.unwrap(), None);
@@ -719,7 +722,7 @@ mod tests {
     #[tokio::test]
     async fn only_pdf_converts() {
         let f = fixture().await;
-        let t = TemplateToPdf { templates: f.templates.clone(), files: f.files.clone() };
+        let t = TemplateToPdf { templates: f.templates.clone(), files: f.files.clone(), security: None };
         let e = t.convert("invoice", "a", "c", "docx", &serde_json::Map::new()).await.unwrap_err();
         assert_eq!((e.status(), e.text()), (StatusCode::NOT_FOUND, "The given file format docx is invalid.".to_string()));
         assert_eq!(t.convert("invoice", "", "", "pdf", &serde_json::Map::new()).await.unwrap(), None);

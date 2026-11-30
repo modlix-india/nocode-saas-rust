@@ -92,10 +92,34 @@ impl Admin {
         self.role_read(ca, id).await
     }
 
-    /// `RoleV2DAO.readById`: the client-check read, 404 when missing.
+    /// `RoleV2DAO.readById`: the client-check read, 404 when missing. XCLIENT-AUDIT X17
+    /// (2026-11-28): also 404 when the caller cannot see the role (the read by id had no client
+    /// filter, so any role of any client was read by its id).
     pub async fn role_read(&self, ca: &ContextAuth, id: u64) -> AuthResult<Role> {
         let row = self.db.entity_by_id(&ROLE, client_check(ca), id).await?;
-        row.as_ref().map(role).transpose()?.ok_or_else(|| not_found(CLASS, id))
+        let r = row.as_ref().map(role).transpose()?.ok_or_else(|| not_found(CLASS, id))?;
+        if !self.role_visible(ca, &r).await? {
+            return Err(not_found(CLASS, id));
+        }
+        Ok(r)
+    }
+
+    /// May the caller see the role: SYSTEM; a role of the caller's client or of a client below it;
+    /// or one handed down in a profile the caller's client can see (the role, or a role holding it,
+    /// in that profile). A managing client's, SYSTEM's or a sibling's private role is not.
+    async fn role_visible(&self, ca: &ContextAuth, r: &Role) -> AuthResult<bool> {
+        if ca.is_system_client() {
+            return Ok(true);
+        }
+        let own = ca.user.client_id();
+        if let Some(c) = r.client_id {
+            if self.is_client_being_managed_by(own, c).await? {
+                return Ok(true);
+            }
+        }
+        let tree = self.dir().hierarchy(own).await?.client_ids();
+        let holders: Vec<u64> = self.db.role_closure(r.id, false).await?.into_iter().collect();
+        self.db.roles_in_visible_profiles(&holders, own, &tree).await
     }
 
     /// `RoleV2Service.create`.
@@ -107,6 +131,9 @@ impl Admin {
                 return Err(refuse(StatusCode::FORBIDDEN, "forbidden_create", &[ROLE_NAME]));
             }
             Some(_) => {}
+        }
+        if !self.role_target_allowed(ca, r.client_id.unwrap_or_default(), r.app_id, r.name.as_deref()).await? {
+            return Err(refuse(StatusCode::FORBIDDEN, "forbidden_create", &[ROLE_NAME]));
         }
         r.created_by = None;
         let id = self.db.entity_insert(&ROLE, &role_values(&r)).await?;
@@ -123,6 +150,9 @@ impl Admin {
         let mut existing = self.role_read(ca, r.id).await?;
         // PLAT-291: the read by id has no client filter, so check the manage rule here.
         if !self.can_manage_role(ca, &existing).await? {
+            return Err(refuse(StatusCode::FORBIDDEN, "forbidden_update", &[ROLE_NAME]));
+        }
+        if r.name != existing.name && !self.role_target_allowed(ca, existing.client_id.unwrap_or_default(), existing.app_id, r.name.as_deref()).await? {
             return Err(refuse(StatusCode::FORBIDDEN, "forbidden_update", &[ROLE_NAME]));
         }
         existing.short_name = r.short_name.clone();
@@ -202,6 +232,31 @@ impl Admin {
         pre_authorize(ca, &["Authorities.Role_READ"])?;
         self.role_read(ca, id).await?;
         self.db.sub_roles_of(id).await
+    }
+
+    /// XCLIENT-AUDIT (2026-11-28): may this client own a role of this app under this name. SYSTEM
+    /// callers are not limited. Otherwise the client must reach the app (owns it or has a read or
+    /// write access row, as for assigning its profiles), and the name must not repeat a role of
+    /// the same app owned by the app's owner or by a client above it: the authority string is only
+    /// app code plus name, so the copy would hand the client that role's authority.
+    async fn role_target_allowed(&self, ca: &ContextAuth, client_id: u64, app_id: Option<u64>, name: Option<&str>) -> AuthResult<bool> {
+        if ca.is_system_client() {
+            return Ok(true);
+        }
+        let mut above: Vec<u64> = self.dir().hierarchy(client_id).await?.client_ids().into_iter().filter(|c| *c != client_id).collect();
+        if let Some(app) = app_id {
+            if !self.db.has_read_access_ids(app, client_id).await? {
+                return Ok(false);
+            }
+            let owner = self.dir().app_by_id(app).await?.client_id;
+            if owner != client_id && !above.contains(&owner) {
+                above.push(owner);
+            }
+        }
+        match name {
+            Some(n) => Ok(!self.db.role_name_taken_by(app_id, n, &above).await?),
+            None => Ok(true),
+        }
     }
 
     /// `canManage`.
@@ -488,6 +543,17 @@ mod live {
         assert_eq!(s.role_patch(&below, r1.id, json!({"name": "x"}).as_object().unwrap()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
         assert_eq!(s.role_delete(&below, r1.id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
         assert_eq!(s.role_read(&sys, r1.id).await.unwrap().name, r1.name);
+        // XCLIENT-AUDIT X17 (2026-11-28): ZZRUM's caller reads ZZRUL's role held by a profile it
+        // sees, but not ZZRUL's private one (in no profile): not found, for reads and sub-roles.
+        assert_eq!(s.role_read(&below, r1.id).await.unwrap().id, r1.id);
+        assert_eq!(s.role_read(&below, r2.id).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(s.role_sub_roles(&below, r2.id).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(s.role_update(&below, &Role { id: r2.id, name: Some("x".into()), ..Default::default() }).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        // A sibling (ZZRUI) does not see ZZRUM's role; ZZRUL (above it) does.
+        let x = fx.user(fx.i, "x").await;
+        let sibling = fx.as_user(&x, "ZZRUI", auth);
+        assert_eq!(s.role_read(&sibling, in_m.id).await.unwrap_err().status(), StatusCode::NOT_FOUND);
+        assert_eq!(s.role_read(&own, in_m.id).await.unwrap().id, in_m.id);
         // The client's own caller still may; ZZRUM's role stays out of reach as for sub-roles.
         let kept = Role { id: r1.id, name: r1.name.clone(), description: Some("d".into()), ..Default::default() };
         assert_eq!(s.role_update(&own, &kept).await.unwrap().description.as_deref(), Some("d"));

@@ -328,26 +328,59 @@ async fn profile_json(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<O
 
 /// `IAppRegistrationHelperService.hasAccessTo(id, clientId, type)`: `None` when it has no answer
 /// (an object that is not there).
-async fn has_access_to(s: &AdminState, t: &RegType, helper: Helper, id: u64, client_id: u64) -> AuthResult<Option<bool>> {
+///
+/// Reading (`for_app` `None`): a profile or role anywhere on the client's line (above or below)
+/// is visible, so rows made earlier stay readable and deletable. Writing (`for_app` the row's
+/// app, X11): a profile or role must belong to that app and be owned by the client or one below
+/// it, never by an ancestor (a registration must not hand out SYSTEM's or a parent's profiles).
+async fn has_access_to(s: &AdminState, t: &RegType, helper: Helper, id: u64, client_id: u64, for_app: Option<u64>) -> AuthResult<Option<bool>> {
+    let line = |owner: u64| async move {
+        AuthResult::Ok(s.is_client_being_managed_by(owner, client_id).await? || s.is_client_being_managed_by(client_id, owner).await?)
+    };
     match helper {
         Helper::App => Ok(Some(super::dao::has_access_by_id(&s.db.pool, id, Some(client_id), true).await?)),
         Helper::Reg => Ok(by_id(s, t, id).await?.map(|r| entity::u64_of(&r, "clientId") == Some(client_id))),
         Helper::Role => {
             let role = role_json(s, id).await?;
             let owner = role["clientId"].as_u64().unwrap_or(0);
-            Ok(Some(s.is_client_being_managed_by(owner, client_id).await? || s.is_client_being_managed_by(client_id, owner).await?))
+            match for_app {
+                None => Ok(Some(line(owner).await?)),
+                Some(app) => {
+                    let below = s.is_client_being_managed_by(client_id, owner).await?;
+                    match role["appId"].as_u64() {
+                        // An app's role: that app's, owned by the client or one below it.
+                        Some(role_app) => Ok(Some(super::guard::reg_object_allowed(Some(role_app), app, below))),
+                        // A platform role (no app: Owner, Client Manager, ...): one the client can
+                        // already hold, through a profile it can see, or its own.
+                        None => {
+                            let held = below || {
+                                let line = s.client_hierarchy_ids(client_id).await?;
+                                s.db.roles_in_visible_profiles(&[id], client_id, &line).await?
+                            };
+                            Ok(Some(super::guard::platform_role_allowed(held)))
+                        }
+                    }
+                }
+            }
         }
         Helper::Profile => {
-            let owner: Option<u64> = sqlx::query_scalar("SELECT CLIENT_ID FROM security_profile WHERE ID = ? LIMIT 1").bind(id).fetch_optional(&s.db.pool).await?;
-            let Some(owner) = owner else { return Ok(None) };
-            Ok(Some(s.is_client_being_managed_by(owner, client_id).await? || s.is_client_being_managed_by(client_id, owner).await?))
+            let row: Option<(u64, Option<u64>)> =
+                sqlx::query_as("SELECT CLIENT_ID, APP_ID FROM security_profile WHERE ID = ? LIMIT 1").bind(id).fetch_optional(&s.db.pool).await?;
+            let Some((owner, profile_app)) = row else { return Ok(None) };
+            match for_app {
+                None => Ok(Some(line(owner).await?)),
+                Some(app) => {
+                    let below = s.is_client_being_managed_by(client_id, owner).await?;
+                    Ok(Some(super::guard::reg_object_allowed(profile_app, app, below)))
+                }
+            }
         }
     }
 }
 
 /// `hasAccessToInnerIds`: every id the object names must be the client's to use; `false` also
-/// when none could be answered (Java's empty reduce).
-async fn has_access_to_inner_ids(s: &AdminState, t: &RegType, client_id: u64, r: &Row) -> AuthResult<bool> {
+/// when none could be answered (Java's empty reduce). `for_app`: see [`has_access_to`].
+async fn has_access_to_inner_ids(s: &AdminState, t: &RegType, client_id: u64, r: &Row, for_app: Option<u64>) -> AuthResult<bool> {
     if t.extras.is_empty() {
         return Ok(true);
     }
@@ -356,7 +389,7 @@ async fn has_access_to_inner_ids(s: &AdminState, t: &RegType, client_id: u64, r:
         match entity::u64_of(r, id_prop) {
             None => answers.push(true),
             Some(id) => {
-                if let Some(b) = has_access_to(s, t, *helper, id, client_id).await? {
+                if let Some(b) = has_access_to(s, t, *helper, id, client_id, for_app).await? {
                     answers.push(b);
                 }
             }
@@ -404,7 +437,7 @@ pub async fn get_by_id(s: &AdminState, ca: &ContextAuth, t: &'static RegType, id
         if !super::dao::has_access_by_id(&s.db.pool, app, Some(own), true).await? {
             return Ok(None);
         }
-        if !has_access_to_inner_ids(s, t, own, &r).await? {
+        if !has_access_to_inner_ids(s, t, own, &r, None).await? {
             return Ok(None);
         }
         if !s.caller_manages_client(ca, entity::u64_of(&r, "clientId").unwrap_or(0)).await? {
@@ -421,7 +454,10 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, t: &'static RegType, app_c
         return Err(refused());
     }
     let own = ca.user.client_id();
-    if !has_access_to_inner_ids(s, t, own, &entity).await? {
+    // X11: a client's rows may name only this app's profiles and roles of its own or a client
+    // below it. SYSTEM (which manages every client) keeps wiring any app's objects.
+    let strict = (!ca.is_system_client()).then_some(app.id);
+    if !has_access_to_inner_ids(s, t, own, &entity, strict).await? {
         return Err(refused());
     }
     entity.insert("appId".into(), Value::from(app.id));

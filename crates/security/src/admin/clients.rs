@@ -17,6 +17,7 @@ pub mod common;
 pub mod csr;
 pub mod dao;
 pub mod entity;
+pub mod guard;
 pub mod hosting;
 pub mod integrations;
 #[cfg(test)]

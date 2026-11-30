@@ -83,6 +83,38 @@ impl Db {
         sqlx::query(&sql).bind(id).fetch_optional(&self.pool).await?.as_ref().map(profile).transpose()
     }
 
+    /// XCLIENT-AUDIT X2 (2026-11-28): the client's own override of a root, if it has one.
+    pub async fn profile_override_of(&self, root_id: u64, client_id: u64) -> AuthResult<Option<u64>> {
+        Ok(sqlx::query_scalar("SELECT ID FROM security_profile WHERE ROOT_PROFILE_ID = ? AND CLIENT_ID = ? ORDER BY ID LIMIT 1")
+            .bind(root_id)
+            .bind(client_id)
+            .fetch_optional(&self.pool)
+            .await?)
+    }
+
+    /// XCLIENT-AUDIT X17 (2026-11-28): is any of these roles held (not excluded) by a profile the
+    /// client can see: a profile of an app the client owns or has access to, made by the client,
+    /// one of its managing clients (`hierarchy_ids`), or the app's owner.
+    pub async fn roles_in_visible_profiles(&self, role_ids: &[u64], client_id: u64, hierarchy_ids: &[u64]) -> AuthResult<bool> {
+        if role_ids.is_empty() || hierarchy_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut qb: QueryBuilder<MySql> = QueryBuilder::new(
+            "SELECT COUNT(*) FROM security_profile_role JOIN security_profile ON security_profile.ID = security_profile_role.PROFILE_ID \
+             LEFT JOIN security_app ON security_app.ID = security_profile.APP_ID WHERE security_profile_role.EXCLUDE = 0 AND ",
+        );
+        push_in_u64(&mut qb, "security_profile_role.ROLE_ID", role_ids);
+        qb.push(" AND (");
+        push_in_u64(&mut qb, "security_profile.CLIENT_ID", hierarchy_ids);
+        qb.push(" OR security_profile.CLIENT_ID = security_app.CLIENT_ID) AND (security_app.CLIENT_ID = ")
+            .push_bind(client_id)
+            .push(" OR EXISTS (SELECT 1 FROM security_app_access WHERE security_app_access.APP_ID = security_profile.APP_ID AND security_app_access.CLIENT_ID = ")
+            .push_bind(client_id)
+            .push("))");
+        let n: i64 = qb.build().fetch_one(&self.pool).await?.try_get(0)?;
+        Ok(n > 0)
+    }
+
     /// `readRootProfile`'s query: the profile and its overrides by the listed clients.
     pub async fn profile_and_overrides(&self, id: u64, client_ids: &[u64]) -> AuthResult<Vec<ProfileRow>> {
         let mut qb: QueryBuilder<MySql> = QueryBuilder::new(format!("SELECT {COLUMNS} FROM security_profile WHERE (security_profile.ID = "));
@@ -223,6 +255,9 @@ impl Db {
             .await;
         match r {
             Ok(r) => Ok(r.rows_affected() > 0),
+            // XCLIENT-AUDIT (2026-11-28): restricting the same profile for the same client again
+            // is a no-op, not Java's 500 "Duplicate entry".
+            Err(sqlx::Error::Database(db)) if db.is_unique_violation() => Ok(true),
             // jOOQ's DataAccessException text: the statement, then the server's message.
             Err(sqlx::Error::Database(db)) => Err(crate::errors::AuthError::internal(format!(
                 "SQL [insert into `security`.`security_profile_client_restriction` (`PROFILE_ID`, `CLIENT_ID`) values (?, ?)]; {}",
@@ -261,45 +296,5 @@ impl Db {
             qb.push(" AND security_profile.APP_ID = ").push_bind(a);
         }
         qb.build().fetch_all(&self.pool).await?.iter().map(|r| Ok(r.try_get::<u64, _>(0)?)).collect()
-    }
-
-    /// `hasAccessToProfiles`' reads: the apps the client owns or has access to, and its
-    /// restricted (app, profile) pairs.
-    pub async fn client_app_ids_and_restrictions(&self, client_id: u64) -> AuthResult<(Vec<u64>, Vec<(u64, u64)>)> {
-        let apps: Vec<u64> = sqlx::query_scalar(
-            "SELECT ID FROM security_app WHERE CLIENT_ID = ? UNION SELECT APP_ID FROM security_app_access WHERE CLIENT_ID = ?",
-        )
-        .bind(client_id)
-        .bind(client_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let rows = sqlx::query(
-            "SELECT security_profile.APP_ID, security_profile_client_restriction.PROFILE_ID FROM security_profile_client_restriction \
-             LEFT JOIN security_profile ON security_profile.ID = security_profile_client_restriction.PROFILE_ID \
-             WHERE security_profile_client_restriction.CLIENT_ID = ?",
-        )
-        .bind(client_id)
-        .fetch_all(&self.pool)
-        .await?;
-        let restrictions = rows
-            .iter()
-            .map(|r| Ok((r.try_get::<Option<u64>, _>(0)?.unwrap_or_default(), r.try_get::<u64, _>(1)?)))
-            .collect::<AuthResult<Vec<_>>>()?;
-        Ok((apps, restrictions))
-    }
-
-    /// Profiles among these whose app is not in the list (an empty list excludes nothing).
-    pub async fn count_profiles_outside_apps(&self, profile_ids: &[u64], app_ids: &[u64]) -> AuthResult<i64> {
-        let mut qb: QueryBuilder<MySql> = QueryBuilder::new("SELECT COUNT(*) FROM security_profile WHERE ");
-        push_in_u64(&mut qb, "ID", profile_ids);
-        if !app_ids.is_empty() {
-            qb.push(" AND APP_ID NOT IN (");
-            let mut sep = qb.separated(", ");
-            for a in app_ids {
-                sep.push_bind(*a);
-            }
-            qb.push(")");
-        }
-        Ok(qb.build().fetch_one(&self.pool).await?.try_get(0)?)
     }
 }

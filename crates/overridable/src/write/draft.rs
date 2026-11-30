@@ -348,13 +348,12 @@ impl<K: Kind> OverridableService<K> {
         self.find_one(jstr(str_field(stored, "name")), jstr(str_field(stored, "appCode")), ca.client_code()).await
     }
 
+    /// The caller's chain, through the header client only where the caller may follow it
+    /// (XCLIENT-AUDIT H1): naming a victim there made its private row a fork base.
     async fn caller_chain(&self, ca: &ContextAuthentication, stored: &JMap) -> AppResult<Arc<Vec<String>>> {
-        let url = ca.url_client_code.as_deref().unwrap_or("");
-        Ok(self
-            .commons()
-            .store
-            .inheritance_order(jstr(str_field(stored, "appCode")), url, ca.client_code())
-            .await?)
+        let store = &self.commons().store;
+        let url = store.trusted_url_client(ca, true).await?;
+        Ok(store.inheritance_order(jstr(str_field(stored, "appCode")), &url, ca.client_code()).await?)
     }
 
     /// `forkTarget`: the anti-forgery gate (the stored document must be in the caller's own

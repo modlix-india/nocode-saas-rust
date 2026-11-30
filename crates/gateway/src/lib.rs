@@ -8,6 +8,7 @@
 pub mod breaker;
 pub mod budget;
 pub mod config;
+pub mod internal;
 pub mod messages;
 pub mod path;
 pub mod pool;
@@ -102,6 +103,7 @@ pub async fn build(cfg: &GatewayConfig) -> Result<(Router, Option<Registry>)> {
     let gateway = Arc::new(Gateway {
         routes,
         resolver,
+        internal: crate::internal::InternalGuard::new(&cfg.internal_paths)?,
         client,
         default_timeout: Duration::from_secs(cfg.proxy.response_timeout_seconds),
     });

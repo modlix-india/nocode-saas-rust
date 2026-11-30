@@ -49,6 +49,8 @@ pub struct GatewayConfig {
     pub routes: Vec<RouteConfig>,
     /// The gateway's own error texts: override files and the default language.
     pub messages: MessagesConfig,
+    /// Who may reach the units' `/internal` routes through the gateway (`internal.rs`).
+    pub internal_paths: crate::internal::InternalPathsConfig,
 }
 
 impl Default for GatewayConfig {
@@ -64,6 +66,7 @@ impl Default for GatewayConfig {
             pools: BTreeMap::new(),
             routes: Vec::new(),
             messages: MessagesConfig::default(),
+            internal_paths: crate::internal::InternalPathsConfig::default(),
         }
     }
 }

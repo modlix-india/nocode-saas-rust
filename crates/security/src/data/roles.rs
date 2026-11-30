@@ -293,6 +293,25 @@ impl Db {
         qb.build().fetch_all(&self.pool).await?.iter().map(role).collect()
     }
 
+    /// XCLIENT-AUDIT (2026-11-28): does one of these clients own a role of this app (or app-less,
+    /// for `None`) whose authority name (spaces as `_`) equals `name`. A role's authority string
+    /// is only app code plus name, so such a copy would carry the other client's authority.
+    pub async fn role_name_taken_by(&self, app_id: Option<u64>, name: &str, client_ids: &[u64]) -> AuthResult<bool> {
+        if client_ids.is_empty() {
+            return Ok(false);
+        }
+        let mut qb: QueryBuilder<MySql> =
+            QueryBuilder::new("SELECT COUNT(*) FROM security_v2_role WHERE REPLACE(NAME, ' ', '_') = ");
+        qb.push_bind(name.replace(' ', "_"));
+        qb.push(" AND APP_ID <=> ");
+        qb.push_bind(app_id);
+        qb.push(" AND CLIENT_ID IN (");
+        in_list(&mut qb, client_ids);
+        qb.push(")");
+        let n: i64 = qb.build_query_scalar().fetch_one(&self.pool).await?;
+        Ok(n != 0)
+    }
+
     /// `AbstractDAO.delete` for a role; the database's refusal is kept apart.
     pub async fn delete_role(&self, id: u64) -> Result<u64, sqlx::Error> {
         Ok(sqlx::query("DELETE FROM security_v2_role WHERE ID = ?").bind(id).execute(&self.pool).await?.rows_affected())

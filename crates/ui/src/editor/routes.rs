@@ -287,7 +287,7 @@ async fn update_mobile_app(State(st): State<St>, Path(app): Path<String>, h: Hea
     }
 }
 
-async fn delete_mobile_app(State(st): State<St>, Path((_app, id)): Path<(String, String)>, h: HeaderMap) -> Response {
+async fn delete_mobile_app(State(st): State<St>, Path((app, id)): Path<(String, String)>, h: HeaderMap) -> Response {
     const R: &str = "/api/ui/applications/{appCode}/mobileApps/{id}";
     let ca = match caller(&st, &h, R).await {
         Ok(ca) => ca,
@@ -296,13 +296,21 @@ async fn delete_mobile_app(State(st): State<St>, Path((_app, id)): Path<(String,
     if let Err(r) = pre_authorize(&ca, MOBILE_APP_CREATE) {
         return with_route(r, R);
     }
-    respond(R, st.mobile.delete(&ca, &id).await.map(|b| json(JValue::Bool(b))))
+    respond(R, st.mobile.delete(&ca, &app, &id).await.map(|b| json(JValue::Bool(b))))
 }
 
 async fn apple_certificates(State(st): State<St>, h: HeaderMap) -> Response {
     const R: &str = "/api/ui/applications/apple/certificates";
-    if let Err(r) = caller(&st, &h, R).await {
-        return r;
+    let ca = match caller(&st, &h, R).await {
+        Ok(ca) => ca,
+        Err(r) => return r,
+    };
+    // The platform's App Store Connect certificates: for signed in builders holding the mobile
+    // app authority, as the other mobile routes (it was open to anonymous callers and spent an
+    // App Store Connect token each time: XCLIENT-AUDIT M1). The AppBuilder's "Fetch from Apple"
+    // button calls it for tenant builders, so it is not limited to the SYSTEM client.
+    if let Err(r) = pre_authorize(&ca, MOBILE_APP_CREATE) {
+        return with_route(r, R);
     }
     let r = match st.mobile.apple.list_certificates().await {
         Ok(list) => json(JValue::Array(list.into_iter().map(JValue::Object).collect())),

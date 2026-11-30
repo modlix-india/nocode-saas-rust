@@ -159,6 +159,31 @@ pub fn definition_context_authentication(function_name: &str) -> Result<Arc<Auth
     }
 }
 
+/// The client whose seal certificate a PDF gets (XCLIENT-AUDIT F7): the request's url client
+/// (the business whose host the call is on) only when it is related to the caller: the
+/// caller's own client (an anonymous signer is the url client's anonymous user), the client
+/// owning the running definition, a client the caller's manages, or one managing the caller's
+/// (a buyer signing on its business's host). Otherwise the caller's own client, so a signed-in
+/// user naming another business in the `clientCode` header seals with its own certificate
+/// (or the platform's), never that business's. `fallback` without a request.
+pub async fn seal_client(security: Option<&SecurityCalls>, fallback: &str) -> String {
+    let Some(r) = context::request() else { return fallback.to_string() };
+    let Some(url) = r.auth.url_client_code().filter(|u| !u.trim().is_empty()).map(str::to_string) else {
+        return fallback.to_string();
+    };
+    let own = r.auth.client_code().unwrap_or_default().to_string();
+    if url == own || context::owner_client_code().as_deref() == Some(url.as_str()) {
+        return url;
+    }
+    if let Some(sec) = security {
+        let manages = |a: String, b: String| async move { sec.does_client_manage_client_code(&a, &b).await.ok().flatten().unwrap_or(false) };
+        if !own.is_empty() && (manages(own.clone(), url.clone()).await || manages(url.clone(), own.clone()).await) {
+            return url;
+        }
+    }
+    if own.is_empty() { fallback.to_string() } else { own }
+}
+
 /// `cv.get(DefinitionFunction.CONTEXT_KEY)` outside a definition: Reactor's error.
 pub fn require_context_key() -> Result<(), CoreError> {
     if context::in_kirun() {
@@ -363,6 +388,33 @@ mod tests {
     use axum::Router;
     use platform::upstream::Upstream;
     use serde_json::json;
+
+    /// XCLIENT-AUDIT F7: the seal's client is the url client only when the caller is related.
+    #[tokio::test]
+    async fn the_seal_is_the_url_clients_only_for_a_related_caller() {
+        use crate::functions::security_world::{anonymous, user, World};
+        let world = World::new();
+        world.set_manages_code(|m, c| m == "FIN" && c == "BP1");
+        let sec = SecurityCalls::new(Upstream::fixed(&[&world.serve().await])).unwrap();
+        let on = |mut a: crate::auth::Authentication, url: &str| {
+            a.ca.url_client_code = Some(url.to_string());
+            crate::testing::request(a, false, None)
+        };
+        let seal = |ctx| context::with_request(ctx, seal_client(Some(&sec), "FILE"));
+        // A signer on the business's own host (anonymous, or the business's staff).
+        assert_eq!(seal(on(anonymous(7, "FIN"), "FIN")).await, "FIN");
+        assert_eq!(seal(on(user(110, 7, "FIN", &[]), "FIN")).await, "FIN");
+        // A buyer of the business on its host, and a manager acting for a client it manages.
+        assert_eq!(seal(on(user(120, 90, "BP1", &[]), "FIN")).await, "FIN");
+        assert_eq!(seal(on(user(110, 7, "FIN", &[]), "BP1")).await, "BP1");
+        // Another business named in the header: its own client's certificate, not FIN's.
+        assert_eq!(seal(on(user(130, 55, "OTHER", &[]), "FIN")).await, "OTHER");
+        // Inside FIN's own definition the url client is the definition's.
+        let in_def = context::with_run(context::RunScope { owner_client_code: Some("FIN".into()), ..Default::default() }, seal(on(user(130, 55, "OTHER", &[]), "FIN")));
+        assert_eq!(in_def.await, "FIN");
+        // No request: the file's client.
+        assert_eq!(seal_client(Some(&sec), "FILE").await, "FILE");
+    }
 
     #[test]
     fn gson_tree_drops_null_members() {

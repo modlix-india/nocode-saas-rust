@@ -244,6 +244,25 @@ impl TransportService {
         self.apply_transport(ca, on_behalf, str_field(&t, "id").unwrap_or_default(), None, false).await
     }
 
+    /// Security answers `[owner, true]` for an EXPLICIT app the caller can write, which made
+    /// every edit row holder's transport land on the owner's base copy (XCLIENT-AUDIT F13, A2).
+    /// The base copy is written only by the owner, the explicit owner or a client that manages
+    /// the owner; anyone else's transport becomes its own override standing on the owner.
+    async fn base_copy_writer(&self, ca: &ContextAuthentication, app: &str, base: Option<(String, bool)>) -> AppResult<Option<(String, bool)>> {
+        let Some((owner, true)) = base else { return Ok(base) };
+        let mine = ca.client_code();
+        if owner == mine {
+            return Ok(Some((owner, true)));
+        }
+        let dir = self.cx().directory();
+        let explicit = dir.app_explicit_info(app).await?;
+        let explicit_owner = explicit.as_ref().and_then(|e| e.explicit_owner_client_code.as_deref()) == Some(mine);
+        if explicit_owner || dir.does_client_manage_client_code(mine, &owner).await? {
+            return Ok(Some((owner, true)));
+        }
+        Ok(Some((owner, false)))
+    }
+
     /// `applyTransport`: saves everything the transport carries. With `for_app`, the objects
     /// go into that app, under the client security names for it.
     pub async fn apply_transport(&self, ca: &ContextAuthentication, on_behalf: &OnBehalfOf, id: &str, for_app: Option<&str>, is_base_app: bool) -> AppResult<bool> {
@@ -257,7 +276,8 @@ impl TransportService {
                     app_code: ca.url_app_code.clone().unwrap_or_default(),
                     ..on_behalf.clone()
                 };
-                self.cx().directory().find_base_client_code_for_override(&caller, app).await?
+                let base = self.cx().directory().find_base_client_code_for_override(&caller, app).await?;
+                self.base_copy_writer(ca, app, base).await?
             }
             None => None,
         };

@@ -214,13 +214,13 @@ bl_route!(bundles_serving, "/billing-bundles/serving", false, |s, r, ca, cfg| {
 bl_route_path!(bundles_of_config, "/billing-bundles/config/{billingConfigId}", true, |s, r, ca, cfg, id| {
     let id = to_u64(&id)?;
     let out = live(&s, &cfg);
-    Ok(list(&billing(&s, &out).bundles_of_config(id).await?))
+    Ok(list(&billing(&s, &out).bundles_of_config_visible(&ca, id).await?))
 });
 
 bl_route_path!(bundle_read, "/billing-bundles/{id}", true, |s, r, ca, cfg, id| {
     let id = to_u64(&id)?;
     let out = live(&s, &cfg);
-    Ok(json(&billing(&s, &out).read(&BUNDLE, Some(id)).await?.to_json()))
+    Ok(json(&billing(&s, &out).bundle_read_visible(&ca, id).await?.to_json()))
 });
 
 bl_route_path!(bundle_put, "/billing-bundles/{id}", true, |s, r, ca, cfg, id| {

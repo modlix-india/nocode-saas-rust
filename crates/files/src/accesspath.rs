@@ -183,6 +183,39 @@ async fn check_access(st: &AppState, ca: &ContextAuthentication, resource_type: 
     Ok(ca.logged_in_from_client_code.clone().unwrap_or_default())
 }
 
+/// A stored rule's client is the caller's own token client, or the caller is in the system
+/// client: no need to ask security.
+fn own_row(ca: &ContextAuthentication, row_cc: &str) -> bool {
+    ca.is_system_client() || (!row_cc.is_empty() && ca.client_code.as_deref() == Some(row_cc))
+}
+
+/// The check for a stored rule (read, update, delete by id): the caller holds the type's
+/// authority and the rule is of the caller's own token client, or of a client the caller's user
+/// manages. [`check_access`]'s "signed in to own client" shortcut never looked at the rule, so
+/// any holder of the authority read, rewrote or deleted every client's rules by id
+/// (XCLIENT-AUDIT C3).
+async fn check_row(st: &AppState, ca: &ContextAuthentication, row: &AccessPath) -> AppResult<()> {
+    let resource_type = row.resource_type.as_deref().unwrap_or("");
+    let refused = || status(StatusCode::FORBIDDEN, FORBIDDEN_PERMISSION, &[&authority(resource_type)]);
+    if !ca.authenticated || !ca.has_authority(&authority(resource_type)) {
+        return Err(refused());
+    }
+    if own_row(ca, &row.client_code) {
+        return Ok(());
+    }
+    let Some(target) = st.security().client_id_by_code(&row.client_code).await.app()? else { return Err(refused()) };
+    let managed = st
+        .security()
+        .is_user_client_manage_client(ca.url_app_code.as_deref(), ca.user.id, ca.user.client_id, Some(target))
+        .await
+        .app()?;
+    if managed {
+        Ok(())
+    } else {
+        Err(refused())
+    }
+}
+
 async fn read_row(st: &AppState, id: u64) -> AppResult<AccessPath> {
     let row: Option<AccessPath> = sqlx::query_as(&format!("SELECT {COLUMNS} FROM files_access_path WHERE ID = ?"))
         .bind(id)
@@ -302,14 +335,14 @@ pub async fn create_internal(st: &AppState, body: &Value) -> AppResult<Value> {
 /// `GET /api/files/accesspath/{id}`.
 pub async fn read(st: &AppState, ca: &ContextAuthentication, id: u64) -> AppResult<Value> {
     let row = read_row(st, id).await?;
-    check_access(st, ca, row.resource_type.as_deref().unwrap_or(""), &row.client_code).await?;
+    check_row(st, ca, &row).await?;
     Ok(row.json())
 }
 
 /// `updatableEntity` then the update: who it is for, write, sub paths and path change.
 async fn apply_update(st: &AppState, ca: &ContextAuthentication, id: u64, e: &AccessPathIn) -> AppResult<Value> {
     let mut row = read_row(st, id).await?;
-    check_access(st, ca, row.resource_type.as_deref().unwrap_or(""), &row.client_code).await?;
+    check_row(st, ca, &row).await?;
     if e.access_name.is_none() {
         row.user_id = e.user_id;
         row.access_name = None;
@@ -335,7 +368,7 @@ pub async fn put(st: &AppState, ca: &ContextAuthentication, id: u64, body: &Valu
 pub async fn patch(st: &AppState, ca: &ContextAuthentication, id: u64, body: &Value) -> AppResult<Value> {
     let Value::Object(fields) = body else { return Err(literal("FILES.BODY_NOT_OBJECT", StatusCode::BAD_REQUEST, "Invalid body").into()) };
     let row = read_row(st, id).await?;
-    check_access(st, ca, row.resource_type.as_deref().unwrap_or(""), &row.client_code).await?;
+    check_row(st, ca, &row).await?;
     let mut e = AccessPathIn {
         user_id: row.user_id,
         access_name: row.access_name.clone(),
@@ -365,7 +398,7 @@ pub async fn patch(st: &AppState, ca: &ContextAuthentication, id: u64, body: &Va
 /// `DELETE /api/files/accesspath/{id}`.
 pub async fn delete(st: &AppState, ca: &ContextAuthentication, id: u64) -> AppResult<()> {
     let row = read_row(st, id).await?;
-    check_access(st, ca, row.resource_type.as_deref().unwrap_or(""), &row.client_code).await?;
+    check_row(st, ca, &row).await?;
     sqlx::query("DELETE FROM files_access_path WHERE ID = ?")
         .bind(id)
         .execute(st.dao().pool())
@@ -533,6 +566,32 @@ mod tests {
             crate::jackson::pretty(&r.json()),
             "{\n  \"id\" : 1,\n  \"createdAt\" : 1680178443,\n  \"updatedAt\" : 1715236596,\n  \"clientCode\" : \"SYSTEM\",\n  \"userId\" : 1,\n  \"writeAccess\" : true,\n  \"allowSubPathAccess\" : true,\n  \"resourceType\" : \"STATIC\"\n}"
         );
+    }
+
+    #[test]
+    fn a_stored_rule_is_own_only_for_its_token_client_or_the_system_client() {
+        let ca = |client: &str, sys: bool| {
+            let mut ca = ContextAuthentication { authenticated: true, client_code: Some(client.into()), ..Default::default() };
+            // A normal sign in: on the user's own host (the old shortcut's condition).
+            ca.logged_in_from_client_id = 9;
+            ca.user.client_id = 9;
+            ca.logged_in_from_client_code = Some(client.into());
+            if sys {
+                ca.client_type_code = Some("SYS".into());
+            }
+            ca
+        };
+        // XCLIENT-AUDIT C3: signed in to its own client no longer reaches another client's rule.
+        assert!(!own_row(&ca("ATTACK", false), "VICTIM"));
+        assert!(!own_row(&ca("ATTACK", false), "SYSTEM"));
+        assert!(!own_row(&ca("ATTACK", false), ""));
+        assert!(own_row(&ca("OWNER", false), "OWNER"));
+        assert!(own_row(&ca("SYSTEM", true), "ANYONE"));
+        // Not the URL client: a header naming the victim does not make the rule own.
+        let mut c = ca("ATTACK", false);
+        c.url_client_code = Some("VICTIM".into());
+        c.logged_in_from_client_code = Some("VICTIM".into());
+        assert!(!own_row(&c, "VICTIM"));
     }
 
     #[test]

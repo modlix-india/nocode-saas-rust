@@ -381,6 +381,31 @@ impl Store {
         }
     }
 
+    /// The `clientCode` header as far as an editor read by id may follow it (XCLIENT-AUDIT H1,
+    /// R1). The header is the caller's to set, and security's inheritance puts whatever it names
+    /// into the chain, so naming another tenant there read that tenant's private copies by id.
+    /// It counts only when it is the caller's own token client, a client the caller's client
+    /// manages, or (with `ancestors`) one of the caller's own managing clients, the host a tenant
+    /// is legitimately served from ([`Self::served_client_code`]); otherwise the caller's own
+    /// client stands in for it. Runtime page serving does not go through here.
+    pub async fn trusted_url_client(&self, ca: &ContextAuthentication, ancestors: bool) -> Result<String> {
+        let mine = ca.client_code().to_string();
+        let Some(url) = ca.url_client_code.as_deref().map(str::trim).filter(|u| !u.is_empty() && *u != mine) else {
+            return Ok(mine);
+        };
+        if mine.is_empty() {
+            return Ok(mine);
+        }
+        let dir = &self.inner.directory;
+        if dir.does_client_manage_client_code(&mine, url).await? {
+            return Ok(url.to_string());
+        }
+        if ancestors && dir.client_hierarchy_codes(&mine).await?.iter().skip(1).any(|c| c == url) {
+            return Ok(url.to_string());
+        }
+        Ok(mine)
+    }
+
     /// `servedClientCode` (Java commit e2b7d48aa): the client whose copy a read serves.
     ///
     /// The browser names no client, so the gateway sends the host's: on a shared host every

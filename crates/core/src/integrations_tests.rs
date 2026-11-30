@@ -461,6 +461,63 @@ async fn rest_requests() {
     }
 }
 
+/// Inside a stored definition of `app` whose resolved copy belongs to `owner`.
+async fn as_definition<F: std::future::Future>(app: &str, owner: &str, f: F) -> F::Output {
+    crate::context::with_run(crate::context::RunScope { owner_app_code: Some(app.into()), owner_client_code: Some(owner.into()) }, f).await
+}
+
+/// XCLIENT-AUDIT F1: a REST step uses another client's stored credentials only when the acting
+/// client (the definition's owner, else the token's client) is that client or manages it, and
+/// may use the app.
+#[tokio::test]
+async fn rest_uses_only_the_connections_of_clients_the_acting_client_may_act_for() {
+    let s = setup().await;
+    let fns = all(&s.integrations, crate::testing::MemoryCatalog::with(Vec::new()));
+    for (name, client) in [("victim", "OTHER"), ("bp", "BP1"), ("fin", "FIN")] {
+        s.docs.add_connection(json!({"name": name, "appCode": "leadzumptwo", "clientCode": client, "connectionType": "REST_API",
+                                     "connectionSubType": "REST_API_BASIC", "connectionDetails": {"baseUrl": s.target, "userName": "u", "password": "p"}}));
+    }
+    s.world.set_manages_code(|m, c| m == "FIN" && c == "BP1");
+    let get = find(&fns, "GetRequest");
+    let args = |conn: &str, app: &str, client: &str| json!({"connectionName": conn, "appCode": app, "clientCode": client, "url": "/rest/ok"});
+    let refused = |r: Result<serde_json::Map<String, Value>, CoreError>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+        assert_eq!(e.code().map(|c| c.code.to_string()).as_deref(), Some("CORE.CONNECTION_CLIENT_FORBIDDEN"));
+    };
+    // The audit's exploit: a signed-in user of FIN names OTHER's connection directly.
+    refused(run(get.as_ref(), args("victim", "leadzumptwo", "OTHER"), fin(), false, true).await);
+    // Or wraps it in a function FIN wrote in its own app.
+    refused(as_definition("finapp", "FIN", run(get.as_ref(), args("victim", "leadzumptwo", "OTHER"), fin(), false, true)).await);
+    // Its own connection, for an app its client cannot use (no access, token for another app).
+    refused(run(get.as_ref(), args("fin", "otherapp", "FIN"), fin(), false, true).await);
+    // Legit: its own connection, a managed client's, and an app's server function (owned by
+    // SYSTEM) acting for a tenant.
+    assert_eq!(run(get.as_ref(), args("fin", "leadzumptwo", "FIN"), fin(), false, true).await.unwrap()["statusCode"], 200);
+    assert_eq!(run(get.as_ref(), json!({"connectionName": "fin", "url": "/rest/ok"}), fin(), false, true).await.unwrap()["statusCode"], 200);
+    assert_eq!(run(get.as_ref(), args("bp", "leadzumptwo", "BP1"), fin(), false, true).await.unwrap()["statusCode"], 200);
+    let bp_user = user(120, 90, "BP1", &[]);
+    assert_eq!(
+        as_definition("leadzumptwo", "SYSTEM", run(get.as_ref(), args("fin", "leadzumptwo", "FIN"), bp_user.clone(), false, true)).await.unwrap()["statusCode"],
+        200
+    );
+    // A definition FIN owns acts for FIN and BP1, never for its own manager or a sibling.
+    assert_eq!(as_definition("leadzumptwo", "FIN", run(get.as_ref(), args("bp", "leadzumptwo", "BP1"), bp_user.clone(), false, true)).await.unwrap()["statusCode"], 200);
+    refused(as_definition("leadzumptwo", "BP1", run(get.as_ref(), args("fin", "leadzumptwo", "FIN"), bp_user, false, true)).await);
+
+    // The same rule for mail and AI connections inside a definition.
+    s.docs.add_connection(json!({"name": "othermail", "appCode": "leadzumptwo", "clientCode": "OTHER", "connectionType": "MAIL",
+                                 "connectionSubType": "SENDGRID", "connectionDetails": {"apiKey": "k"}}));
+    let send = find(&fns, "SendEmail");
+    refused(
+        as_definition("finapp", "FIN", run(send.as_ref(), json!({"connectionName": "othermail", "appCode": "leadzumptwo", "clientCode": "OTHER", "templateName": "t"}), fin(), false, true))
+            .await,
+    );
+    let chat = find(&fns, "Chat");
+    refused(as_definition("finapp", "FIN", run(chat.as_ref(), json!({"connectionName": "ai", "appCode": "leadzumptwo", "clientCode": "OTHER", "prompt": "hi"}), fin(), false, true)).await);
+    assert!(!s.seen.lock().iter().any(|l| l.starts_with("sendgrid") || l.starts_with("openai")));
+}
+
 /// LZT-2319: a `CallRequest` GET, HEAD or DELETE that leaves `payload` unset (or empty) sends
 /// no body and no content type of ours, as `GetRequest` and `DeleteRequest` do; a payload that
 /// says something still goes out, and a POST without one still sends `{}`.
@@ -856,8 +913,73 @@ async fn connection_routes() {
         .await
         .unwrap();
     assert!(r.status().as_u16() == 200 || r.status().as_u16() >= 400);
+    // XCLIENT-AUDIT F3: evoke needs a signed-in caller before anything else.
     let r = reqwest::Client::new().post(format!("{base}/api/core/connections/oauth/evoke")).send().await.unwrap();
+    assert_eq!(r.status().as_u16(), 401);
+    let r = reqwest::Client::new().post(format!("{base}/api/core/connections/oauth/evoke")).header("Authorization", "Basic dXNlcg==").send().await.unwrap();
     assert_eq!(r.status().as_u16(), 400);
+}
+
+/// XCLIENT-AUDIT F7b: repositoryFind and repositoryFilter list another client's definitions
+/// only for a signed-in caller related to it; the url's own client stays open.
+#[tokio::test]
+async fn repository_reads_of_another_client_need_a_related_caller() {
+    let s = setup().await;
+    let base = routes(&s).await;
+    let path = |client: &str| format!("/api/core/functions/repositoryFilter?appCode=leadzumptwo&clientCode={client}&filter=x");
+    let schema_path = |client: &str| format!("/api/core/schemas/repositoryFind?appCode=leadzumptwo&clientCode={client}&namespace=A&name=b");
+    let code = |body: &str| serde_json::from_str::<Value>(body).ok().and_then(|v| v["code"].as_str().map(str::to_string)).unwrap_or_default();
+    // Anonymous, naming a client other than the url's (FIN): refused, both kinds.
+    let (st, _, body) = http_get(&base, &path("OTHER"), false).await;
+    assert_eq!((st, code(&body).as_str()), (403, "CORE.REPOSITORY_CLIENT_FORBIDDEN"), "{body}");
+    let (st, _, _) = http_get(&base, &schema_path("OTHER"), false).await;
+    assert_eq!(st, 403);
+    // The url's own client: not refused by this check.
+    let (st, _, body) = http_get(&base, &path("FIN"), false).await;
+    assert_ne!(code(&body), "CORE.REPOSITORY_CLIENT_FORBIDDEN", "{st} {body}");
+    // Signed in as a client unrelated to the one named: refused; related: let through.
+    s.world.answer("GET", "/api/security/internal/securityContextAuthentication", 200,
+                   &json!({"user": {"id": 120, "clientId": 55, "stringAuthorities": ["Authorities.Logged_IN"]}, "authenticated": true, "clientCode": "OTHER"}).to_string());
+    let (st, _, body) = http_get(&base, &path("BP1"), true).await;
+    assert_eq!((st, code(&body).as_str()), (403, "CORE.REPOSITORY_CLIENT_FORBIDDEN"), "{body}");
+    s.world.set_manages_code(|m, c| m == "OTHER" && c == "BP1");
+    let (_, _, body) = http_get(&base, &path("BP1"), true).await;
+    assert_ne!(code(&body), "CORE.REPOSITORY_CLIENT_FORBIDDEN", "{body}");
+}
+
+/// XCLIENT-AUDIT G1: the internal routes refuse a request from the public edge (Cloudflare's
+/// headers, or the gateway's `x-modlix-edge: public`); a unit's own call still passes.
+#[tokio::test]
+async fn internal_routes_refuse_the_public_edge() {
+    let s = setup().await;
+    s.docs.add_connection(json!({"name": "rest", "appCode": "leadzumptwo", "clientCode": "FIN", "connectionType": "REST_API",
+                                 "connectionSubType": "REST_API_BASIC", "connectionDetails": {"baseUrl": s.target, "userName": "u", "password": "p"}}));
+    let base = routes(&s).await;
+    let get = |path: &str, extra: Option<(&'static str, &'static str)>| {
+        let mut rb = reqwest::Client::new().get(format!("{base}{path}")).header("appCode", "leadzumptwo").header("clientCode", "FIN");
+        if let Some((k, v)) = extra {
+            rb = rb.header(k, v);
+        }
+        rb.send()
+    };
+    for path in ["/api/core/connections/internal/rest", "/api/core/connections/internal/oauth2/token/rest"] {
+        for edge in [("cf-connecting-ip", "203.0.113.9"), ("cf-ray", "8a1"), ("x-modlix-edge", "public")] {
+            let r = get(path, Some(edge)).await.unwrap();
+            assert_eq!(r.status().as_u16(), 403, "{path} {edge:?}");
+            assert!(!r.text().await.unwrap().contains("\"password\""), "{path}");
+        }
+        let r = get(path, None).await.unwrap();
+        assert_ne!(r.status().as_u16(), 403, "{path}: a unit's call");
+    }
+    let r = reqwest::Client::new()
+        .post(format!("{base}/api/core/function/internal/webhook/Ns/f"))
+        .header("appCode", "leadzumptwo")
+        .header("clientCode", "FIN")
+        .header("cf-ray", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 403);
 }
 
 /// The consent gate on `POST /oauth/evoke`, through the route and KIRun's evaluator.
@@ -897,11 +1019,29 @@ async fn oauth_evoke_honours_consent_auth() {
     let body: Value = r.json().await.unwrap();
     assert_eq!(body["code"], json!("CORE.CONNECTION_CONSENT_FORBIDDEN"), "{body}");
     assert!(s.tokens.rows.lock().is_empty(), "nothing stored for a refused consent");
+    // No consentAuth (XCLIENT-AUDIT F3): a plain signed-in user is refused; the connection
+    // editors and the owner start it.
     for open in ["open", "blank"] {
         let r = evoke(open).await.unwrap();
-        assert_eq!(r.status().as_u16(), 200, "{open}");
-        assert!(r.text().await.unwrap().starts_with("https://provider.example.com/oauth?client_id=1&redirect_uri="), "{open}");
+        assert_eq!(r.status().as_u16(), 403, "{open}");
     }
+    assert!(s.tokens.rows.lock().is_empty(), "nothing stored for a refused consent");
+    for holder in ["Authorities.Connection_UPDATE", "Authorities.ROLE_Owner"] {
+        s.world.answer("GET", "/api/security/internal/securityContextAuthentication", 200, &signed_in(&["Authorities.Logged_IN", holder]));
+        for open in ["open", "blank"] {
+            let r = evoke(open).await.unwrap();
+            assert_eq!(r.status().as_u16(), 200, "{open} {holder}");
+            assert!(r.text().await.unwrap().starts_with("https://provider.example.com/oauth?client_id=1&redirect_uri="), "{open}");
+        }
+    }
+    // A signed-in owner of another client naming FIN in the header: refused.
+    s.world.answer("GET", "/api/security/internal/securityContextAuthentication", 200,
+                   &json!({"user": {"id": 120, "clientId": 55, "stringAuthorities": ["Authorities.ROLE_Owner"]}, "authenticated": true, "clientCode": "OTHER"}).to_string());
+    let rows = s.tokens.rows.lock().len();
+    let r = evoke("open").await.unwrap();
+    assert_eq!(r.status().as_u16(), 403);
+    assert_eq!(r.json::<Value>().await.unwrap()["code"], json!("CORE.CONNECTION_CONSENT_CLIENT"));
+    assert_eq!(s.tokens.rows.lock().len(), rows);
 
     for holder in ["Authorities.LEADZUMPTWO.ROLE_Account_MANAGE", "Authorities.ROLE_Owner"] {
         s.world.answer("GET", "/api/security/internal/securityContextAuthentication", 200, &signed_in(&["Authorities.Logged_IN", holder]));
@@ -1128,7 +1268,7 @@ async fn rest_errors_carry_the_status_on_both_events() {
 async fn the_oauth2_consent_flow_over_the_routes() {
     let s = setup().await;
     s.world.answer("GET", "/api/security/internal/securityContextAuthentication", 200, &json!({
-        "user": {"id": 110, "clientId": 7, "stringAuthorities": ["Authorities.Logged_IN"]}, "authenticated": true, "clientCode": "FIN"
+        "user": {"id": 110, "clientId": 7, "stringAuthorities": ["Authorities.Logged_IN", "Authorities.ROLE_Owner"]}, "authenticated": true, "clientCode": "FIN"
     }).to_string());
     s.docs.add_connection(json!({"name": "oauth", "appCode": "leadzumptwo", "clientCode": "FIN", "connectionType": "REST_API",
         "connectionSubType": "REST_API_OAUTH2", "connectionDetails": {

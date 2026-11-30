@@ -285,6 +285,12 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthRe
         entity.insert("statusCode".into(), Value::from("ACTIVE"));
     }
     entity.insert("createdBy".into(), Value::from(ca.user.id()));
+    // XCLIENT-AUDIT (2026-11-28): a code already in use is a 409, not the insert's 500.
+    if let Some(code) = entity.get("code").and_then(Value::as_str).map(str::trim).filter(|c| !c.is_empty()) {
+        if s.dir().client_by_code(code).await?.is_some() {
+            return Err(err(StatusCode::CONFLICT, "already_exists", &["Client", code]));
+        }
+    }
     let id = entity::insert(&s.db, &CLIENT, &entity).await?;
     let created = entity::read_by_id(&s.db, &CLIENT, id).await?;
     entity_changed(&s.db, None, object::CLIENT, action::CREATE, id, Some(id), "Client", describe(&created).as_deref());
@@ -318,10 +324,32 @@ async fn may_update(s: &AdminState, ca: &ContextAuth, id: Option<u64>) -> AuthRe
     Err(forbidden("Client UPDATE"))
 }
 
+/// X13: a client may not change its own code or status (reactivate, deactivate or delete
+/// itself, or take another code); only a manager above it, or SYSTEM, may. The same values sent
+/// back unchanged pass, and values left out keep the stored ones (a missing status is not
+/// written as null).
+async fn keep_own_code_and_status(s: &AdminState, ca: &ContextAuth, entity: &mut Row) -> AuthResult<()> {
+    let Some(id) = entity::u64_of(entity, "id") else { return Ok(()) };
+    if ca.is_system_client() || id != ca.user.client_id() {
+        return Ok(());
+    }
+    let stored = entity::read_by_id(&s.db, &CLIENT, id).await?;
+    let stored_pair = (entity::str_of(&stored, "code"), entity::str_of(&stored, "statusCode"));
+    let wanted = (entity::str_of(entity, "code"), entity::str_of(entity, "statusCode"));
+    if super::guard::own_client_change_refused(false, ca.user.client_id(), id, stored_pair, wanted) {
+        return Err(forbidden("Client UPDATE of its own code or status"));
+    }
+    for k in ["code", "statusCode"] {
+        entity.insert(k.into(), stored.get(k).cloned().unwrap_or(Value::Null));
+    }
+    Ok(())
+}
+
 /// `ClientService.update(entity)`.
-pub async fn update(s: &AdminState, ca: &ContextAuth, entity: Row) -> AuthResult<Row> {
+pub async fn update(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthResult<Row> {
     let id = entity::u64_of(&entity, "id");
     may_update(s, ca, id).await?;
+    keep_own_code_and_status(s, ca, &mut entity).await?;
     let mut e = updatable(s, entity).await?;
     e.insert("updatedBy".into(), Value::from(ca.user.id()));
     entity::update(&s.db, &CLIENT, &e).await?;
@@ -360,7 +388,9 @@ pub async fn delete(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<()>
 /// `makeClientActiveIfInActive` / `makeClientInActive`.
 pub async fn set_active(s: &AdminState, ca: &ContextAuth, client_id: Option<u64>, active: bool) -> AuthResult<bool> {
     let id = client_id.unwrap_or_else(|| ca.user.client_id());
-    let allowed = ca.is_system_client() || s.caller_manages_client(ca, id).await?;
+    // X13: never the caller's own client (unless SYSTEM); a manager above it does that.
+    let manages = id != ca.user.client_id() && s.caller_manages_client(ca, id).await?;
+    let allowed = super::guard::may_set_active(ca.is_system_client(), ca.user.client_id(), id, manages);
     if !allowed {
         return Err(err(StatusCode::FORBIDDEN, ACTIVE_INACTIVE_ERROR, &["client"]));
     }

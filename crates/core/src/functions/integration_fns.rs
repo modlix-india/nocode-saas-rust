@@ -24,6 +24,7 @@ use serde_json::{json, Map};
 
 use super::support::{empty_result, output_map, require_context_key, Java, JavaFunction};
 use super::{arg_string, java_sig, Core, CoreFunction};
+use crate::clients::SecurityCalls;
 use crate::context;
 use crate::error::CoreError;
 use crate::files_calls::FilesCalls;
@@ -103,6 +104,57 @@ fn require_signed_in_outside_definition(full: &str) -> Result<(), CoreError> {
         .param("function", full.to_string()))
 }
 
+/// XCLIENT-AUDIT F1 (2026-11-28): which client's stored connection (credentials, API keys,
+/// OAuth tokens) a `CoreServices.REST.*`, `Email.SendEmail` or `AI.Chat` step may use. The
+/// codes are resolved as the connections library resolves them (`appCode` else the url's app,
+/// `clientCode` else the caller's own client); then the acting client must be that client or
+/// manage it, and must be allowed to use the app:
+/// - inside a stored definition the acting client is the client owning the definition's
+///   resolved copy (an app's server function acts for the app's tenants because the app's
+///   owner manages them; a function a client wrote in its own app acts only for it and below);
+///   the app is usable when it is the definition's own app, else when the acting client may
+///   read it;
+/// - outside one (a direct execution, signed in) the acting client is the token's client; the
+///   app is usable when the token was issued for it, else when that client may read it.
+///
+/// Java let any caller name any client here, and the connection's stored credentials went out
+/// for it.
+pub(crate) async fn check_connection_client(security: &SecurityCalls, full: &str, app_arg: &str, client_arg: &str) -> Result<(), CoreError> {
+    let Some(r) = context::request() else { return Ok(()) };
+    let auth = &r.auth;
+    let blank = |s: &str| s.trim().is_empty();
+    let app = if blank(app_arg) { auth.url_app_code().unwrap_or_default().to_string() } else { app_arg.to_string() };
+    let own = auth.client_code().unwrap_or_default().to_string();
+    let client = if blank(client_arg) { own.clone() } else { client_arg.to_string() };
+    if blank(&client) || blank(&app) {
+        // Nothing resolves: the library answers "Connection Not found".
+        return Ok(());
+    }
+    let in_definition = context::in_kirun();
+    let acting = if in_definition { context::owner_client_code().unwrap_or_else(|| own.clone()) } else { own.clone() };
+    let refuse = |why: &str| {
+        super::support::forbidden(
+            "CORE.CONNECTION_CLIENT_FORBIDDEN",
+            format!("{full} may not use the connections of client {client} in app {app}: {why}"),
+        )
+        .param("function", full.to_string())
+        .param("client", client.clone())
+        .param("app", app.clone())
+    };
+    let related = client == acting
+        || acting == "SYSTEM"
+        || security.does_client_manage_client_code(&acting, &client).await?.unwrap_or(false);
+    if !related {
+        return Err(refuse("the client is not the caller's own or one it manages"));
+    }
+    let usable = acting == "SYSTEM"
+        || if in_definition { context::owner_app_code().is_some_and(|o| o == app) } else { auth.verified_app_code() == Some(app.as_str()) };
+    if usable || security.has_read_access(&app, &acting).await?.unwrap_or(false) {
+        return Ok(());
+    }
+    Err(refuse("the caller's client has no access to the app"))
+}
+
 pub struct CallRequest {
     full: &'static str,
     /// Empty for `CallRequest`, which takes the method as an argument.
@@ -150,6 +202,7 @@ impl JavaFunction for CallRequest {
             file_override: download && boolean(args, "fileOverride"),
         };
         require_signed_in_outside_definition(self.full)?;
+        check_connection_client(&self.integrations.checks.security, self.full, &call_args.app_code, &call_args.client_code).await?;
         let downloads = self.integrations.downloads.as_deref().map(|d| d as &dyn call::DownloadSink);
         let events = call::call(&self.integrations.connections, &caller(), &call_args, downloads).await.map_err(core_error)?;
         match events {
@@ -201,6 +254,7 @@ impl JavaFunction for SendEmail {
         let sources = attachment_sources(args.get("attachments")).map_err(core_error)?;
         let copies = Copies::from_args(args.get("cc"), args.get("bcc")).map_err(core_error)?;
         require_context_key()?;
+        check_connection_client(&self.integrations.checks.security, self.full_name(), &app_code, &client_code).await?;
         let i = &self.integrations;
         let ctx = EmailContext {
             connections: i.connection_docs.as_ref(),
@@ -241,6 +295,7 @@ impl JavaFunction for Chat {
         let connection_name = arg_string(args, "connectionName")?;
         let prompt = arg_string(args, "prompt")?;
         require_context_key()?;
+        check_connection_client(&self.0.checks.security, self.full_name(), &app_code, &client_code).await?;
         let c = &self.0.connections;
         let outcome = chat_function(
             self.0.connection_docs.as_ref(),

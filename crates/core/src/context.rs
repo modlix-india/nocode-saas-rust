@@ -45,6 +45,11 @@ pub struct RunScope {
     /// always the request's app: a function resolved through an app dependency belongs to the
     /// dependency).
     pub owner_app_code: Option<String>,
+    /// The client whose stored copy of the running definition was resolved (the document's
+    /// `clientCode`), when known. Decides which clients the definition may act for with stored
+    /// credentials (`CoreServices.REST.*`, mail, AI) and whether it may reach a client above
+    /// the caller (XCLIENT-AUDIT F1, F2).
+    pub owner_client_code: Option<String>,
 }
 
 /// The EventAction core-events is running: set only by the events consumer around one
@@ -177,6 +182,19 @@ pub fn owner_app_code() -> Option<String> {
     RUN.try_with(|r| r.owner_app_code.clone()).ok().flatten()
 }
 
+/// The client owning the running definition's resolved copy, when a definition with one runs.
+pub fn owner_client_code() -> Option<String> {
+    RUN.try_with(|r| r.owner_client_code.clone()).ok().flatten().filter(|c| !c.trim().is_empty())
+}
+
+/// A stored definition of `app` is running: its own logic decides what it reads and writes for
+/// a client above the caller (a customer's page reading its business's rows through the app's
+/// server functions). A direct call of a core function from the execute route, or a definition
+/// of another app, is not one.
+pub fn in_definition_of(app: &str) -> bool {
+    !app.trim().is_empty() && in_kirun() && owner_app_code().is_some_and(|o| o == app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -232,10 +250,10 @@ mod tests {
         let ctx = Arc::new(RequestContext { app_code: Some("caller".into()), ..Default::default() });
         with_request(ctx, async {
             assert_eq!(request().unwrap().app_code.as_deref(), Some("caller"));
-            with_run(RunScope { owner_app_code: Some("outer".into()) }, async {
+            with_run(RunScope { owner_app_code: Some("outer".into()), ..Default::default() }, async {
                 assert!(in_kirun());
                 assert_eq!(owner_app_code().as_deref(), Some("outer"));
-                with_run(RunScope { owner_app_code: Some("dep".into()) }, async {
+                with_run(RunScope { owner_app_code: Some("dep".into()), ..Default::default() }, async {
                     assert_eq!(owner_app_code().as_deref(), Some("dep"));
                 })
                 .await;
@@ -284,7 +302,7 @@ mod tests {
         with_request(draft_request(), async {
             let nested = async { async { is_draft() }.await }.await;
             assert!(nested);
-            with_run(RunScope { owner_app_code: None }, async { assert!(is_draft()) }).await;
+            with_run(RunScope { owner_app_code: None, ..Default::default() }, async { assert!(is_draft()) }).await;
         })
         .await;
     }

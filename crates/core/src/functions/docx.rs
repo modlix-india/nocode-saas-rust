@@ -254,9 +254,10 @@ impl CoreFunction for DocxFn {
                     // request's URL client (whose address the call is on), never the file's client (a
                     // buyer's folder), so no caller can seal with another client's certificate. The app:
                     // the running definition's, else the URL's.
+                    // The URL client only when the caller is related to it (XCLIENT-AUDIT F7).
                     let c = caller();
                     let app = context::owner_app_code().or_else(|| c.url_app_code.clone()).unwrap_or_default();
-                    let business = c.url_client_code.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| client.clone());
+                    let business = super::support::seal_client(Some(&self.deps.security), &client).await;
                     seal_note = Some(match pdf_render::seal_for(pdf.clone(), &app, &business).await {
                         Ok(pdf_render::Sealed::Yes(sealed, info)) => {
                             pdf = sealed;

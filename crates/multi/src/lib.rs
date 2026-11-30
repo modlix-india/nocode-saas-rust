@@ -77,6 +77,7 @@ pub async fn run() -> Result<()> {
         // Transports of big apps take a while on every side.
         http: reqwest::Client::builder().timeout(Duration::from_secs(600)).build()?,
         port: cfg.server.port,
+        allow_private_definition_urls: cfg.definition_url.allow_private_hosts,
     });
     let health = Health::new(telemetry.metrics.clone());
     Service { name: NAME.to_string(), server: cfg.server.clone(), telemetry, health, registry, cors: true }

@@ -190,6 +190,7 @@ fn caller() -> Caller {
         url_client_code: Some("SYSTEM".into()),
         url_app_code: Some("leadzumptwo".into()),
         in_kirun: true,
+        authorities: vec!["Authorities.Connection_UPDATE".into()],
         ..Default::default()
     }
 }
@@ -413,7 +414,9 @@ async fn consent_auth_gates_the_consent_and_not_the_callback() {
     let mut owner = manager.clone();
     owner.authorities = vec!["Authorities.ROLE_Owner".into()];
     assert_eq!(oauth2::evoke_consent(&unwired_gated, &owner, "META_API", Some("h")).await.unwrap_err().status().as_u16(), 403);
-    assert!(oauth2::evoke_consent(&unwired, &viewer, "META_API", Some("h")).await.unwrap().is_some(), "no consentAuth: as before");
+    // No consentAuth: the connection editors and the owner only (XCLIENT-AUDIT F3).
+    assert_eq!(oauth2::evoke_consent(&unwired, &viewer, "META_API", Some("h")).await.unwrap_err().status().as_u16(), 403);
+    assert!(oauth2::evoke_consent(&unwired, &owner, "META_API", Some("h")).await.unwrap().is_some());
     assert_eq!(oauth2::revoke_connection_token(&unwired_gated, &owner, "META_API").await.unwrap_err().status().as_u16(), 403);
     let e = oauth2::revoke_connection_token(&unwired, &viewer, "META_API").await.unwrap_err();
     assert_eq!(e.status().as_u16(), 400, "no consentAuth: the normal path ({})", e.message());
@@ -703,4 +706,37 @@ async fn only_a_kirun_run_or_signed_in_caller_acts_for_another_client() {
     visitor.authorities = vec!["Authorities._Anonymous".into()];
     assert_eq!(meta_call(&svc, &log, &visitor, "FIN").await, Err(DENIED.into()));
     assert!(log.lock().is_empty(), "no Graph call was made");
+}
+
+/// XCLIENT-AUDIT F3: nobody starts a consent without signing in, nor for a client its own
+/// client does not manage; a consent finishes only for the user who started it.
+#[tokio::test]
+async fn a_consent_needs_a_signed_in_user_of_the_business() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let port = server(log.clone()).await;
+    let (svc, tokens) = setup(connection(port, "AUTHORIZATION_CODE"));
+    let mut anonymous = caller();
+    anonymous.authenticated = false;
+    anonymous.user_id = Some(0);
+    let e = oauth2::evoke_consent(&svc, &anonymous, "META_API", Some("h")).await.unwrap_err();
+    assert_eq!(e.code().map(|c| c.code.as_ref()), Some("CORE.CONNECTION_CONSENT_SIGN_IN"));
+    // A signed-in user of another client naming the business in the header.
+    let mut other = caller();
+    other.client_code = Some("FIN".into());
+    let e = oauth2::evoke_consent(&svc, &other, "META_API", Some("h")).await.unwrap_err();
+    assert_eq!(e.code().map(|c| c.code.as_ref()), Some("CORE.CONNECTION_CONSENT_CLIENT"));
+    assert!(tokens.rows.lock().is_empty(), "a refused consent writes no state row");
+
+    // The business's own user starts it; another signed-in user cannot finish it.
+    oauth2::evoke_consent(&svc, &caller(), "META_API", Some("h")).await.unwrap().unwrap();
+    let state = tokens.rows.lock()[0].state.clone().unwrap();
+    let mut someone_else = caller();
+    someone_else.user_id = Some(7);
+    let out = oauth2::oauth2_callback(&svc, &someone_else, Some("c"), Some(&state), Some("h"), "/cb").await.unwrap();
+    assert_eq!(out, CallbackOutcome::Empty);
+    assert!(tokens.rows.lock()[0].token.is_none(), "nothing stored");
+    // A state made without a user (as an anonymous consent was before) never completes.
+    tokens.rows.lock()[0].user_id = None;
+    let out = oauth2::oauth2_callback(&svc, &anonymous, Some("c"), Some(&state), Some("h"), "/cb").await.unwrap();
+    assert_eq!(out, CallbackOutcome::Empty);
 }

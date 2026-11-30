@@ -134,6 +134,14 @@ pub fn client_code_of(db: &str, app_code: &str) -> String {
     name.strip_suffix(&suffix).unwrap_or(name).to_string()
 }
 
+/// Whether the tenant schema `db` belongs to a client in `only` (every one when `None`).
+pub fn tenant_in(only: Option<&[String]>, db: &str, app_code: &str) -> bool {
+    only.is_none_or(|o| {
+        let c = client_code_of(db, app_code);
+        o.iter().any(|x| *x == c)
+    })
+}
+
 fn table_cache(storage: &Storage) -> String {
     format!("{}{CACHE_SUFFIX_FOR_TABLE_CREATION}", storage.unique_name)
 }
@@ -1597,12 +1605,35 @@ impl MySqlAppDataService {
     /// What every tenant's table has that its definition does not, and the reverse.
     /// Read only.
     pub async fn drift(&self, conn: Option<&Connection>, app_code: &str, storage: &Storage) -> AppDataResult<Vec<Report>> {
+        self.drift_among(conn, app_code, storage, None).await
+    }
+
+    /// The clients that hold a schema of the app (live or draft) on this server, once each.
+    pub async fn tenant_clients(&self, conn: Option<&Connection>, app_code: &str) -> AppDataResult<Vec<String>> {
+        if conn.is_none() {
+            return Ok(Vec::new());
+        }
+        let pool = self.pool(conn).await?;
+        let mut out: Vec<String> = migration::tenant_schemas(&pool, app_code).await?.iter().map(|d| client_code_of(d, app_code)).collect();
+        out.sort();
+        out.dedup();
+        Ok(out)
+    }
+
+    /// [`Self::drift`] of only the tenants whose client is in `only` (every tenant when `None`):
+    /// a client that may write the app but does not own it sees and repairs only its own and
+    /// its managed clients' schemas (XCLIENT-AUDIT F12).
+    pub async fn drift_among(&self, conn: Option<&Connection>, app_code: &str, storage: &Storage, only: Option<&[String]>)
+        -> AppDataResult<Vec<Report>> {
         if conn.is_none() {
             return Ok(Vec::new());
         }
         let pool = self.pool(conn).await?;
         let mut out = Vec::new();
         for db_name in migration::tenant_schemas(&pool, app_code).await? {
+            if !tenant_in(only, &db_name, app_code) {
+                continue;
+            }
             let cx = Ctx::default().on_draft(is_draft(&db_name));
             let report = async {
                 let Some(ts) = self
@@ -1642,12 +1673,19 @@ impl MySqlAppDataService {
     /// anything.
     pub async fn repair_drift(&self, conn: Option<&Connection>, app_code: &str, storage: &Storage, approved: bool)
         -> AppDataResult<Vec<DriftRepair>> {
+        self.repair_drift_among(conn, app_code, storage, approved, None).await
+    }
+
+    /// [`Self::repair_drift`] of only the tenants whose client is in `only` (every tenant when
+    /// `None`).
+    pub async fn repair_drift_among(&self, conn: Option<&Connection>, app_code: &str, storage: &Storage, approved: bool, only: Option<&[String]>)
+        -> AppDataResult<Vec<DriftRepair>> {
         if conn.is_none() {
             return Ok(Vec::new());
         }
         let pool = self.pool(conn).await?;
         let mut out = Vec::new();
-        for report in self.drift(conn, app_code, storage).await? {
+        for report in self.drift_among(conn, app_code, storage, only).await? {
             let plan = drift::repair_statements(&report, approved);
             let withheld = drift::withheld_statements(&report, approved);
             if plan.is_empty() {
