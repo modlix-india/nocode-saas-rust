@@ -2,7 +2,9 @@
 //! `repositoryFilter` routes of `FunctionController` and `SchemaController`. All of them are
 //! open (`CoreConfiguration` lists them as unauthenticated), but the caller is still asked of
 //! security, as `JWTTokenFilter` does for every request. The internal webhook route (Rust only)
-//! is in [`webhook`].
+//! is in [`webhook`]. The execute routes' answers pass the privacy safety net
+//! ([`crate::storage::privacy::watch`], Rust only, LZT-2828): a private value read in full only
+//! because a storage's `realValueFunctions` ran is masked again if the run returns it.
 
 use std::sync::Arc;
 
@@ -184,10 +186,14 @@ async fn run_execute(st: AppState, h: HeaderMap, path: Result<(String, String), 
         Input::Body(b) => body_arguments(&b)?,
     };
     context::with_request(ctx, async move {
-        exec::execute(&st, Some(&namespace), &name, &app_code, &client_code, arguments).await
+        let (events, revealed) =
+            crate::storage::privacy::watch(exec::execute_value(&st, Some(&namespace), &name, &app_code, &client_code, arguments)).await;
+        let mut events = events?;
+        revealed.scrub(&mut events);
+        Ok::<_, CoreError>(events)
     })
     .await
-    .map(json_response)
+    .map(|events| json_response(to_gson(&events)))
 }
 
 /// `gson.fromJson(body, JsonObject.class)`; a blank body is `{}`.

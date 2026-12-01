@@ -109,6 +109,47 @@ Java has no way to keep a value in app data encrypted. Two functions (`crate::fi
   base64 or not 32 bytes stops the start; an empty one only turns the two functions off (503).
 - Never logged: no plaintext, ciphertext or key in a log line or an error. `CryptoConfig`'s `Debug` hides the key.
 
+## Privacy fields on a storage (2026-12-01, Rust only, LZT-2828)
+
+Java has no way to show a stored value masked. A storage definition may carry `privacyFields`
+(`crate::storage::privacy`), kept on create and update (`updatable_fill`), taken whole from the
+base by a client's override, checked on save (each field a path the schema declares, listed once,
+a mask of `full`, `first`, `last` or `middle`, `chars` 1 or more, an `unmaskAuth` that parses,
+functions named `Namespace.name`; a field naming a `rule` is refused until named rules have a home):
+
+```json
+"privacyFields": {
+  "fields": [ {"field": "phoneNumber", "mask": "middle", "chars": 6,
+               "unmaskAuth": "Authorities.ROLE_CustomerPhone", "unmaskFunction": "App.phoneUnmask"},
+              {"field": "contacts[].phone", "mask": "last", "chars": 4} ],
+  "realValueFunctions": ["App.sendWhatsApp"]
+}
+```
+
+- **Where.** In `AppDataService`, so the data routes, `CoreServices.Storage.*` and every page are
+  covered: `read`, `read_page`, `read_version` / `read_page_version` (the `object` snapshot),
+  the download rows, `aggregate` (group keys, MIN and MAX of a private field, the joins' and sub
+  queries' storages by their own sections), each level of relation expansion (each storage by its
+  own section), and the rows `create`, `update`, `update_many` and `UpdateIf` answer. The
+  service's own reads of the stored row (before an update or a delete, for triggers and events)
+  are not masked. Filters, search and sort work on the real values.
+- **Who sees the real value.** An event or automation run; a read inside one of
+  `realValueFunctions` (`RunScope.functions` carries the running definitions' names); a signed-in
+  caller holding the field's `unmaskAuth`; the rows the field's `unmaskFunction` answers (called
+  once per read with `{storageName, fields, userId, rows}`, answering row ids; kept 60 s per user,
+  storage and function in the `cmn` cache `privacyUnmask_<app>_<client>`, evicted everywhere by
+  `CoreServices.Privacy.EvictUnmask`; a failure or a missing function masks every row, kept 10 s).
+  Nobody else; a caller not signed in never. An aggregate has no row ids: there the unmask
+  function is not asked and the value stays masked.
+- **Writes.** An incoming value that is the masked form of the stored value is put back to the
+  stored value (`update`, `update_many`, PATCH, batches), so a page saving the row it was shown
+  never writes the stars.
+- **Safety net.** The execute routes remember the values a `realValueFunctions` run read in full;
+  if the run's answer carries one (whole, as a number, or inside a text of four characters or
+  more) it is replaced by its masked form.
+- Replaces the first cut of LZT-2828 (a key-name filter on the execute route's answer configured
+  in core-exec's `[privacy]`), which never shipped.
+
 ## Automations: a new document kind and its engine (2026-11-19, Rust only)
 
 Java has nothing like it: its `Workflow` and `Action` documents can be saved and read, and

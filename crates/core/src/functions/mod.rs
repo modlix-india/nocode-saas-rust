@@ -15,6 +15,7 @@ pub mod integration_fns;
 pub mod java_sig;
 pub mod messaging;
 pub mod platform;
+pub mod privacy;
 pub mod schedule;
 pub mod message;
 pub mod security;

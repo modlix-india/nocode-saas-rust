@@ -853,6 +853,45 @@ async fn a_base_storage_without_an_object_type_is_still_refused() {
     assert_eq!(unknown.status, StatusCode::NOT_FOUND, "an update reads the storage first: {}", unknown.text());
 }
 
+// ── storages: privacy fields (Rust only, LZT-2828) ──────────────────
+
+/// The section is kept on create and update (an update copies only the fields it lists, which
+/// dropped sections before, PLAT-358) and checked on every save.
+#[tokio::test]
+async fn privacy_fields_are_kept_and_checked_on_save() {
+    let e = env();
+    let good = r#","privacyFields":{"fields":[{"field":"title","mask":"middle","chars":3,"unmaskAuth":"Authorities.ROLE_Phone","unmaskFunction":"Ns.unmask"}],"realValueFunctions":["Ns.send"]}"#;
+    let made = e.call("POST", "/api/core/storages", &storage_body("private", good)).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let section = made.obj().get("privacyFields").cloned().unwrap();
+    assert!(section.as_object().is_some(), "{section:?}");
+
+    // An update that sends the section back keeps it; one that changes it saves the change.
+    let mut body = made.obj();
+    body.insert("isAudited".into(), JValue::Bool(true));
+    let r = e.call("PUT", &format!("/api/core/storages/{}", made.id()), &to_body(&body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.obj().get("privacyFields"), Some(&section));
+
+    // Refused: a field the schema does not have, listed twice, a bad mask, chars below 1, a
+    // function name without a namespace, a named rule.
+    for (bad, says) in [
+        (r#"{"fields":[{"field":"nope"}]}"#, "nope: no such field in this storage"),
+        (r#"{"fields":[{"field":"title"},{"field":"title"}]}"#, "title is listed twice"),
+        (r#"{"fields":[{"field":"title","mask":"half"}]}"#, "title: mask must be full, first, last or middle"),
+        (r#"{"fields":[{"field":"title","chars":0}]}"#, "title: chars must be a whole number, 1 or more"),
+        (r#"{"fields":[{"field":"title","unmaskFunction":"unmask"}]}"#, "title: unmaskFunction must be Namespace.name"),
+        (r#"{"fields":[{"field":"title","rule":"customerPhone"}]}"#, "named privacy rules are not available yet"),
+        (r#"{"realValueFunctions":["send"]}"#, "realValueFunctions: send is not Namespace.name"),
+    ] {
+        let mut body = r.obj();
+        body.insert("privacyFields".into(), overridable::json::parse(bad.as_bytes()).unwrap());
+        let refused = e.call("PUT", &format!("/api/core/storages/{}", made.id()), &to_body(&body)).await;
+        assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{bad}: {}", refused.text());
+        assert!(refused.message().contains(says), "{bad}: {}", refused.message());
+    }
+}
+
 // ── storages: triggers, caches, tables ──────────────────────────────
 
 #[tokio::test]

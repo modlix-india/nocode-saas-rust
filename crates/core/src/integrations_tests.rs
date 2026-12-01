@@ -463,7 +463,7 @@ async fn rest_requests() {
 
 /// Inside a stored definition of `app` whose resolved copy belongs to `owner`.
 async fn as_definition<F: std::future::Future>(app: &str, owner: &str, f: F) -> F::Output {
-    crate::context::with_run(crate::context::RunScope { owner_app_code: Some(app.into()), owner_client_code: Some(owner.into()) }, f).await
+    crate::context::with_run(crate::context::RunScope { owner_app_code: Some(app.into()), owner_client_code: Some(owner.into()), ..Default::default() }, f).await
 }
 
 /// XCLIENT-AUDIT F1: a REST step uses another client's stored credentials only when the acting
