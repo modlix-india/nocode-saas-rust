@@ -259,6 +259,14 @@ impl Run {
 #[async_trait]
 pub trait Automations: Send + Sync {
     async fn triggered_by(&self, app: &str, client: &str, draft: bool, event: &str) -> Result<Vec<Value>, CoreError>;
+
+    /// The `subjectPath` the trigger `event` declares in the catalog (the EventDefinition's
+    /// `automation` block, or a storage event's entry id), for an automation whose own
+    /// `entry.subjectPath` is missing: one made by the AI assistant, or saved before the page
+    /// filled it in, still records its runs on the deal. `None` when the trigger names none.
+    async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, _event: &str) -> Result<Option<String>, CoreError> {
+        Ok(None)
+    }
 }
 
 /// `automation_run`.
@@ -364,6 +372,19 @@ impl Engine {
         self.start_as(app, client, draft, automation, trigger, true, Some(user)).await
     }
 
+    /// The catalog's `subjectPath` of the automation's trigger ([`Automations::subject_path`]).
+    /// A failed read only costs the run its subject: it is logged and the run starts anyway.
+    async fn trigger_subject_path(&self, app: &str, client: &str, draft: bool, automation: &Value) -> Option<String> {
+        let key = automation.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str).filter(|k| !k.trim().is_empty())?;
+        match self.automations.subject_path(app, client, draft, key).await {
+            Ok(p) => p.filter(|p| !p.trim().is_empty()),
+            Err(e) => {
+                tracing::warn!("Subject path of trigger {key} in {app} for {client} could not be read: {}", e.text());
+                None
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn start_as(
         &self,
@@ -382,13 +403,11 @@ impl Engine {
             return Ok(None);
         }
         let entry = automation.get("entry");
-        let subject = entry
-            .and_then(|e| e.get("subjectPath"))
-            .and_then(Value::as_str)
-            .filter(|p| !p.trim().is_empty())
-            .and_then(|p| lookup(trigger, p))
-            .map(text_of)
-            .filter(|s| !s.is_empty());
+        let subject_path = match entry.and_then(|e| e.get("subjectPath")).and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
+            Some(p) => Some(p.to_string()),
+            None => self.trigger_subject_path(app, client, draft, automation).await,
+        };
+        let subject = subject_path.as_deref().and_then(|p| lookup(trigger, p)).map(text_of).filter(|s| !s.is_empty());
         let once = entry.and_then(|e| e.get("oncePerSubject")).and_then(Value::as_bool).unwrap_or(false);
         let now = self.now();
         let mut flow = Map::new();

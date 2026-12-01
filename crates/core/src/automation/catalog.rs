@@ -38,6 +38,8 @@ pub const SEND_NOTIFICATION: &str = "core:sendNotification";
 
 /// The block's field on an EventDefinition and on a function.
 pub const BLOCK: &str = "automation";
+/// A storage trigger's subject: the entry's id, as core raises the storage event.
+pub const STORAGE_SUBJECT_PATH: &str = "dataObject._id";
 
 fn s(v: &str) -> JValue {
     JValue::Str(v.to_string())
@@ -178,6 +180,11 @@ pub fn trigger(def: &JMap) -> Option<JValue> {
     Some(JValue::Object(out))
 }
 
+/// The `subjectPath` an EventDefinition's block declares, as [`trigger`] lists it.
+pub fn subject_path(def: &JMap) -> Option<String> {
+    block(def).and_then(|b| text(b, "subjectPath")).map(str::to_string)
+}
+
 /// The parameters a function's definition declares, as action params.
 fn params_of_definition(func: &JMap) -> Vec<JValue> {
     let Some(params) = map_field(func, "definition").and_then(|d| map_field(d, "parameters")) else { return vec![] };
@@ -284,7 +291,7 @@ pub fn storage_trigger(storage: &JMap) -> Option<JValue> {
     out.insert("sentence".into(), JValue::Str(format!("a new entry is added to {label}")));
     out.insert("category".into(), s("Forms and data"));
     out.insert("subject".into(), s("entry"));
-    out.insert("subjectPath".into(), s("dataObject._id"));
+    out.insert("subjectPath".into(), s(STORAGE_SUBJECT_PATH));
     out.insert("storage".into(), s(name));
     out.insert("fields".into(), JValue::Array(fields));
     Some(JValue::Object(out))
@@ -338,6 +345,10 @@ mod tests {
         assert_eq!(get(&t, "sentence").as_str(), Some("a deal is created"));
         assert_eq!(get(&t, "subjectPath").as_str(), Some("dealId"));
         assert!(matches!(get(&t, "fields"), JValue::Array(f) if f.len() == 1));
+        // The engine's fallback for an automation without its own path reads the same field.
+        assert_eq!(subject_path(&doc(r#"{"name":"E","automation":{"subjectPath":" dealId "}}"#)).as_deref(), Some("dealId"));
+        assert_eq!(subject_path(&doc(r#"{"name":"E","automation":{"subjectPath":""}}"#)), None);
+        assert_eq!(subject_path(&doc(r#"{"name":"E"}"#)), None);
 
         // No block, no trigger; a bare block takes its words from the definition.
         assert!(trigger(&doc(r#"{"name":"X"}"#)).is_none());

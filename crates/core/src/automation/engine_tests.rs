@@ -14,6 +14,10 @@ impl Automations for MemAutomations {
     async fn triggered_by(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Vec<Value>, CoreError> {
         Ok(self.0.iter().filter(|a| a.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str) == Some(event)).cloned().collect())
     }
+    /// The catalog of these tests: only `DEAL_MOVED` declares a subject path.
+    async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
+        Ok((event == "DEAL_MOVED").then(|| "dealId".to_string()))
+    }
 }
 
 #[derive(Default)]
@@ -261,6 +265,32 @@ async fn filters_once_per_subject_and_exits() {
     assert!(run.error.as_deref().unwrap().contains("DEAL_CLOSED"));
     assert!(w.timers.0.lock().is_empty(), "the wake-up is cancelled with the run");
     assert!(!w.fire_next_timer().await);
+}
+
+/// LZT-2608: an automation without `entry.subjectPath` (made by the AI assistant, or saved
+/// before the page filled it in) takes its trigger's subject path from the catalog, so its runs
+/// still show on the deal; its own path, when set, wins; a trigger without one leaves no subject.
+#[tokio::test]
+async fn a_missing_subject_path_falls_back_to_the_triggers() {
+    let auto = |name: &str, key: &str, entry: Value| {
+        json!({"name": name, "trigger": {"key": key}, "entry": entry, "start": "a",
+            "nodes": {"a": {"type": "ACTION", "action": "Ns.note"}}, "transitions": []})
+    };
+    let w = world(vec![
+        auto("noEntry", "DEAL_MOVED", Value::Null),
+        auto("blankPath", "DEAL_MOVED", json!({"subjectPath": " ", "oncePerSubject": true})),
+        auto("ownPath", "DEAL_MOVED", json!({"subjectPath": "ownerId"})),
+        auto("noCatalogPath", "NOTE_ADDED", Value::Null),
+    ]);
+    assert_eq!(w.event("DEAL_MOVED", json!({"dealId": 42, "ownerId": 7})).await.started, 3);
+    assert_eq!(w.event("NOTE_ADDED", json!({"dealId": 42})).await.started, 1);
+    let subjects: BTreeMap<String, Option<String>> = w.runs.runs.lock().values().map(|r| (r.automation.clone(), r.subject.clone())).collect();
+    assert_eq!(subjects["noEntry"].as_deref(), Some("42"));
+    assert_eq!(subjects["blankPath"].as_deref(), Some("42"));
+    assert_eq!(subjects["ownPath"].as_deref(), Some("7"), "the automation's own path wins");
+    assert_eq!(subjects["noCatalogPath"], None);
+    // Once per subject now has a subject to count by.
+    assert_eq!(w.event("DEAL_MOVED", json!({"dealId": 42, "ownerId": 7})).await.started, 2, "blankPath ran for deal 42 already");
 }
 
 #[tokio::test]
