@@ -529,6 +529,8 @@ impl AppDataService {
             return Err(CoreError::from(appdata::AppDataError::object_not_found(&s.name, id)));
         };
         if !matches(expected, &current) {
+            // Rust only (LZT-2828): the row answered is masked as a read is.
+            let current = self.mask_one(&t.app, &t.client, s, current).await;
             return Ok((UpdateIfOutcome { updated: false, row: current }, None));
         }
         let mut data = data;

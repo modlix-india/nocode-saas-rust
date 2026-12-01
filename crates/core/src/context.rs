@@ -50,6 +50,10 @@ pub struct RunScope {
     /// credentials (`CoreServices.REST.*`, mail, AI) and whether it may reach a client above
     /// the caller (XCLIENT-AUDIT F1, F2).
     pub owner_client_code: Option<String>,
+    /// Rust only (LZT-2828): the running definition's `Namespace.name` last, after the names of
+    /// the definitions it runs inside (outermost first). A storage's `realValueFunctions` are
+    /// matched against all of them ([`running_functions`]).
+    pub functions: Vec<String>,
 }
 
 /// The EventAction core-events is running: set only by the events consumer around one
@@ -187,6 +191,12 @@ pub fn owner_client_code() -> Option<String> {
     RUN.try_with(|r| r.owner_client_code.clone()).ok().flatten().filter(|c| !c.trim().is_empty())
 }
 
+/// The running definition and the ones it runs inside (`Namespace.name`, outermost first);
+/// empty outside a definition.
+pub fn running_functions() -> Vec<String> {
+    RUN.try_with(|r| r.functions.clone()).unwrap_or_default()
+}
+
 /// A stored definition of `app` is running: its own logic decides what it reads and writes for
 /// a client above the caller (a customer's page reading its business's rows through the app's
 /// server functions). A direct call of a core function from the execute route, or a definition
@@ -261,6 +271,11 @@ mod tests {
             })
             .await;
             assert!(!in_kirun());
+            assert!(running_functions().is_empty());
+            with_run(RunScope { functions: vec!["A.outer".into()], ..Default::default() }, async {
+                assert_eq!(running_functions(), ["A.outer"]);
+            })
+            .await;
         })
         .await;
     }

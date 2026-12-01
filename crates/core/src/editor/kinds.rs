@@ -37,6 +37,8 @@ pub const STORAGE_SCHEMA_FIELD_ALREADY_EXISTS: &str = "storage_schema_field_alre
 pub const NO_STORAGE_FOUND_WITH_NAME: &str = "no_storage_found_with_name";
 pub const WORKFLOW_TRIGGER_MISSING: &str = "workflow_trigger_missing";
 pub const CONNECTION_REFUSED_TARGET: &str = "connection_refused_target";
+/// Rust only (LZT-2828): a storage's `privacyFields` do not hold.
+pub const INVALID_PRIVACY_FIELDS: &str = "invalid_privacy_fields";
 
 /// core's `messages_en.properties`: the commons ones and the ones these services raise.
 pub fn core_messages() -> Messages {
@@ -48,6 +50,7 @@ pub fn core_messages() -> Messages {
         (INVALID_STORAGE_SCHEMA, "The storage schema is not valid. $"),
         (STORAGE_SCHEMA_ALWAYS_OBJECT, "Storage schema should always be of type Object"),
         (INVALID_COLUMN_DEFINITION, "Invalid column definition. $"),
+        (INVALID_PRIVACY_FIELDS, "Invalid privacy fields. $"),
         (STORAGE_SCHEMA_FIELD_ALREADY_EXISTS, "Storage schema field $ already exists"),
         (NO_STORAGE_FOUND_WITH_NAME, "No storage found with name $"),
         (WORKFLOW_TRIGGER_MISSING, "Workflow trigger is missing"),

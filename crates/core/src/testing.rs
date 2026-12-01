@@ -277,6 +277,11 @@ mod doubles {
         /// What `update` answers when the row is missing: Mongo's 404, or MySQL's empty.
         pub empty_update: Mutex<bool>,
         pub enforces: Mutex<bool>,
+        /// Version rows (`_id`, `objectId`, `object`, ...) `read_version` and
+        /// `read_page_version` answer from.
+        pub versions: Mutex<Vec<Document>>,
+        /// What `aggregate` answers, when set (else one row with the row count, `n`).
+        pub aggregate_rows: Mutex<Option<Vec<Document>>>,
     }
 
     fn matches(row: &Document, c: &Option<Condition>) -> bool {
@@ -458,6 +463,10 @@ mod doubles {
 
         async fn aggregate(&self, cx: &Ctx, _: &str, _: Option<&Connection>, storage: &Storage, query: &AggregateQuery)
             -> AppDataResult<Page<Document>> {
+            if let Some(rows) = self.aggregate_rows.lock().clone() {
+                let n = rows.len() as i64;
+                return Ok(Page::of(rows, query.pageable()?, || n));
+            }
             let mut d = Document::new();
             d.insert("n".into(), Value::Int(self.count(&key(cx, storage)) as i64));
             Ok(Page::of(vec![d], query.pageable()?, || 1))
@@ -503,7 +512,8 @@ mod doubles {
 
         async fn read_version(&self, _: &Ctx, _: &str, _: Option<&Connection>, storage: &Storage, id: &str)
             -> AppDataResult<Document> {
-            Err(AppDataError::generic_not_found(&storage.name, id))
+            let found = self.versions.lock().iter().find(|v| v.get("_id").map(Value::java_string).as_deref() == Some(id)).cloned();
+            found.ok_or_else(|| AppDataError::generic_not_found(&storage.name, id))
         }
 
         async fn read_page_version(
@@ -512,11 +522,19 @@ mod doubles {
             _: &str,
             _: Option<&Connection>,
             _: &Storage,
-            _: &str,
+            object_id: &str,
             query: &Query,
             _: Option<bool>,
         ) -> AppDataResult<Page<Document>> {
-            Ok(Page::of(Vec::new(), query.pageable()?, || 0))
+            let rows: Vec<Document> = self
+                .versions
+                .lock()
+                .iter()
+                .filter(|v| v.get("objectId").map(Value::java_string).as_deref() == Some(object_id))
+                .cloned()
+                .collect();
+            let n = rows.len() as i64;
+            Ok(Page::of(rows, query.pageable()?, || n))
         }
 
         async fn check_if_exists(&self, cx: &Ctx, _: &str, _: Option<&Connection>, storage: &Storage, id: &str)
@@ -743,7 +761,8 @@ mod doubles {
         )
         .expect("security");
         let backends = Backends { mongo: engine.clone(), mysql: engine, mysql_admin: Arc::new(NoMySql) };
-        AppDataService::new(catalog, security, backends, vec!["appbuilder".into(), "sitezump".into()], events)
+        let cache = platform::cache::CacheService::new("cmn", "evictionChannel", None).expect("cache");
+        AppDataService::new(catalog, security, backends, vec!["appbuilder".into(), "sitezump".into()], events).with_privacy_cache(&cache)
     }
 
     pub struct NoMySql;

@@ -20,6 +20,6 @@ pub use query::{
 pub use schema::{Items, Schema, SchemaType, StringFormat};
 pub use storage::{
     Arity, ColumnDefinitions, DataObject, DraftCopyFilter, Follow, MongoBsonType, MongoColumnDefinition,
-    MySqlColumnDefinition, MySqlColumnType, RelationConstraint, RelationType, Storage, StorageColumnDefinition,
+    MaskKind, MySqlColumnDefinition, MySqlColumnType, PrivacyField, PrivacyFields, RelationConstraint, RelationType, Storage, StorageColumnDefinition,
     StorageIndex, StorageIndexField, StorageRelation,
 };

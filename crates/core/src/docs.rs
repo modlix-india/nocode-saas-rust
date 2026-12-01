@@ -56,6 +56,8 @@ pub const STORAGE: Pojo = Pojo {
             Field::new("columnDefinitions", K::MapObject, C::MapObject),
             Field::new("indexes", K::MapObject, C::MapObject),
             Field::new("textIndexFields", K::Object, C::Copy),
+            // Rust only (LZT-2828): the privacy fields (`crate::storage::privacy`), kept as given.
+            Field::new("privacyFields", K::MapObject, C::Copy),
         ],
     ],
 };
@@ -309,6 +311,8 @@ impl DocType for StorageDoc {
             set_opt_map(&mut this, f, v);
         }
         fallback(&mut this, base, "textIndexFields");
+        // Rust only (LZT-2828): taken whole, the base's when this one has none.
+        fallback(&mut this, base, "privacyFields");
         for f in [
             "isAudited",
             "isVersioned",
@@ -402,6 +406,14 @@ mod tests {
         assert_eq!(got["readAuth"], JValue::Str("Authorities.X".into()));
         assert_eq!(got["textIndexFields"], JValue::Array(vec![JValue::Str("a".into())]));
         assert!(got["schema"].as_object().unwrap().contains_key("properties"));
+        // Rust only (LZT-2828): the privacy fields are taken whole, the base's when unset.
+        let base = obj(r#"{"name":"s","privacyFields":{"fields":[{"field":"a"}]}}"#);
+        let got = StorageDoc.apply_override(obj(r#"{"name":"s"}"#), &base).unwrap();
+        assert_eq!(got["privacyFields"], base["privacyFields"]);
+        let own = obj(r#"{"name":"s","privacyFields":{"fields":[{"field":"b"}]}}"#);
+        let got = StorageDoc.apply_override(own.clone(), &base).unwrap();
+        assert_eq!(got["privacyFields"], own["privacyFields"]);
+        assert_eq!(crate::editor::docs::storage(base.clone(), &base).unwrap()["privacyFields"], JValue::Null, "the same section is no difference");
     }
 
     #[test]
