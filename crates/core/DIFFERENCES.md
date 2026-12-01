@@ -211,6 +211,11 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   itself runs whatever a saved step names, as the client's event runner.
 - **An action's `error` event** fails the step: a 5xx `status` in it is retried like any
   failure, any other answer fails at once and its `onFail` applies.
+- **A run's subject without `entry.subjectPath`** (2026-12-01): the engine takes the trigger's
+  `subjectPath` as the catalog lists it (the EventDefinition's `automation` block, or
+  `dataObject._id` for a storage event), so an automation made by the AI assistant or saved
+  before the page filled the path in still records its runs on the deal. The automation's own
+  path wins when set; `oncePerSubject` counts by the subject found either way.
 
 ## D: this unit
 
