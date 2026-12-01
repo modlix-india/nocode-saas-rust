@@ -3,6 +3,7 @@
 
 pub mod defs;
 pub mod files;
+pub mod privacy;
 pub mod service;
 pub mod validator;
 pub mod values;

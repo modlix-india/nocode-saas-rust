@@ -316,6 +316,108 @@ impl StorageColumnDefinition {
 
 pub type ColumnDefinitions = IndexMap<String, StorageColumnDefinition>;
 
+/// How a privacy field's value is hidden (Rust only, LZT-2828).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaskKind {
+    /// Every character.
+    Full,
+    /// `chars` from the start (half when not given).
+    First,
+    /// `chars` from the end (half when not given).
+    Last,
+    /// `chars` in between, the ends kept evenly (half when not given).
+    Middle,
+}
+
+impl MaskKind {
+    pub fn from_name(s: &str) -> Option<MaskKind> {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
+            "full" => MaskKind::Full,
+            "first" => MaskKind::First,
+            "last" => MaskKind::Last,
+            "middle" => MaskKind::Middle,
+            _ => return None,
+        })
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            MaskKind::Full => "full",
+            MaskKind::First => "first",
+            MaskKind::Last => "last",
+            MaskKind::Middle => "middle",
+        }
+    }
+}
+
+/// One entry of `privacyFields.fields` (Rust only, LZT-2828): a field whose value is shown
+/// masked to people who may not see it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrivacyField {
+    /// A top level field, a dotted path into an object, `[]` after a list's name for each of
+    /// its elements (`contacts[].phone`).
+    pub field: String,
+    /// `None` when not given or not one of the four: the field is hidden in full.
+    pub mask: Option<MaskKind>,
+    pub chars: Option<i64>,
+    /// An authority expression (as `readAuth`): who holds it sees the field on every row.
+    pub unmask_auth: Option<String>,
+    /// `Namespace.name` of a server function that answers which rows this user may see.
+    pub unmask_function: Option<String>,
+    /// A named rule of the app (not resolved yet: a field naming one is refused on save).
+    pub rule: Option<String>,
+}
+
+/// `privacyFields` (Rust only, LZT-2828).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PrivacyFields {
+    pub fields: Vec<PrivacyField>,
+    /// Server functions (`Namespace.name`) that read the real values (a WhatsApp send, a call).
+    pub real_value_functions: Vec<String>,
+}
+
+impl PrivacyFields {
+    pub fn is_empty(&self) -> bool {
+        self.fields.is_empty()
+    }
+
+    /// From the stored section; entries that are not objects or name no field are skipped.
+    pub fn from_document(o: &Document) -> PrivacyFields {
+        let text = |m: &Document, k: &str| match m.get(k) {
+            Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+            _ => None,
+        };
+        let fields = match o.get("fields") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_object)
+                .filter_map(|f| {
+                    let field = text(f, "field")?;
+                    Some(PrivacyField {
+                        field,
+                        mask: text(f, "mask").as_deref().and_then(MaskKind::from_name),
+                        chars: match f.get("chars") {
+                            Some(Value::Int(i)) => Some(*i),
+                            Some(Value::Double(d)) if d.fract() == 0.0 => Some(*d as i64),
+                            Some(Value::String(s)) => s.trim().parse().ok(),
+                            _ => None,
+                        },
+                        unmask_auth: text(f, "unmaskAuth"),
+                        unmask_function: text(f, "unmaskFunction"),
+                        rule: text(f, "rule"),
+                    })
+                })
+                .collect(),
+            _ => Vec::new(),
+        };
+        let real_value_functions = match o.get("realValueFunctions") {
+            Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string).collect(),
+            _ => Vec::new(),
+        };
+        PrivacyFields { fields, real_value_functions }
+    }
+}
+
 /// The storage definition, as the engines read it.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Storage {
@@ -344,9 +446,16 @@ pub struct Storage {
     pub column_definitions: Option<ColumnDefinitions>,
     pub indexes: Option<IndexMap<String, StorageIndex>>,
     pub text_index_fields: Option<Vec<String>>,
+    /// `privacyFields` (Rust only, LZT-2828): `None` when the storage has none.
+    pub privacy_fields: Option<PrivacyFields>,
 }
 
 impl Storage {
+    /// The privacy fields, when the storage lists any.
+    pub fn privacy(&self) -> Option<&PrivacyFields> {
+        self.privacy_fields.as_ref().filter(|p| !p.is_empty())
+    }
+
     pub fn audited(&self) -> bool {
         self.is_audited == Some(true)
     }
@@ -482,6 +591,7 @@ impl Storage {
             column_definitions,
             indexes,
             text_index_fields,
+            privacy_fields: o.get("privacyFields").and_then(Value::as_object).map(PrivacyFields::from_document),
         })
     }
 }
@@ -604,5 +714,41 @@ pub struct DraftCopyFilter {
 impl DraftCopyFilter {
     pub fn has_follow(&self) -> bool {
         self.follow.as_ref().is_some_and(|f| !f.is_empty())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privacy_fields_are_read_from_the_definition() {
+        let v = Value::parse_json(
+            r#"{"name":"deal","privacyFields":{"fields":[
+                {"field":"phoneNumber","mask":"middle","chars":6,"unmaskAuth":"Authorities.ROLE_Phone","unmaskFunction":"Lz.unmask"},
+                {"field":" email ","mask":"FIRST"},
+                {"field":"contacts[].phone","mask":"last","chars":4.0},
+                {"field":"pan","mask":"nope","chars":"3"},
+                {"field":"x","rule":"customerPhone"},
+                {"mask":"full"}, "junk", {"field":"  "}
+            ],"realValueFunctions":["Lz.send"," ",3]}}"#,
+        )
+        .unwrap();
+        let s = Storage::from_value(&v).unwrap();
+        let p = s.privacy().unwrap();
+        assert_eq!(p.real_value_functions, vec!["Lz.send".to_string()]);
+        assert_eq!(p.fields.len(), 5, "entries without a field are skipped");
+        assert_eq!(p.fields[0].mask, Some(MaskKind::Middle));
+        assert_eq!(p.fields[0].chars, Some(6));
+        assert_eq!(p.fields[0].unmask_auth.as_deref(), Some("Authorities.ROLE_Phone"));
+        assert_eq!(p.fields[0].unmask_function.as_deref(), Some("Lz.unmask"));
+        assert_eq!((p.fields[1].field.as_str(), p.fields[1].mask), ("email", Some(MaskKind::First)));
+        assert_eq!((p.fields[2].mask, p.fields[2].chars), (Some(MaskKind::Last), Some(4)));
+        assert_eq!((p.fields[3].mask, p.fields[3].chars), (None, Some(3)), "an unknown mask is read as none (hidden in full)");
+        assert_eq!(p.fields[4].rule.as_deref(), Some("customerPhone"));
+        // No section, or an empty one: nothing private.
+        assert!(Storage::from_value(&Value::parse_json(r#"{"name":"a"}"#).unwrap()).unwrap().privacy().is_none());
+        assert!(Storage::from_value(&Value::parse_json(r#"{"name":"a","privacyFields":{"fields":[]}}"#).unwrap()).unwrap().privacy().is_none());
+        assert_eq!(MaskKind::from_name("Middle").map(|m| m.name()), Some("middle"));
     }
 }

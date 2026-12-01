@@ -160,6 +160,11 @@ impl Function for DefinitionFunction {
                 .filter(|o| !o.trim().is_empty())
                 .or_else(context::owner_app_code),
             owner_client_code: self.owner_client_code.clone().or_else(context::owner_client_code),
+            functions: {
+                let mut f = context::running_functions();
+                f.push(self.full_name());
+                f
+            },
         };
         let execution_id = own.get_execution_id().to_string();
         let mut own = crate::step_trace::instrument(own);

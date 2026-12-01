@@ -212,6 +212,8 @@ pub fn storage(mut this: JMap, base: &JMap) -> Option<JMap> {
     // `extract(Object, Object)` on the lists: the same list is no difference.
     let tif = extract_value(this.get("textIndexFields"), base.get("textIndexFields")).unwrap_or_default();
     this.insert("textIndexFields".into(), tif);
+    // Rust only (LZT-2828): the privacy fields are one value; the same section is no difference.
+    null_if_same(&mut this, base, "privacyFields");
     for f in [
         "isAudited",
         "isVersioned",

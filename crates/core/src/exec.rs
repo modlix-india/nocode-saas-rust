@@ -69,6 +69,19 @@ pub async fn execute(
     client_code: &str,
     arguments: Arguments,
 ) -> Result<String, CoreError> {
+    Ok(to_gson(&execute_value(st, namespace, name, app_code, client_code, arguments).await?))
+}
+
+/// [`execute`] before it is written: the events up to `output`, as a JSON array. The execute
+/// routes take this form so the phone privacy filter ([`crate::privacy`]) can work on it.
+pub async fn execute_value(
+    st: &AppState,
+    namespace: Option<&str>,
+    name: &str,
+    app_code: &str,
+    client_code: &str,
+    arguments: Arguments,
+) -> Result<Value, CoreError> {
     // The budget covers the events read after the run too: a loop function called directly
     // hands back its iterations one by one.
     let full_name = full_name(namespace, name);
@@ -81,14 +94,19 @@ pub async fn execute(
                 &["Function", &format!("{}.{name}", namespace.unwrap_or("null"))],
             ));
         };
-        Ok(events_text(output).await)
+        Ok(events_value(output).await)
     })
     .await?
 }
 
 /// The Gson text of the events up to and including `output`. Each event read is a step of the
 /// run's budget; a stopped run ends the list (and is answered by its `guard`).
-pub async fn events_text(mut output: FunctionOutput) -> String {
+pub async fn events_text(output: FunctionOutput) -> String {
+    to_gson(&events_value(output).await)
+}
+
+/// [`events_text`] before it is written: a JSON array of `{name, result}`.
+pub async fn events_value(mut output: FunctionOutput) -> Value {
     let mut events = Vec::new();
     while let Some(er) = output.next() {
         if exec_limit::step().await.is_err() {
@@ -101,7 +119,7 @@ pub async fn events_text(mut output: FunctionOutput) -> String {
             break;
         }
     }
-    to_gson(&Value::Array(events))
+    Value::Array(events)
 }
 
 /// `namespace.name`, or the name alone without a namespace.

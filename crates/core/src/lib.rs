@@ -291,6 +291,7 @@ pub(crate) fn storage_service(
         events,
     )
     .with_anonymous_client_pick(cfg.anonymous.client_pick)
+    .with_privacy_cache(cache)
 }
 
 /// Starts core-exec and serves until a shutdown signal.
