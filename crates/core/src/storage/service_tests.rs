@@ -109,7 +109,7 @@ async fn client_code_in(app: &str, cc: Option<&str>, ctx: Arc<context::RequestCo
 
 /// Inside a stored definition of `app` (owned by `owner`).
 async fn in_definition<F: std::future::Future>(app: &str, owner: &str, f: F) -> F::Output {
-    context::with_run(RunScope { owner_app_code: Some(app.into()), owner_client_code: Some(owner.into()) }, f).await
+    context::with_run(RunScope { owner_app_code: Some(app.into()), owner_client_code: Some(owner.into()), ..Default::default() }, f).await
 }
 
 /// XCLIENT-AUDIT F2: a data route (or a direct `CoreServices.Storage.*` call) naming the client

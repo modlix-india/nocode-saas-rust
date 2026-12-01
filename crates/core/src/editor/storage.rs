@@ -240,6 +240,10 @@ impl StorageOps {
         if !columns.is_empty() {
             return Err(cx.error(StatusCode::BAD_REQUEST, kinds::INVALID_COLUMN_DEFINITION, &[&columns.join("; ")]));
         }
+        let privacy = privacy_problems(e.get("privacyFields"), schema.as_ref());
+        if !privacy.is_empty() {
+            return Err(cx.error(StatusCode::BAD_REQUEST, kinds::INVALID_PRIVACY_FIELDS, &[&privacy.join("; ")]));
+        }
         let Some(relations) = map_field(e, "relations").filter(|r| !r.is_empty()).cloned() else { return Ok(()) };
         let declared = schema.as_ref().and_then(|s| s.properties.as_ref());
         let (app, client, name) = (
@@ -315,6 +319,8 @@ impl StorageOps {
             "onlyThruKIRun",
             "indexes",
             "textIndexFields",
+            // Rust only (LZT-2828).
+            "privacyFields",
         ] {
             existing.insert(f.to_string(), incoming.get(f).cloned().unwrap_or_default());
         }
@@ -616,6 +622,134 @@ pub fn gson_of(e: &JMap) -> serde_json::Value {
     conv(&JValue::Object(e.clone())).unwrap_or(serde_json::Value::Null)
 }
 
+/// Whether `name` is `Namespace.name`.
+fn function_name_ok(name: &str) -> bool {
+    match name.trim().rfind('.') {
+        Some(i) => i > 0 && i + 1 < name.trim().len() && !name.trim().contains(char::is_whitespace),
+        None => false,
+    }
+}
+
+/// Whether `path` reaches a field the schema declares. A part of the schema that lists no
+/// properties (a free object, a reference not followed) is taken on trust.
+fn path_in_schema(schema: &appdata::model::Schema, path: &[crate::storage::privacy::Seg]) -> bool {
+    use appdata::model::{Items, SchemaType};
+    let mut cur = schema;
+    for seg in path {
+        if cur.types.as_ref().is_some_and(|t| !t.contains(&SchemaType::Object) && !t.contains(&SchemaType::Array)) {
+            return false;
+        }
+        let Some(props) = cur.properties.as_ref().filter(|p| !p.is_empty()) else { return true };
+        let Some(prop) = props.get(&seg.name) else { return false };
+        let is_list = prop.types.as_ref().is_none_or(|t| t.contains(&SchemaType::Array));
+        if seg.each && !is_list {
+            return false;
+        }
+        cur = match (&prop.items, is_list && prop.properties.is_none()) {
+            (Some(Items::Single(item)), true) => item,
+            (_, true) => return true,
+            _ => prop,
+        };
+    }
+    true
+}
+
+/// Rust only (LZT-2828): what is wrong with a storage's `privacyFields`
+/// ([`crate::storage::privacy`]): each field a path the schema declares (when it declares
+/// fields), listed once, a mask of `full`, `first`, `last` or `middle`, `chars` 1 or more, an
+/// `unmaskAuth` that parses, functions named `Namespace.name`. Named rules have no home yet: a
+/// field naming one is refused.
+pub fn privacy_problems(section: Option<&JValue>, schema: Option<&appdata::model::Schema>) -> Vec<String> {
+    let mut out = Vec::new();
+    let section = match section {
+        None | Some(JValue::Null) => return out,
+        Some(JValue::Object(m)) => m,
+        Some(_) => return vec!["privacyFields must be an object with fields and realValueFunctions".into()],
+    };
+    let text = |m: &JMap, k: &str| -> Result<Option<String>, ()> {
+        match m.get(k) {
+            None | Some(JValue::Null) => Ok(None),
+            Some(JValue::Str(s)) if s.trim().is_empty() => Ok(None),
+            Some(JValue::Str(s)) => Ok(Some(s.trim().to_string())),
+            Some(_) => Err(()),
+        }
+    };
+    let mut seen: Vec<String> = Vec::new();
+    match section.get("fields") {
+        None | Some(JValue::Null) => {}
+        Some(JValue::Array(list)) => {
+            for (i, entry) in list.iter().enumerate() {
+                let Some(f) = entry.as_object() else {
+                    out.push(format!("fields[{i}] is not an object"));
+                    continue;
+                };
+                let Ok(Some(field)) = text(f, "field") else {
+                    out.push(format!("fields[{i}] names no field"));
+                    continue;
+                };
+                match crate::storage::privacy::parse_path(&field) {
+                    Err(e) => out.push(e),
+                    Ok(path) => {
+                        if schema.is_some_and(|s| !path_in_schema(s, &path)) {
+                            out.push(format!("{field}: no such field in this storage"));
+                        }
+                    }
+                }
+                if seen.contains(&field) {
+                    out.push(format!("{field} is listed twice"));
+                }
+                seen.push(field.clone());
+                match text(f, "mask") {
+                    Ok(None) => {}
+                    Ok(Some(m)) if appdata::model::MaskKind::from_name(&m).is_some() => {}
+                    _ => out.push(format!("{field}: mask must be full, first, last or middle")),
+                }
+                let chars_ok = match f.get("chars") {
+                    None | Some(JValue::Null) => true,
+                    Some(JValue::Int(n)) => *n >= 1,
+                    Some(JValue::Float(x)) => x.fract() == 0.0 && *x >= 1.0,
+                    Some(_) => false,
+                };
+                if !chars_ok {
+                    out.push(format!("{field}: chars must be a whole number, 1 or more"));
+                }
+                match text(f, "unmaskAuth") {
+                    Ok(None) => {}
+                    Ok(Some(a)) => {
+                        // Evaluated against one authority: with none it is not parsed at all.
+                        if let Err(err) = crate::authorities::has_authority(Some(&a), &["Authorities.Logged_IN".to_string()]) {
+                            out.push(format!("{field}: unmaskAuth does not parse ({err})"));
+                        }
+                    }
+                    Err(()) => out.push(format!("{field}: unmaskAuth must be text")),
+                }
+                match text(f, "unmaskFunction") {
+                    Ok(None) => {}
+                    Ok(Some(n)) if function_name_ok(&n) => {}
+                    _ => out.push(format!("{field}: unmaskFunction must be Namespace.name")),
+                }
+                if !matches!(text(f, "rule"), Ok(None)) {
+                    out.push(format!("{field}: named privacy rules are not available yet; give the mask on the field"));
+                }
+            }
+        }
+        Some(_) => out.push("privacyFields.fields must be a list".into()),
+    }
+    match section.get("realValueFunctions") {
+        None | Some(JValue::Null) => {}
+        Some(JValue::Array(list)) => {
+            for v in list {
+                match v {
+                    JValue::Str(n) if function_name_ok(n) => {}
+                    other => out.push(format!("realValueFunctions: {} is not Namespace.name", other.java_to_string())),
+                }
+            }
+        }
+        Some(_) => out.push("privacyFields.realValueFunctions must be a list".into()),
+    }
+    out
+}
+
 /// `StorageColumnDefinitionValidator.problems`.
 pub fn column_problems(definitions: Option<&JMap>, schema: Option<&appdata::model::Schema>, relation_fields: &[String]) -> Vec<String> {
     use appdata::model::{MongoBsonType as B, MySqlColumnType as M, SchemaType as S};
@@ -787,6 +921,32 @@ mod tests {
         // empty
         assert!(column_problems(None, Some(&order), &[]).is_empty());
         assert!(column_problems(Some(&JMap::new()), Some(&order), &[]).is_empty());
+    }
+
+    /// Rust only (LZT-2828).
+    #[test]
+    fn privacy_paths_are_checked_against_the_schema() {
+        let sch = schema(
+            r#"{"type":"OBJECT","properties":{"phone":{"type":"STRING"},"addr":{"type":"OBJECT","properties":{"pin":{"type":"STRING"}}},
+                "contacts":{"type":"ARRAY","items":{"type":"OBJECT","properties":{"phone":{"type":"STRING"}}}},
+                "tags":{"type":"ARRAY","items":{"type":"STRING"}},"free":{"type":"OBJECT"}}}"#,
+        );
+        let ok = |p: &str| path_in_schema(&sch, &crate::storage::privacy::parse_path(p).unwrap());
+        assert!(ok("phone") && ok("addr.pin") && ok("contacts[].phone") && ok("tags[]") && ok("free.anything"));
+        assert!(!ok("nope") && !ok("addr.nope") && !ok("contacts[].nope") && !ok("phone[]") && !ok("phone.x"));
+        // A list walked without `[]` still reaches its elements' fields.
+        assert!(ok("contacts.phone"));
+        let p = |s: &str| privacy_problems(Some(&overridable::json::parse(s.as_bytes()).unwrap()), Some(&sch));
+        assert!(p(r#"{"fields":[{"field":"phone","mask":"middle","chars":6},{"field":"contacts[].phone","mask":"LAST","chars":4.0}],"realValueFunctions":["A.b"]}"#).is_empty());
+        assert_eq!(p(r#"{"fields":[{"field":"phone","unmaskAuth":"Authorities.A and ("}]}"#).len(), 1);
+        assert_eq!(p(r#"{"fields":[{"field":"a[x].b"}]}"#).len(), 1);
+        assert_eq!(p(r#"{"fields":"phone"}"#), vec!["privacyFields.fields must be a list".to_string()]);
+        assert_eq!(p(r#"[1]"#).len(), 1);
+        assert!(privacy_problems(None, Some(&sch)).is_empty());
+        assert!(privacy_problems(Some(&JValue::Null), None).is_empty());
+        // No schema of its own (a client's delta): the paths are not checked.
+        assert!(privacy_problems(Some(&overridable::json::parse(br#"{"fields":[{"field":"anything"}]}"#).unwrap()), None).is_empty());
+        assert!(function_name_ok("A.B.c") && !function_name_ok("abc") && !function_name_ok(".a") && !function_name_ok("a.") && !function_name_ok("A. b"));
     }
 
     #[test]

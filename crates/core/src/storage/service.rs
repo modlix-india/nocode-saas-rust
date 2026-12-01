@@ -130,6 +130,15 @@ impl Backends {
 pub trait TriggerRunner: Send + Sync {
     async fn run(&self, namespace: &str, name: &str, app_code: &str, client_code: &str, args: kirun::Map<serde_json::Value>)
         -> CoreResult<()>;
+
+    /// Rust only (LZT-2828): runs `namespace.name` as the caller and answers its events up to
+    /// `output` (`[{name, result}]`), `None` when no repository has it. For a privacy field's
+    /// unmask function ([`super::privacy`]).
+    async fn call(&self, namespace: &str, name: &str, app_code: &str, client_code: &str, args: kirun::Map<serde_json::Value>)
+        -> CoreResult<Option<serde_json::Value>> {
+        let _ = (namespace, name, app_code, client_code, args);
+        Err(CoreError::unknown("no function runner"))
+    }
 }
 
 /// Runs triggers on the execution state (held weakly: the state holds this service).
@@ -144,6 +153,17 @@ impl TriggerRunner for StateRunner {
         };
         exec::run(&state, Some(namespace), name, app_code, client_code, Arguments::Body(args)).await?;
         Ok(())
+    }
+
+    async fn call(&self, namespace: &str, name: &str, app_code: &str, client_code: &str, args: kirun::Map<serde_json::Value>)
+        -> CoreResult<Option<serde_json::Value>> {
+        let Some(state) = AppState::upgrade(&self.0) else {
+            return Err(CoreError::unknown("functions cannot run: no execution state"));
+        };
+        match exec::run(&state, Some(namespace), name, app_code, client_code, Arguments::Body(args)).await? {
+            Some(out) => Ok(Some(exec::events_value(out).await)),
+            None => Ok(None),
+        }
     }
 }
 
@@ -286,6 +306,8 @@ pub struct AppDataService {
     runner: OnceLock<Arc<dyn TriggerRunner>>,
     /// `[anonymous] client_pick`.
     anonymous_client_pick: AnonymousMode,
+    /// Rust only (LZT-2828): the privacy fields' unmask functions' answers.
+    unmask_answers: super::privacy::UnmaskAnswers,
 }
 
 /// Storage calls from callers who are not signed in that named a client other than the url's
@@ -386,7 +408,49 @@ impl AppDataService {
             events,
             runner: OnceLock::new(),
             anonymous_client_pick: AnonymousMode::default(),
+            unmask_answers: Default::default(),
         }
+    }
+
+    /// Keeps the privacy fields' unmask answers in `cache`'s families (60 seconds per user,
+    /// evicted everywhere by `CoreServices.Privacy.EvictUnmask`). Without it every read asks.
+    pub fn with_privacy_cache(mut self, cache: &platform::cache::CacheService) -> Self {
+        self.unmask_answers = super::privacy::UnmaskAnswers::new(cache);
+        self
+    }
+
+    /// The privacy fields' view of an operation of `app` for `client`.
+    fn masker<'a>(&'a self, app: &'a str, client: &'a str) -> super::privacy::Masker<'a> {
+        super::privacy::Masker { runner: self.runner.get().map(|r| r.as_ref()), answers: &self.unmask_answers, app, client }
+    }
+
+    /// One row as the caller may see it ([`super::privacy`]).
+    async fn mask_one(&self, app: &str, client: &str, storage: &Storage, row: Document) -> Document {
+        if storage.privacy().is_none() {
+            return row;
+        }
+        let mut rows = [row];
+        self.masker(app, client).mask_rows(storage, &mut rows, super::privacy::RowView::Plain).await;
+        let [row] = rows;
+        row
+    }
+
+    /// An update's incoming row with every masked value of a private field put back to the
+    /// stored value ([`super::privacy::guard_write`]). The stored row is read only when an
+    /// incoming private value carries the mask character.
+    async fn guard_privacy(&self, client: &str, backend: &Backend, storage: &Storage, mut data: DataObject) -> DataObject {
+        let Some(incoming) = data.data.as_mut() else { return data };
+        if !super::privacy::may_hold_masked(storage, incoming) {
+            return data;
+        }
+        let Some(id) = incoming.get("_id").filter(|v| !v.is_null()).map(Value::java_string) else { return data };
+        if let Ok(stored) = backend.engine.read(&ctx(), client, backend.conn(), storage, &id).await {
+            let n = super::privacy::guard_write(storage, &stored, incoming);
+            if n > 0 {
+                tracing::debug!(storage = storage.name.as_str(), restored = n, "masked private values left as stored");
+            }
+        }
+        data
     }
 
     /// Applies `[anonymous] client_pick` instead of the default (report).
@@ -711,6 +775,7 @@ impl AppDataService {
                 })
                 .await?;
             let storage = t.storage.as_ref().expect("gated");
+            let created = self.mask_one(&t.app, &t.client, storage, created).await;
             let fields = resolve_eager_fields(storage, eager, eager_fields.as_deref());
             self.fill_created(&t.app, &t.client, storage, created, &sent, &t.backend, fields.as_deref()).await
         }
@@ -739,6 +804,7 @@ impl AppDataService {
                     arr.insert("dataArr".into(), Value::Array(vec![Value::Object(created)]));
                     created = self.generate_event(&t.app, &t.client, s, "Create", arr, None).await?;
                 }
+                let created = self.mask_one(&t.app, &t.client, s, created).await;
                 out.push(self.fill_created(&t.app, &t.client, s, created, &sent, &t.backend, fields.as_deref()).await?);
             }
             Ok(out)
@@ -939,12 +1005,14 @@ impl AppDataService {
         let t = self.target(app_code, client_code, storage_name).await?;
         let updated = self
             .generic(t.storage.as_ref(), Gate::Update, |s| async {
+                let data = self.guard_privacy(&t.client, &t.backend, s, data).await;
                 let data = self.process_relations_for_update(&t.app, &t.client, &t.backend, s, data, override_).await?;
                 let (updated, existing) = self.update_with_triggers(&t.app, &t.client, &t.backend, s, data, override_).await?;
                 Ok(self.generate_event(&t.app, &t.client, s, "Update", updated, existing).await?)
             })
             .await?;
         let storage = t.storage.as_ref().expect("gated");
+        let updated = self.mask_one(&t.app, &t.client, storage, updated).await;
         let fields = resolve_eager_fields(storage, eager, eager_fields.as_deref());
         self.fill_one(&t.app, &t.client, storage, updated, &t.backend, fields.as_deref()).await
     }
@@ -965,9 +1033,11 @@ impl AppDataService {
             let fields = resolve_eager_fields(s, eager, eager_fields.as_deref());
             let mut out = Vec::with_capacity(data_array.len());
             for data in data_array {
+                let data = self.guard_privacy(&t.client, &t.backend, s, data).await;
                 let data = self.process_relations_for_update(&t.app, &t.client, &t.backend, s, data, override_).await?;
                 let (updated, existing) = self.update_with_triggers(&t.app, &t.client, &t.backend, s, data, override_).await?;
                 let updated = self.generate_event(&t.app, &t.client, s, "Update", updated, existing).await?;
+                let updated = self.mask_one(&t.app, &t.client, s, updated).await;
                 out.push(self.fill_one(&t.app, &t.client, s, updated, &t.backend, fields.as_deref()).await?);
             }
             Ok(out)
@@ -994,7 +1064,7 @@ impl AppDataService {
                 "Cannot invoke \"Object.toString()\" because the return value of \"java.util.Map.get(Object)\" is null",
             ));
         };
-        let existing = self.read(Some(app), Some(client), &storage.name, &id, Some(false), Some(Vec::new())).await?;
+        let existing = self.read_as(Some(app), Some(client), &storage.name, &id, Some(false), Some(Vec::new()), false).await?;
         let list = self.run_relation_objects(app, client, backend, specs).await;
         if list.iter().any(|r| r.exception.is_some()) {
             return Err(self.check_and_delete_created_objects(app, client, storage, backend, list).await);
@@ -1072,7 +1142,7 @@ impl AppDataService {
             .filter(|v| !v.is_null())
             .map(Value::java_string)
             .unwrap_or_else(|| "null".into());
-        let existing = self.read(Some(app), Some(client), &storage.name, &id, Some(false), Some(Vec::new())).await?;
+        let existing = self.read_as(Some(app), Some(client), &storage.name, &id, Some(false), Some(Vec::new()), false).await?;
         if !before.is_empty() {
             let row = data.data.clone().unwrap_or_default();
             self.execute_triggers(
@@ -1105,6 +1175,22 @@ impl AppDataService {
         eager: Option<bool>,
         eager_fields: Option<Vec<String>>,
     ) -> BoxFuture<'a, CoreResult<Document>> {
+        self.read_as(app_code, client_code, storage_name, id, eager, eager_fields, true)
+    }
+
+    /// [`Self::read`]; `mask` false for the service's own reads of the stored row (the row an
+    /// update or a delete starts from, handed to triggers and events), never answered to a caller.
+    #[allow(clippy::too_many_arguments)]
+    fn read_as<'a>(
+        &'a self,
+        app_code: Option<&'a str>,
+        client_code: Option<&'a str>,
+        storage_name: &'a str,
+        id: &'a str,
+        eager: Option<bool>,
+        eager_fields: Option<Vec<String>>,
+        mask: bool,
+    ) -> BoxFuture<'a, CoreResult<Document>> {
         async move {
             let t = self.target(app_code, client_code, storage_name).await?;
             let row = self
@@ -1113,6 +1199,7 @@ impl AppDataService {
                 })
                 .await?;
             let storage = t.storage.as_ref().expect("gated");
+            let row = if mask { self.mask_one(&t.app, &t.client, storage, row).await } else { row };
             let fields = resolve_eager_fields(storage, eager, eager_fields.as_deref());
             self.fill_one(&t.app, &t.client, storage, row, &t.backend, fields.as_deref()).await
         }
@@ -1129,6 +1216,8 @@ impl AppDataService {
             })
             .await?;
         let storage = t.storage.as_ref().expect("gated");
+        let mut page = page;
+        self.masker(&t.app, &t.client).mask_rows(storage, &mut page.content, super::privacy::RowView::Plain).await;
         if !storage.has_relations() {
             return Ok(page);
         }
@@ -1143,19 +1232,53 @@ impl AppDataService {
     pub async fn aggregate(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, query: &AggregateQuery)
         -> CoreResult<Page<Document>> {
         let t = self.target(app_code, client_code, storage_name).await?;
-        self.generic(t.storage.as_ref(), Gate::Read, |s| async {
-            Ok(t.backend.engine.aggregate(&ctx(), &t.client, t.backend.conn(), s, query).await?)
-        })
-        .await
+        let mut page = self
+            .generic(t.storage.as_ref(), Gate::Read, |s| async {
+                Ok(t.backend.engine.aggregate(&ctx(), &t.client, t.backend.conn(), s, query).await?)
+            })
+            .await?;
+        let storage = t.storage.as_ref().expect("gated");
+        let (joins, subs) = self.aggregate_storages(&t.app, &t.client, storage, query).await;
+        if storage.privacy().is_some() || joins.iter().chain(&subs).any(|(_, s)| s.privacy().is_some()) {
+            self.masker(&t.app, &t.client).mask_aggregate(storage, &joins, &subs, query, &mut page.content);
+        }
+        Ok(page)
+    }
+
+    /// The storages an aggregate's joins (through the base's relations) and sub queries read, by
+    /// alias, for their privacy fields. One that does not resolve is left out.
+    async fn aggregate_storages(&self, app: &str, client: &str, base: &Storage, query: &AggregateQuery)
+        -> (Vec<(String, Storage)>, Vec<(String, Storage)>) {
+        let mut joins = Vec::new();
+        for j in query.joins.iter().flatten() {
+            let (Some(alias), Some(rel)) = (j.resolved_alias(), j.relation.as_deref()) else { continue };
+            let Some(target) = base.relation(rel).and_then(|r| r.storage_name.clone()) else { continue };
+            if let Ok(Some(s)) = self.defs.storage(&target, app, client).await {
+                joins.push((alias, s));
+            }
+        }
+        let mut subs = Vec::new();
+        for sq in query.sub_queries.iter().flatten() {
+            let (Some(alias), Some(name)) = (sq.resolved_alias(), sq.storage.as_deref()) else { continue };
+            if let Ok(Some(s)) = self.defs.storage(name, app, client).await {
+                subs.push((alias, s));
+            }
+        }
+        (joins, subs)
     }
 
     pub async fn read_version(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, version_id: &str)
         -> CoreResult<Document> {
         let t = self.target(app_code, client_code, storage_name).await?;
-        self.generic(t.storage.as_ref(), Gate::Read, |s| async {
-            Ok(t.backend.engine.read_version(&ctx(), &t.client, t.backend.conn(), s, version_id).await?)
-        })
-        .await
+        let row = self
+            .generic(t.storage.as_ref(), Gate::Read, |s| async {
+                Ok(t.backend.engine.read_version(&ctx(), &t.client, t.backend.conn(), s, version_id).await?)
+            })
+            .await?;
+        let mut rows = [row];
+        self.masker(&t.app, &t.client).mask_rows(t.storage.as_ref().expect("gated"), &mut rows, super::privacy::RowView::Version).await;
+        let [row] = rows;
+        Ok(row)
     }
 
     pub async fn read_page_version(
@@ -1168,26 +1291,32 @@ impl AppDataService {
         include_object: Option<bool>,
     ) -> CoreResult<Page<Document>> {
         let t = self.target(app_code, client_code, storage_name).await?;
-        self.generic(t.storage.as_ref(), Gate::Read, |s| async {
-            Ok(t
-                .backend
-                .engine
-                .read_page_version(&ctx(), &t.client, t.backend.conn(), s, object_id, query, include_object)
-                .await?)
-        })
-        .await
+        let mut page = self
+            .generic(t.storage.as_ref(), Gate::Read, |s| async {
+                Ok(t
+                    .backend
+                    .engine
+                    .read_page_version(&ctx(), &t.client, t.backend.conn(), s, object_id, query, include_object)
+                    .await?)
+            })
+            .await?;
+        let storage = t.storage.as_ref().expect("gated");
+        self.masker(&t.app, &t.client).mask_rows(storage, &mut page.content, super::privacy::RowView::Version).await;
+        Ok(page)
     }
 
     /// `readPageAsFlux` for a download.
     pub async fn read_rows_for_download(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, query: &Query)
         -> CoreResult<(Storage, Vec<Document>)> {
         let t = self.target(app_code, client_code, storage_name).await?;
-        let rows = self
+        let mut rows = self
             .generic(t.storage.as_ref(), Gate::Read, |s| async {
                 Ok(t.backend.engine.read_page_rows(&ctx(), &t.client, t.backend.conn(), s, query).await?)
             })
             .await?;
-        Ok((t.storage.expect("gated"), rows))
+        let storage = t.storage.expect("gated");
+        self.masker(&t.app, &t.client).mask_rows(&storage, &mut rows, super::privacy::RowView::Plain).await;
+        Ok((storage, rows))
     }
 
     // ------------------------------------------------------------------ fields
@@ -1330,11 +1459,13 @@ impl AppDataService {
             .with_multi_value(ids.iter().map(|i| Value::String(i.clone())).collect());
         let mut query = Query::default().with_condition(condition);
         query.size = ids.len() as i32;
-        let objects = self
+        let mut objects = self
             .generic(Some(&target), Gate::Read, |s| async {
                 Ok(backend.engine.read_page_rows(&ctx(), client, backend.conn(), s, &query).await?)
             })
             .await?;
+        // Each level as its own storage's privacy fields say.
+        self.masker(app, client).mask_rows(&target, &mut objects, super::privacy::RowView::Plain).await;
         let mut by_id = IndexMap::new();
         for o in objects {
             if let Some(id) = o.get("_id").filter(|v| !v.is_null()) {
@@ -1384,7 +1515,7 @@ impl AppDataService {
             let deleted = backend.engine.delete(&ctx(), client, backend.conn(), storage, id, delete_version).await?;
             return Ok((deleted, None));
         }
-        let existing = self.read(Some(app), Some(client), &storage.name, id, Some(false), Some(Vec::new())).await?;
+        let existing = self.read_as(Some(app), Some(client), &storage.name, id, Some(false), Some(Vec::new()), false).await?;
         if !before.is_empty() {
             self.execute_triggers(storage, &before, vec![(DATA_OBJECT_KEY, gson_value(&existing)?)]).await?;
         }
