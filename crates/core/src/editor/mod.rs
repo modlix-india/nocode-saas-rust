@@ -254,6 +254,27 @@ impl DataStores for LiveData {
         total
     }
 
+    /// The storage as the client resolves it, on the engine its app's APP_DATA connection
+    /// selects, live surface: the page's total with a one-row page. Read as the platform (no
+    /// caller): a scheduled count for billing, not a user's read.
+    async fn storage_count(&self, app: &str, client: &str, name: &str, filter: Option<&serde_json::Value>) -> Result<i64, String> {
+        if app.trim().is_empty() || client.trim().is_empty() || name.trim().is_empty() {
+            return Ok(0);
+        }
+        let Some(storage) = self.catalog.storage(name, app, client).await.map_err(|e| e.text())? else {
+            return Err(format!("no storage {name} in {app} for {client}"));
+        };
+        let condition = match filter {
+            Some(f) => appdata::model::Condition::from_value(&appdata::Value::from_json(f))?,
+            None => None,
+        };
+        let query = appdata::model::Query { condition, size: 1, page: 0, count: Some(true), ..Default::default() };
+        let cx = appdata::engine::Ctx { url_client_code: Some(client.to_string()), user_id: None, authorities: Vec::new(), draft: false };
+        let conn = self.conn(app, client).await?;
+        let page = self.engine(conn.as_ref())?.read_page(&cx, client, conn.as_ref(), &storage, &query).await.map_err(|e| e.to_string())?;
+        Ok(page.total)
+    }
+
     async fn tenant_databases(&self) -> (Vec<purge::TenantDb>, Vec<String>) {
         use purge::TenantBackend as B;
         // One entry per server: the engines' defaults, then each connection with other details.

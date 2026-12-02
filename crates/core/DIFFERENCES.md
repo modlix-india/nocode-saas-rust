@@ -615,7 +615,22 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   `registeredText` when one is kept. At most 300 an hour per company and 10 an hour to one number,
   per core instance. Refusals are answers (`INVALID`, `NO_SMS`, `NOT_ACTIVE`, `LIMIT`,
   `SEND_FAILED`, the last also for a 2xx reply matching `sms.errorWhen`). Answers `sent`, `reason`,
-  `message`, `target`, `text`, `characters`, `parts`. Only inside a server function.
+  `message`, `target`, `text`, `characters`, `parts`. Only inside a server function. A sent
+  message is recorded against the company's `messages.sms` billing meter, one unit per part
+  (`figures {parts, characters}`); a failed record is logged and the answer stays `sent`
+  (PLAT-1646, 2026-12-02).
+- **PLAT-1646 billing producers** (2026-12-02, Rust only). core-editor's 15-minute metering loop
+  also sends `core.storage.count`: for each STORAGE_COUNT meter security lists, the billed
+  client's live rows of `sourceConfig.storageName` (narrowed by `sourceConfig.filter`, a storage
+  condition, when set), with the meter's `meterId`. The rows and the counts run apart; a failure
+  to list one action's instructions still fails the run after the other ran.
+  `CoreServices.Billing.RecordUsage`, `ReverseUsage` and `Allowed` take an optional `clientCode`
+  (the company a webhook, an outbox drain or an outside user's action is for), accepted only when
+  the signed-in or URL client is it or manages it (`doesClientManageClientCode`); otherwise
+  `Allowed` and `ReverseUsage` fail with 403 `CORE.BILLING_CLIENT_FORBIDDEN`. `RecordUsage` never
+  fails the run any more: a refused client or a security error answers `recorded` false and is
+  logged (a use is recorded after the fact; a failed outbox send would be retried and the message
+  sent twice).
 - **D56 `CoreServices.Security.GetUsersOrg` and `GetClientOrg`** (2026-11-14, Rust only, HRMS
   phase 3). `GetUsersOrg(ids)` (at most 1000) answers `users`, `{<userId>: {reportingTo,
   designationId, designationName, departmentId, departmentName}}` for users of the signed-in
