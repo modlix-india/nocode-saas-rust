@@ -92,6 +92,8 @@ impl CoreFunctions {
         functions.extend(crate::report::all(&deps.storage, &deps.security, &deps.cache));
         // Rust only (LZT-2828): the eviction of the privacy fields' unmask answers.
         functions.extend(crate::functions::privacy::all(&deps.cache));
+        // Rust only (LZT-2828): an app's own configurations.
+        functions.extend(crate::functions::configuration::all(&deps.defs));
         let mut map = HashMap::new();
         let mut names = Vec::new();
         for f in functions {
@@ -131,7 +133,7 @@ mod tests {
         let storage = crate::testing::offline_storage_service().await;
         let deps = crate::testing::offline_deps("http://127.0.0.1:1", storage).await;
         let core = CoreFunctions::new(&deps);
-        assert_eq!(core.names().len(), 112);
+        assert_eq!(core.names().len(), 113);
         assert_eq!(core.names()[0], "CoreServices.Storage.ClearDraft");
         // The platform family comes last, after the 72 Java has (and the Rust-only EncryptField / DecryptField, CXZ-1961), SendDataNotification,
         // Storage.GetFields, Storage.Batch / UpdateIf / NextSequence, Event.GetScheduleState and
@@ -157,9 +159,10 @@ mod tests {
                 "CoreServices.Report.Validate",
                 "CoreServices.Report.ViewTypes",
                 "CoreServices.Report.Pdf",
-                "CoreServices.Privacy.EvictUnmask"
+                "CoreServices.Privacy.EvictUnmask",
+                "CoreServices.Configuration.Get"
             ],
-            "the contact codes, the connection signature check, the token info, the Word template functions, billing, SendSms, the report runner, then the privacy eviction, come last"
+            "the contact codes, the connection signature check, the token info, the Word template functions, billing, SendSms, the report runner, then the privacy eviction and the configuration read, come last"
         );
         assert_eq!(
             core.names()[88..96],

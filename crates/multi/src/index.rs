@@ -34,6 +34,7 @@ const CORE_TYPES: &[(&str, &str)] = &[
     ("workflows", "workflow"),
     ("actions", "action"),
     ("automations", "automation"),
+    ("configurations", "configuration"),
 ];
 
 /// `type=page,storage` to a set; blank means every type.
@@ -231,6 +232,19 @@ mod tests {
         assert_eq!(v["services"], json!({"ui": true, "core": false}));
         let v = build("app", None, &Map::new(), &Map::new(), None, &BTreeSet::new());
         assert_eq!(v["clientCode"], Value::Null);
+    }
+
+    #[test]
+    fn lists_core_configurations() {
+        let core = m(json!({
+            "clientCode": "SYSTEM",
+            "configurations": [{"name": "phoneRules", "id": "c1", "version": 1, "clientCode": "SYSTEM"}]
+        }));
+        let v = build("app", None, &Map::new(), &core, None, &parse_types(Some("configuration")));
+        assert_eq!(v["count"], 1);
+        assert_eq!(v["countsByServiceType"], json!({"core_configuration": 1}));
+        assert_eq!(v["objects"][0]["name"], "phoneRules");
+        assert_eq!(v["objects"][0]["service"], "core");
     }
 
     #[test]

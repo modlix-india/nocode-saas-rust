@@ -511,7 +511,7 @@ async fn purge_rows(rows: &dyn RowStore, target: &Target, dry_run: bool, r: &mut
 /// reference caches.
 async fn evict(st: &CoreEditor, apps: &BTreeSet<String>, deleted: &[Deleted], storages: &[String]) {
     crate::editor::cache::evict_all(&st.cx.cache, st.redis.as_ref(), &st.eviction_channel).await;
-    let services: [&dyn CacheNames; 12] = [
+    let services: [&dyn CacheNames; 13] = [
         &st.functions,
         &st.schemas,
         &st.storages,
@@ -523,6 +523,7 @@ async fn evict(st: &CoreEditor, apps: &BTreeSet<String>, deleted: &[Deleted], st
         &st.workflows,
         &st.actions,
         &st.automations,
+        &st.configurations,
         &st.fillers,
     ];
     let mut names: BTreeSet<String> = BTreeSet::new();
@@ -537,6 +538,7 @@ async fn evict(st: &CoreEditor, apps: &BTreeSet<String>, deleted: &[Deleted], st
         for s in &services {
             names.insert(s.read_page_cache_name(app));
         }
+        names.insert(crate::configuration::rules_cache_name(app));
     }
     for u in storages {
         names.extend(appdata::engine::storage_cache_names(u));

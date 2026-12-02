@@ -4,6 +4,7 @@
 
 pub mod billing;
 pub mod caller_security;
+pub mod configuration;
 pub mod connection_signature;
 pub mod docx;
 pub mod contact_codes;

@@ -530,7 +530,7 @@ impl AppDataService {
         };
         if !matches(expected, &current) {
             // Rust only (LZT-2828): the row answered is masked as a read is.
-            let current = self.mask_one(&t.app, &t.client, s, current).await;
+            let current = self.mask_one(&t.app, &t.client, t.reach, s, current).await;
             return Ok((UpdateIfOutcome { updated: false, row: current }, None));
         }
         let mut data = data;

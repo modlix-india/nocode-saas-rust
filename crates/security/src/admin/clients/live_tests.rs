@@ -574,6 +574,22 @@ async fn cross_client_attacks_from_a_system_host() {
     assert_eq!(status(super::integrations::read_visible(&s, &via_system, iid).await), StatusCode::NOT_FOUND);
     assert_eq!(status(super::integrations::delete(&s, &via_system, iid).await), StatusCode::NOT_FOUND);
     assert_eq!(super::integrations::masked_json(&super::integrations::read_visible(&s, &sys, iid).await.unwrap())["intgSecret"], super::integrations::SECRET_MASK);
+    // PLAT-246: a prefix search on the secret is ignored (a right and a wrong prefix answer the
+    // same rows), so it cannot rebuild the secret; the stored row still has it for sign-in.
+    let search = |prefix: &str| {
+        crate::condition::parse(&json!({"operator": "AND", "conditions": [
+            {"field": "appId", "value": app_id},
+            {"field": "intgSecret", "operator": "LIKE", "value": format!("{prefix}%")}]}))
+        .unwrap()
+    };
+    let pageable = crate::spring::Pageable::of(0, 20, vec![crate::spring::Order::new("intgSecret", true)]);
+    let ids = |v: serde_json::Value| v["content"].as_array().unwrap().iter().map(|r| r["id"].clone()).collect::<Vec<_>>();
+    let right = super::integrations::page(&s, &sys, &pageable, search("zzs").as_ref()).await.unwrap();
+    let wrong = super::integrations::page(&s, &sys, &pageable, search("qq").as_ref()).await.unwrap();
+    assert_eq!(ids(right.clone()), vec![json!(iid)]);
+    assert_eq!(ids(right.clone()), ids(wrong));
+    assert_eq!(right["content"][0]["intgSecret"], super::integrations::SECRET_MASK);
+    assert_eq!(super::entity::read_by_id(&s.db, &super::integrations::INTEGRATION, iid).await.unwrap()["intgSecret"], "zzsecret");
     // X12b: FIN cannot make one for SYSTEM, nor for itself on an app it cannot write.
     let body = |c: u64| row(json!({"appId": app_id, "clientId": c, "platform": "META", "intgId": "x", "intgSecret": "y", "loginUri": "l", "signupUri": "u"}));
     assert_eq!(status(super::integrations::create(&s, &via_system, body(1)).await), StatusCode::FORBIDDEN);

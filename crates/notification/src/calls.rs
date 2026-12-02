@@ -326,6 +326,37 @@ mod tests {
         assert_eq!(kept.status(), StatusCode::FORBIDDEN);
     }
 
+    /// PLAT-606: the connection read goes out with the platform's service token, which core's
+    /// internal guard checks; a call to a public route never carries it.
+    #[tokio::test]
+    async fn internal_reads_carry_the_service_token() {
+        use std::sync::{Arc, Mutex};
+        let seen: Arc<Mutex<Vec<(String, Option<String>)>>> = Arc::default();
+        let record = seen.clone();
+        let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
+            let record = record.clone();
+            async move {
+                let token = req.headers().get("x-modlix-service-token").and_then(|v| v.to_str().ok()).map(str::to_string);
+                record.lock().unwrap().push((req.uri().path().to_string(), token));
+                ""
+            }
+        });
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        platform::service_token::set(Some("s3cret".into()));
+        let core = CoreClient::new(Upstream::fixed(&[&base]), Duration::from_secs(5)).unwrap();
+        let r = DefinitionRead { name: Some("N"), app_code: Some("a"), client_code: Some("C"), url_client_code: Some("C"), ..Default::default() };
+        assert!(core.notification_connection(r).await.unwrap().is_none());
+        let f = Feign::new(Upstream::fixed(&[&base]), Duration::from_secs(5)).unwrap();
+        f.send("GET", "/api/core/function/execute/A/B", None, Feign::headers(None, &[])).await.unwrap();
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen[0], ("/api/core/connections/internal/notification/N".to_string(), Some("s3cret".to_string())));
+        assert_eq!(seen[1], ("/api/core/function/execute/A/B".to_string(), None));
+    }
+
     #[test]
     fn feign_query_and_path_encoding() {
         assert_eq!(Feign::query(&[("a", None)]), "");
