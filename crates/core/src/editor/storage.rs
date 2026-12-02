@@ -112,6 +112,11 @@ pub trait DataStores: Send + Sync {
     async fn drop_draft_data(&self, app_code: &str, client_code: &str) -> Result<bool, String>;
     /// `AppDataService.estimatedRowCount`.
     async fn estimated_row_count(&self, app_code: &str, client_code: &str) -> i64;
+    /// Rust only (PLAT-1646): the live rows of one storage the client has in the app, matching
+    /// `filter` (a storage condition) when given; for a STORAGE_COUNT billing meter.
+    async fn storage_count(&self, _app_code: &str, _client_code: &str, _storage: &str, _filter: Option<&serde_json::Value>) -> Result<i64, String> {
+        Ok(0)
+    }
     /// Rust only, for the admin purge: every database on every app-data server (the engines'
     /// default servers and each distinct APP_DATA connection's), with what could not be listed.
     async fn tenant_databases(&self) -> (Vec<TenantDb>, Vec<String>) {

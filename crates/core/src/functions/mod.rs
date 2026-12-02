@@ -30,6 +30,8 @@ pub mod support;
 #[cfg(test)]
 mod contact_codes_tests;
 #[cfg(test)]
+mod billing_tests;
+#[cfg(test)]
 mod messaging_tests;
 #[cfg(test)]
 mod platform_tests;
