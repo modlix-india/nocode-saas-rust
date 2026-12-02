@@ -498,8 +498,19 @@ impl Admin {
         Ok(created)
     }
 
+    /// `PUT`/`PATCH users/{id}` on another user needs `User_UPDATE` (PLAT-178, 2026-12-02: the
+    /// routes checked no authority, so a line manager or an Owner without it renamed users and
+    /// got a 200 while their status and manager changes were dropped). One's own record needs none.
+    fn require_update_of_other(ca: &ContextAuth, target: u64) -> AuthResult<()> {
+        if target == ca.user.id() {
+            return Ok(());
+        }
+        pre_authorize(ca, &["Authorities.User_UPDATE"])
+    }
+
     /// `UserService.update(User)`.
     pub async fn user_update(&self, ca: &ContextAuth, e: &User) -> AuthResult<User> {
+        Self::require_update_of_other(ca, e.id)?;
         self.user_update_with(ca, e, has_any(ca, &["Authorities.User_UPDATE"])).await
     }
 
@@ -507,15 +518,6 @@ impl Admin {
     async fn user_update_with(&self, ca: &ContextAuth, e: &User, privileged: bool) -> AuthResult<User> {
         let refused = || forbidden("forbidden_update", &["user"]);
         let existing = self.user_dao_read(e.id).await?;
-        // Another user's identity the caller may not change is checked as it is stored, so an
-        // identity that is never written cannot refuse (or probe) the edit.
-        let kept;
-        let e = if privileged || e.id == ca.user.id() {
-            e
-        } else {
-            kept = User { user_name: existing.user_name.clone(), email_id: existing.email_id.clone(), phone_number: existing.phone_number.clone(), ..e.clone() };
-            &kept
-        };
         if e.client_id == 0 {
             // `getClientTypeNCodeNClientLevel(null)`: the cache key cannot be made.
             return Err(AuthError::internal("Cannot invoke \"Object.toString()\" because \"args[0]\" is null"));
@@ -587,6 +589,7 @@ impl Admin {
 
     /// `UserService.update(key, fields)`.
     pub async fn user_patch(&self, ca: &ContextAuth, key: u64, fields: &Map<String, Value>) -> AuthResult<User> {
+        Self::require_update_of_other(ca, key)?;
         let refused = || forbidden("forbidden_update", &["user"]);
         let text_of = |k: &str| -> AuthResult<Option<String>> {
             match fields.get(k) {
@@ -598,11 +601,7 @@ impl Admin {
                 Some(v) => Ok(Some(v.to_string())),
             }
         };
-        let (mut un, mut em, mut ph) = (text_of("userName")?, text_of("emailId")?, text_of("phoneNumber")?);
-        if key != ca.user.id() && !has_any(ca, &["Authorities.User_UPDATE"]) {
-            // Not written (`apply_updatable_fields`), so not checked either.
-            (un, em, ph) = (None, None, None);
-        }
+        let (un, em, ph) = (text_of("userName")?, text_of("emailId")?, text_of("phoneNumber")?);
         let Some(client_id) = self.db.user_client_id(key).await? else { return Err(refused()) };
         let Some(client_type) = self.dir().type_code_level(client_id).await? else { return Err(refused()) };
         let any = un.is_some() || em.is_some() || ph.is_some();
@@ -1140,6 +1139,33 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// PLAT-178 (2026-12-02): `PUT`/`PATCH users/{id}` on another user without `User_UPDATE` is a
+    /// 403 before anything is read (the offline pool is never reached), for a line manager and an
+    /// Owner alike. One's own record, and a `User_UPDATE` holder, get past the gate (on to the
+    /// database, which the offline pool refuses: a 500, not a 403).
+    #[tokio::test]
+    async fn editing_another_user_needs_user_update() {
+        use crate::admin::users::testkit::{caller, offline};
+        let s = offline();
+        let member = caller(4369, 28, "FIN", "BUS", &["Authorities.User_READ"]);
+        let owner = caller(110, 28, "FIN", "BUS", &["Authorities.User_READ", OWNER_ROLE]);
+        let body = serde_json::json!({"lastName": "x", "timeZone": "UTC"}).as_object().unwrap().clone();
+        let other = User { id: 4357, client_id: 28, last_name: Some("x".into()), ..Default::default() };
+        for ca in [&member, &owner] {
+            let e = s.user_patch(ca, 4357, &body).await.unwrap_err();
+            assert_eq!((e.status(), e.to_string().contains("Access Denied")), (StatusCode::FORBIDDEN, true), "{e}");
+            let e = s.user_update(ca, &other).await.unwrap_err();
+            assert_eq!((e.status(), e.to_string().contains("Access Denied")), (StatusCode::FORBIDDEN, true), "{e}");
+        }
+        let own = s.user_patch(&member, 4369, &body).await.unwrap_err();
+        assert_eq!(own.status(), StatusCode::INTERNAL_SERVER_ERROR, "{own}");
+        let own = s.user_update(&member, &User { id: 4369, ..other.clone() }).await.unwrap_err();
+        assert_eq!(own.status(), StatusCode::INTERNAL_SERVER_ERROR, "{own}");
+        let editor = caller(4369, 28, "FIN", "BUS", &["Authorities.User_READ", "Authorities.User_UPDATE"]);
+        let e = s.user_patch(&editor, 4357, &body).await.unwrap_err();
+        assert_eq!(e.status(), StatusCode::INTERNAL_SERVER_ERROR, "{e}");
+    }
+
     #[test]
     fn bodies_patches_and_members() {
         let u = user_from_body(json!({"clientId": 4, "userName": "a", "password": "x", "statusCode": "ACTIVE", "noFailedAttempt": 2}).as_object().unwrap()).unwrap();
@@ -1532,9 +1558,10 @@ mod live {
         fx.finish().await;
     }
 
-    /// 2026-10-30: `PUT`/`PATCH users/{id}` by a manager of the user's line. Without User_UPDATE
-    /// the status, designation, manager, user name, e-mail and phone stay as stored (the name
-    /// still changes); with it they change. One's own profile edit is unchanged, and a delete needs only User_DELETE.
+    /// 2026-10-30 / PLAT-178 (2026-12-02): `PUT`/`PATCH users/{id}` by a manager of the user's
+    /// line. Without User_UPDATE the edit is refused (403) and nothing changes; with it the
+    /// status, designation, manager and identity change. One's own profile edit needs no
+    /// authority (but keeps its status), and a delete needs only User_DELETE.
     #[tokio::test]
     async fn status_designation_and_line_need_user_update() {
         let Some(fx) = fx().await else { return };
@@ -1554,8 +1581,8 @@ mod live {
         let o = |v: serde_json::Value| v.as_object().unwrap().clone();
         let steal = format!("zzrl{}steal@example.invalid", fx.run);
 
-        // PUT by the manager without User_UPDATE: the name changes, nothing else (not the line,
-        // not the identity, even one another user holds: it is never checked, so no 409 either).
+        // PLAT-178 (2026-12-02): PUT and PATCH by the manager without User_UPDATE are refused
+        // (403), the name included, and the row is untouched. An Owner without it, the same.
         let no_update = fx.as_user(&a, "ZZRUL", &["Authorities.User_READ"]);
         let stored = s.user_dao_read(b.id).await.unwrap();
         let mut edit = stored.clone();
@@ -1566,19 +1593,24 @@ mod live {
         edit.email_id = Some(steal.clone());
         edit.phone_number = Some("9100000077".into());
         edit.user_name = owner.user_name.clone();
-        let after = s.user_update(&no_update, &edit).await.unwrap();
-        assert_eq!(after.last_name.as_deref(), Some("Put"));
-        assert_eq!(line(&after), line(&stored));
-        assert_eq!(ids(&after), ids(&stored));
-        // PATCH, the same.
+        assert_eq!(status(s.user_update(&no_update, &edit).await).0, StatusCode::FORBIDDEN);
+        let name_only = User { last_name: Some("Put".into()), ..stored.clone() };
+        assert_eq!(status(s.user_update(&no_update, &name_only).await).0, StatusCode::FORBIDDEN, "a name alone too");
         let patch = o(json!({"lastName": "Patch", "statusCode": "INACTIVE", "designationId": des, "reportingTo": owner.id,
             "emailId": steal, "phoneNumber": "9100000077", "userName": owner.user_name}));
-        let after = s.user_patch(&no_update, b.id, &patch).await.unwrap();
-        assert_eq!(after.last_name.as_deref(), Some("Patch"));
-        assert_eq!(line(&after), line(&stored));
-        assert_eq!(ids(&after), ids(&stored));
+        assert_eq!(status(s.user_patch(&no_update, b.id, &patch).await).0, StatusCode::FORBIDDEN);
+        assert_eq!(status(s.user_patch(&no_update, b.id, &o(json!({"lastName": "Patch", "timeZone": "UTC"}))).await).0, StatusCode::FORBIDDEN);
+        let mut owner_no_update = fx.as_user(&owner, "ZZRUL", &["Authorities.User_READ"]);
+        owner_no_update.user.string_authorities.as_mut().unwrap().push(OWNER_ROLE.into());
+        assert_eq!(status(s.user_patch(&owner_no_update, b.id, &o(json!({"firstName": "Owner"}))).await).0, StatusCode::FORBIDDEN);
+        // Refused before the user is looked up, so a missing id answers the same.
+        assert_eq!(status(s.user_patch(&no_update, NONE, &o(json!({"lastName": "x"}))).await).0, StatusCode::FORBIDDEN);
         let row = s.user_dao_read(b.id).await.unwrap();
-        assert_eq!((line(&row), ids(&row)), (line(&stored), ids(&stored)), "nothing changed in the row");
+        assert_eq!(
+            (line(&row), ids(&row), row.first_name.clone(), row.last_name.clone(), row.time_zone.clone()),
+            (line(&stored), ids(&stored), stored.first_name.clone(), stored.last_name.clone(), stored.time_zone.clone()),
+            "nothing changed in the row"
+        );
 
         // One's own profile without User_UPDATE: as before, the name and identity, not the status.
         let me = fx.as_user(&b, "ZZRUL", &[]);
