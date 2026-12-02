@@ -215,7 +215,7 @@ async fn scenario(h: &Http, rust: &str, exec: &crate::Exec, created: &mut Create
 
     // The definitions as the policy layer reads them.
     let s = exec.state.inner();
-    let defs = StorageDefs::new(s.definitions.clone(), s.core_schemas.clone(), exec.cache.family());
+    let defs = StorageDefs::new(s.definitions.clone(), s.core_schemas.clone(), exec.cache.family(), exec.cache.family());
     let ctx = request(user(&["Authorities.Logged_IN"]), false, None);
     context::with_request(ctx, async {
         assert_eq!(defs.storages_referencing(MONGO_APP, "rgParent").await.unwrap(), ["rgChild"]);

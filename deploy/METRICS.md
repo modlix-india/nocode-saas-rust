@@ -109,7 +109,7 @@ for app data connections are not.
 
 | Metric | Type | Labels | Meaning |
 |---|---|---|---|
-| `core_anonymous_client_pick_total` | counter | `app`, `mode` (`report`, `enforce`) | Storage calls from a caller who is not signed in that named a client other than the url's client or one that manages it (event and webhook runs excluded). `report` was let through, `enforce` was refused (`[anonymous] client_pick`). Each one is also logged at WARN with the url client and the client named. |
+| `core_anonymous_client_pick_total` | counter | `app`, `mode` (`report`, `enforce`, `allowed`) | Storage calls from a caller who is not signed in that named a client other than the url's client or one that manages it (event and webhook runs excluded). `report` was let through, `enforce` was refused (`[anonymous] client_pick`), `allowed` was let through in any mode because it ran inside a function listed in `[anonymous] client_pick_allow` (`<appCode>/<Namespace.name>`, PLAT-1561). Each one is also logged at WARN with the url client and the client named. Before an env moves to `enforce`, its `report` count should be zero. |
 
 ## core-scheduler
 
