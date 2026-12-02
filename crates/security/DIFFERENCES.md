@@ -653,3 +653,14 @@ billing config is ACTIVE, so the plan cards and the Users note show Free from th
 first billable action). A client created before the config was switched on (`ACTIVATED_AT`) gets nothing and stays credits only;
 an INACTIVE config or an app with no config does nothing; a failure is logged and the sign up carries on.
 Tests: `internal_billing::a_new_organisation_gets_its_free_wallet_at_sign_up`, `sign_up_makes_no_wallet_for_old_clients_inactive_or_unconfigured_apps`.
+
+## Social sign-in secrets are neither searchable nor sortable (2026-12-02, PLAT-246)
+
+Java's `GET appRegIntegration` and `POST appRegIntegration/query` filtered and sorted on every column, `intgSecret` too.
+The replies mask the secret (XCLIENT-AUDIT X12), but a filter such as `intgSecret LIKE "GOCSPX-a%"` still changed the count,
+so the secret could be rebuilt a character at a time from the rows a caller sees (own and managed clients). Now a
+condition on `intgSecret` (a plain field or inside a `fieldExpr`) is ignored, as a condition on an unknown field is, and a
+`sort` on it is dropped; the other conditions and sorts still apply. The column stays in the row as stored and read
+(social sign-in reads the secret from it).
+Tests: `admin::clients::integrations::tests::secret_is_not_searchable_or_sortable`,
+`admin::clients::live_tests::cross_client_attacks_from_a_system_host` (a right and a wrong prefix answer the same rows).
