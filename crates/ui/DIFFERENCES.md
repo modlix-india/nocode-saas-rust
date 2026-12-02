@@ -170,6 +170,11 @@ headers for a control character in a query parameter name); and no `WWW-Authenti
     `Content-Type`) and passes the others lower case, which is how HTTP/2 clients send them
     anyway. A `headersMapping` looks headers up case-insensitively in both, so mapped routes do
     not differ.
+    Credential headers (`Authorization`, `Cookie`, `Proxy-Authorization`) are left out of an
+    unmapped GET route's arguments (PLAT-823). Those arguments become the query string of the
+    internal core call, so Java put the caller's token and cookies in a URL that proxy and access
+    logs, traces and the 500 debug text record. The token still reaches core as the
+    `Authorization` header; a route that wants one as an argument maps it in `headersMapping`.
 23. **Route candidates are tried in inheritance order** (root client first). Java merges the
     clients' pattern lists concurrently and takes the first match to arrive, so when two clients
     both have a matching pattern either can win there.
