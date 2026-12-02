@@ -26,7 +26,10 @@ struct Setup {
     docs: Arc<MemoryDocs>,
     seen: Seen,
     target: String,
+    world: Arc<World>,
 }
+
+const RECORD: &str = "/api/security/internal/billing/record";
 
 fn jmap(v: Value) -> JMap {
     match overridable::json::parse(v.to_string().as_bytes()).unwrap() {
@@ -67,7 +70,7 @@ async fn setup() -> Setup {
     let security = Arc::new(SecurityCalls::new(Upstream::fixed(&[&security_base])).unwrap());
     let integrations =
         Arc::new(Integrations::new(&cfg, docs.clone(), security, Arc::new(MemoryTokens::default()), cache, mq, None).unwrap());
-    Setup { fns: all(&integrations), docs, seen, target }
+    Setup { fns: all(&integrations), docs, seen, target, world }
 }
 
 const BODY: &str = "Dear ${name}, please sign the ${doc} for booking ${caseNumber}: ${link} - ${company}";
@@ -227,6 +230,50 @@ async fn refusals_are_answers() {
     assert_eq!(r["reason"], "SEND_FAILED");
     assert!(r["message"].as_str().unwrap().contains("Invalid DLT template"), "{r:?}");
     assert_eq!(s.seen.lock().len(), before, "nothing reached the recording route");
+}
+
+#[tokio::test]
+async fn a_sent_message_records_its_parts_and_a_refusal_records_nothing() {
+    let s = setup().await;
+    s.world.answer("POST", RECORD, 200, r#"{"recorded":true,"overLimit":false,"charged":0.04,"suspended":false}"#);
+    s.json_provider("/sms/send");
+    // Not active yet: refused, nothing recorded.
+    s.template("cxSmsSignLink", BODY, json!({"status": "DRAFT"}));
+    assert_eq!(send(&s, args("+919845012345")).await["reason"], "NOT_ACTIVE");
+    assert_eq!(s.world.count(RECORD), 0, "a refusal is not billed");
+    // A long message (two parts) to a number outside India.
+    s.template("cxSmsSignLink", &format!("{} ${{name}}", "a".repeat(170)), json!({"status": "ACTIVE"}));
+    let r = send(&s, args("+6581234567")).await;
+    assert_eq!((r["sent"].clone(), r["parts"].as_u64()), (json!(true), Some(2)));
+    assert_eq!(s.world.count(RECORD), 1);
+    let body: Value = serde_json::from_str(&s.world.last(RECORD).body).unwrap();
+    assert_eq!(body["meterKey"], "messages.sms");
+    // The company the message goes out for (here the URL's), whose provider sent it.
+    assert_eq!((body["appCode"].as_str(), body["clientCode"].as_str()), (Some("leadzumptwo"), Some("SYSTEM")));
+    assert_eq!(body["quantity"], json!(2), "one unit per SMS part");
+    assert_eq!(body["figures"], json!({"parts": 2, "characters": 175}));
+    // The provider refuses: nothing recorded.
+    s.json_provider("/sms/down");
+    assert_eq!(send(&s, args("+6581234567")).await["reason"], "SEND_FAILED");
+    assert_eq!(s.world.count(RECORD), 1);
+}
+
+#[tokio::test]
+async fn a_failed_record_still_answers_sent() {
+    let s = setup().await;
+    s.world.answer("POST", RECORD, 500, r#"{"message":"down"}"#);
+    s.json_provider("/sms/send");
+    s.active();
+    assert_eq!(send(&s, args("+919845012345")).await["sent"], json!(true), "the message is out; billing logs its failure");
+    assert_eq!(s.world.count(RECORD), 1);
+}
+
+#[test]
+fn the_usage_body() {
+    assert_eq!(
+        super::messaging::sms_usage("cxzump", "FIN", 3, 400),
+        json!({"clientCode": "FIN", "appCode": "cxzump", "meterKey": "messages.sms", "quantity": 3, "figures": {"parts": 3, "characters": 400}})
+    );
 }
 
 #[tokio::test]

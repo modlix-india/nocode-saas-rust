@@ -258,9 +258,9 @@ Kept so both implementations answer alike while both run; each is a candidate fi
 - `PATCH clients/{id}` and `PATCH` of a policy run `update(entity)` inside `update(key, fields)`:
   two sox log rows and two client activities per patch. A null for a primitive (`tokenValidityMinutes`)
   is its default, 0.
-- `PUT` of a client, app or policy writes every column of the DTO: what the body leaves out is
-  stored as null (or the DTO's default: a policy's `length` 4, a client's `tokenValidityMinutes`
-  0), except `NOT NULL` columns, which keep their value.
+- `PUT` of a client or app writes every column of the DTO: what the body leaves out is
+  stored as null (or the DTO's default: a client's `tokenValidityMinutes` 0), except `NOT NULL`
+  columns, which keep their value. A policy `PUT` no longer does (see "Policy settings" below).
 - The sox and activity rows these services write have no `CREATED_BY` (Java's detached
   `.subscribe()` carries no security context); apps and policies are created without a creator.
 - `POST clienturls` for a client the caller does not manage answers an empty 200.
@@ -665,3 +665,36 @@ condition on `intgSecret` (a plain field or inside a `fieldExpr`) is ignored, as
 (social sign-in reads the secret from it).
 Tests: `admin::clients::integrations::tests::secret_is_not_searchable_or_sortable`,
 `admin::clients::live_tests::cross_client_attacks_from_a_system_host` (a right and a wrong prefix answer the same rows).
+
+## Policy settings: the admin routes show them and a PUT keeps what it leaves out (2026-12-01, PLAT-129)
+
+Java marked most policy settings `WRITE_ONLY` and its `PUT` copied every updatable property from the body, so the
+settings page (Settings, Policies) showed them empty and its Save wrote them back null or false. Now, for
+`clientPasswordPolicy`, `clientPinPolicy` and `clientOtpPolicy`:
+- The signed-in routes (`GET`, `POST query`, `GET {id}`, and the answers of `POST`, `PUT {id}`, `PATCH {id}`) also
+  return `userLockTime`; password `passExpiryInDays`, `passExpiryWarnInDays`, `passHistoryCount`; PIN
+  `reLoginAfterInterval`, `expiryInDays`, `expiryWarnInDays`, `pinHistoryCount`; OTP `constant`, `resendSameOtp`,
+  `noResendAttempts`. The OTP `constantValue` is never returned: `hasConstantValue` (true when a code is stored) stands
+  in for it. `clientId` and `appId` stay out. The anonymous `GET codes/policy` answers as before.
+- `PUT {id}` copies only the keys the body carries: a key left out keeps its stored value (Java wrote null, or the
+  DTO's default; `noFailedAttempts` and `userLockTime` sent as null still become 3 and 15). An empty or null OTP
+  `constantValue` keeps the stored code (a `PATCH` with `""` too), since no route sends the code out to be sent back.
+- The password policy's `percentageName` is stored in and read from `PERCENTAGE_NAME_MATCH`. Java mapped it to a
+  `PERCENTAGE_NAME` column that does not exist, so it was always dropped; it is now also in `codes/policy` when set.
+  Nothing judges a password by it yet.
+Tests: `admin::clients::policies::tests::admin_routes_show_the_write_only_settings_but_never_the_code`,
+`a_put_keeps_what_the_body_leaves_out_and_the_stored_code`, `percentage_name_is_stored_in_its_column`,
+`bodies_and_copies`.
+
+## Default profiles stay with the app owner and the user's own chain (2026-12-02, PLAT-298)
+
+Java gave a user with no profile in an app every profile of that app marked `DEFAULT_PROFILE`, whichever client made it,
+and counted any such profile as access to the app at sign-in and in tokens. Any client that could read an app and
+manage a client below it could save `defaultProfile: true`, so one tenant's default reached the users of every client.
+Now (Kiran's decision: defaults from the "Owner or own chain", saved by "Owner and SYSTEM"):
+- `default_profile_ids` and the default count in `user_has_any_profile` take only the defaults made by the app owner's
+  client or by a client in the user's chain (the user's client and the clients managing it).
+- `POST/PUT app/profiles` with `defaultProfile: true` answers 403 `SEC.DEFAULT_PROFILE_FORBIDDEN` unless the caller is
+  SYSTEM or the app owner's client. A client's own override of a root that is already a default may keep the flag (it
+  only mirrors the root and reaches no one outside that client's chain).
+Tests: `admin::users::profiles::live::default_profiles_stay_in_their_chain`, `live_mysql::authority_reads_for_user_142`.

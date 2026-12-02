@@ -227,7 +227,8 @@ async fn authority_reads_for_user_142() {
     let profiles = s.profile_ids(Some("appbuilder"), 142).await.unwrap();
     assert!(!profiles.is_empty());
     assert!(!s.profile_ids(None, 142).await.unwrap().is_empty());
-    let _ = s.default_profile_ids(Some("appbuilder")).await.unwrap();
+    let _ = s.default_profile_ids(Some("appbuilder"), &[1]).await.unwrap();
+    let _ = s.default_profile_ids(Some("appbuilder"), &[]).await.unwrap();
     let rows = s.profile_rows(profiles[0], &[1]).await.unwrap();
     let role_rows = s.profile_role_rows(&[profiles[0]]).await.unwrap();
     assert!(!rows.is_empty() && !role_rows.is_empty());
