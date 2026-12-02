@@ -337,6 +337,7 @@ piece 1's user side of it (`admin/users/registration.rs`). Kept as Java has them
 | U5 | Cached objects Java fills in place (`client.activeUsers` and the other counts, a picker's `managagingClient`, a user's `profiles`) | carried by later reads that did not ask for them | only what the request asked for | The same leak as piece 2's and security-internal's; the parity script strips these properties where they were not asked for. |
 | U6 | `USER_INVITED`, `USER_<TYPE>_CHANGED`, `USER_<TYPE>_RESET_DONE`, `USER_OTP_GENERATE` | published on the `events` exchange | published through the unit's `EventSink` (`[events]` / `[otp] publish_events`, off locally: logged) | Locally nothing is published. The invite mail's `urlPrefix` is the invited client's app URL (its `URL` property, else its own newest LIVE URL), else the app's platform address; never another client's URL (see "Invite links use only the invited client's URL" below). |
 | U7 | `GET users/{id}` for a user of another client | `UserService.read` checks only `User_READ`: any holder reads any user by id, whatever the client | the user is answered to SYSTEM, to the user's own client, to a caller whose client manages the user's client at any level (`ClientHierarchy.isManagedBy`; no client-manager role or assignment needed), and to a caller whose client's DIRECT managing client is the user's client, unless that is SYSTEM (the root nobody manages); anyone else (an unrelated or sibling client, a manager above the direct one) gets the 404 a missing id gets | Decided 2026-10-17 as manager-only; widened 2026-10-21 (QA-0482, Kiran: option A): business staff read their partners' and customers' users (deal owners, booking customers) without being client managers, and a partner reads its business's user, which core's `GetUser` already allows (`isRelatedClient`). The 404 does not reveal that the id exists elsewhere. Writes keep the manager check (update, delete, reporting manager, designation). The users list (`UserDAO.filter`) is unchanged and stays Java's. |
+| U8 | `PUT users/{id}`, `PATCH users/{id}` on another user | no authority checked: `caller_manages_client` and the sub-organisation check only, so a line manager (or an Owner) without `User_UPDATE` edited anyone in their line (status and manager too until 2026-10-30; then still names, locale and time zone, with a 200 while the other changes were dropped) | 403 `Access Denied` without `User_UPDATE`, before the user is looked up; one's own record needs no authority (and still keeps its status, designation and manager without `User_UPDATE`) | PLAT-178, decided 2026-12-02 (Kiran: "403 without User_UPDATE"). `DELETE users/{id}` is unchanged: `User_DELETE` alone marks the user deleted. |
 
 ## security-admin piece 1: Java behaviour kept as it is
 
@@ -653,3 +654,14 @@ billing config is ACTIVE, so the plan cards and the Users note show Free from th
 first billable action). A client created before the config was switched on (`ACTIVATED_AT`) gets nothing and stays credits only;
 an INACTIVE config or an app with no config does nothing; a failure is logged and the sign up carries on.
 Tests: `internal_billing::a_new_organisation_gets_its_free_wallet_at_sign_up`, `sign_up_makes_no_wallet_for_old_clients_inactive_or_unconfigured_apps`.
+
+## Social sign-in secrets are neither searchable nor sortable (2026-12-02, PLAT-246)
+
+Java's `GET appRegIntegration` and `POST appRegIntegration/query` filtered and sorted on every column, `intgSecret` too.
+The replies mask the secret (XCLIENT-AUDIT X12), but a filter such as `intgSecret LIKE "GOCSPX-a%"` still changed the count,
+so the secret could be rebuilt a character at a time from the rows a caller sees (own and managed clients). Now a
+condition on `intgSecret` (a plain field or inside a `fieldExpr`) is ignored, as a condition on an unknown field is, and a
+`sort` on it is dropped; the other conditions and sorts still apply. The column stays in the row as stored and read
+(social sign-in reads the secret from it).
+Tests: `admin::clients::integrations::tests::secret_is_not_searchable_or_sortable`,
+`admin::clients::live_tests::cross_client_attacks_from_a_system_host` (a right and a wrong prefix answer the same rows).

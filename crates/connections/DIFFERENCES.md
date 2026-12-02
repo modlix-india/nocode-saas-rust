@@ -128,6 +128,13 @@ Everything in those runs is the same except what is listed here.
     - `#{...}` with a format spec (plain `#{x}` is supported, as `?c`)
     Everything supported matched Java character for character in the three corpora, white space
     stripping and number formatting included.
+    `?html` and `?url` were added on 2026-12-02 (PLAT-652: the docs tell authors to escape user
+    text with them, and without them every such template failed). `?html` escapes `< > & " '`
+    (FreeMarker 2.3.32 with `incompatible_improvements` at 2.3.24 or later). `?url` always
+    encodes UTF-8 (FreeMarker reads the charset from `url_escaping_charset` / `output_encoding`);
+    `?url("UTF-8")` is accepted, any other charset is refused. There is no date type: template
+    data is JSON, so a date is a string, and `?string("dd MMM yyyy")` on it fails (as it would in
+    FreeMarker for a string), with a message that says so.
 18. **The `core_tokens` DAO assumes UTC sessions and a configured Java zone.** Java writes
     `LocalDateTime.now()` (the JVM zone's wall clock) through a `serverTimezone=UTC` session,
     so the column holds that wall clock. The Rust pool also runs in UTC

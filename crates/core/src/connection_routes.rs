@@ -160,16 +160,38 @@ async fn status(State(st): State<AppState>, RawQuery(q): RawQuery, h: HeaderMap)
     finish(r, "/api/core/connections/oauth/status")
 }
 
+/// One line for every read of a credential through the internal routes (PLAT-606): which
+/// connection of which app and client, who asked (the caller's user and client, the address the
+/// gateway saw, whether a service token came) and whether anything was given out. Never the
+/// credential itself.
+fn audit_read(route: &'static str, name: &str, app: Option<&str>, client: Option<&str>, h: &HeaderMap, given: bool) {
+    let c = caller();
+    tracing::info!(
+        target: "core::connections::internal_read",
+        route,
+        connection = name,
+        app = app.unwrap_or(""),
+        client = client.unwrap_or(""),
+        caller_user = c.user_id.unwrap_or(0),
+        caller_client = c.client_code(),
+        caller_address = %header_value(h, "x-forwarded-for").or_else(|| header_value(h, "x-real-ip")).unwrap_or_default(),
+        service_token = h.contains_key(crate::internal_guard::SERVICE_TOKEN_HEADER),
+        given,
+        "internal connection read"
+    );
+}
+
 /// `GET /internal/oauth2/token/{connectionName}` with the `appCode` and `clientCode` headers.
 async fn oauth2_token(State(st): State<AppState>, Path(connection_name): Path<String>, h: HeaderMap) -> Response {
     let r = in_request(&st.clone(), &h.clone(), false, || async move {
         let i = &st.inner().integrations;
         let app = header_value(&h, "appCode");
         let client = header_value(&h, "clientCode");
-        match controller::oauth2_token(&i.connections, &caller(), &connection_name, app.as_deref(), client.as_deref())
+        let token = controller::oauth2_token(&i.connections, &caller(), &connection_name, app.as_deref(), client.as_deref())
             .await
-            .map_err(core_error)?
-        {
+            .map_err(core_error)?;
+        audit_read("oauth2/token", &connection_name, app.as_deref(), client.as_deref(), &h, token.is_some());
+        match token {
             Some(token) => Ok(text(token)),
             None => Ok(empty_ok()),
         }
@@ -191,7 +213,7 @@ fn written(doc: &JMap) -> JValue {
 
 /// `GET /internal/notification/{name}?appCode=&clientCode=&urlClientCode=`.
 async fn notification(State(st): State<AppState>, Path(name): Path<String>, RawQuery(q): RawQuery, h: HeaderMap) -> Response {
-    let r = in_request(&st.clone(), &h, false, || async move {
+    let r = in_request(&st.clone(), &h.clone(), false, || async move {
         let p = params(q.as_deref());
         let app = required(&p, "appCode")?;
         let client = required(&p, "clientCode")?;
@@ -235,6 +257,8 @@ async fn notification(State(st): State<AppState>, Path(name): Path<String>, RawQ
             }
             _ => {}
         }
+        let given = out.contains_key("mail") || matches!(out.get("push"), Some(JValue::Object(p)) if !p.is_empty());
+        audit_read("notification", &name, Some(&app), Some(&client), &h, given);
         Ok(json(to_jackson_pretty(&JValue::Object(out))))
     })
     .await;
@@ -244,7 +268,7 @@ async fn notification(State(st): State<AppState>, Path(name): Path<String>, RawQ
 /// `GET /internal/{name}?appCode=&clientCode=&urlClientCode=&connectionType=`: the whole
 /// document as core's Jackson writes it.
 async fn internal(State(st): State<AppState>, Path(name): Path<String>, RawQuery(q): RawQuery, h: HeaderMap) -> Response {
-    let r = in_request(&st.clone(), &h, false, || async move {
+    let r = in_request(&st.clone(), &h.clone(), false, || async move {
         let p = params(q.as_deref());
         let app = required(&p, "appCode")?;
         let client = required(&p, "clientCode")?;
@@ -259,7 +283,9 @@ async fn internal(State(st): State<AppState>, Path(name): Path<String>, RawQuery
             ));
         };
         let docs = &st.inner().integrations.connection_docs;
-        match docs.read_jmap(&name, &app, &url_client, &client).await?.filter(|d| connection_type(d) == Some(t.name())) {
+        let doc = docs.read_jmap(&name, &app, &url_client, &client).await?.filter(|d| connection_type(d) == Some(t.name()));
+        audit_read("connection", &name, Some(&app), Some(&client), &h, doc.is_some());
+        match doc {
             Some(doc) => Ok(json(to_jackson_pretty(&written(&doc)))),
             None => Ok(empty_ok()),
         }
