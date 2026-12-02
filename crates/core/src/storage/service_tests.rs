@@ -254,6 +254,53 @@ async fn event_and_webhook_runs_name_only_their_client_and_below() {
     }
 }
 
+/// A visitor's pick from inside `functions` (outermost first) of `app`, with `allow` as
+/// `[anonymous] client_pick_allow`.
+async fn picked_in_function(mode: AnonymousMode, allow: &[&str], app: &str, functions: &[&str], cc: &str, url: &str) -> CoreResult<String> {
+    let base = security_stub(MANAGES, &["leadzumptwo"]).await;
+    let allow: Vec<String> = allow.iter().map(|s| s.to_string()).collect();
+    let svc = policy(MemoryCatalog::with(vec![]), Arc::new(MemoryEngine::default()), &base, Arc::new(RecordingEvents::default()))
+        .with_anonymous_client_pick(mode)
+        .with_anonymous_client_pick_allow(&allow);
+    let scope = RunScope {
+        owner_app_code: Some(app.into()),
+        owner_client_code: Some("SYSTEM".into()),
+        functions: functions.iter().map(|f| f.to_string()).collect(),
+    };
+    as_caller(visitor(url, &[]), context::with_run(scope, svc.client_code(Some(cc), "leadzumptwo"))).await
+}
+
+/// PLAT-1561: enforce mode still lets the listed open functions (public sign in and intake pages
+/// that pass another client) name another tenant, and only them.
+#[tokio::test]
+async fn enforce_lets_only_the_listed_open_functions_name_another_tenant() {
+    let allow = ["leadzumptwo/LeadZumpV2.getBpConfiguration"];
+    let enforce = AnonymousMode::Enforce;
+    // The listed function, or a helper it calls.
+    assert_eq!(picked_in_function(enforce, &allow, "leadzumptwo", &["LeadZumpV2.getBpConfiguration"], "BP1", "FINSUB").await.unwrap(), "BP1");
+    assert_eq!(
+        picked_in_function(enforce, &allow, "leadzumptwo", &["LeadZumpV2.getBpConfiguration", "LeadZumpV2.helper"], "BP1", "FINSUB").await.unwrap(),
+        "BP1"
+    );
+    let refused = |r: CoreResult<String>| assert_eq!(r.unwrap_err().status(), StatusCode::FORBIDDEN);
+    // Another function of the same app.
+    refused(picked_in_function(enforce, &allow, "leadzumptwo", &["LeadZumpV2.other"], "BP1", "FINSUB").await);
+    // The same name in another app (a tenant's own function named like the open one).
+    refused(picked_in_function(enforce, &allow, "tenantapp", &["LeadZumpV2.getBpConfiguration"], "BP1", "FINSUB").await);
+    // Nothing listed: enforce refuses as before.
+    refused(picked_in_function(enforce, &[], "leadzumptwo", &["LeadZumpV2.getBpConfiguration"], "BP1", "FINSUB").await);
+    // An entry without its app is left out, not read as "any app".
+    refused(picked_in_function(enforce, &["LeadZumpV2.getBpConfiguration", "/x", "leadzumptwo/"], "leadzumptwo", &["LeadZumpV2.getBpConfiguration"], "BP1", "FINSUB").await);
+    // Outside any definition (a direct execute of a core Storage function): refused.
+    let base = security_stub(MANAGES, &["leadzumptwo"]).await;
+    let svc = policy(MemoryCatalog::with(vec![]), Arc::new(MemoryEngine::default()), &base, Arc::new(RecordingEvents::default()))
+        .with_anonymous_client_pick(enforce)
+        .with_anonymous_client_pick_allow(&allow.map(String::from));
+    refused(as_caller(visitor("FINSUB", &[]), svc.client_code(Some("BP1"), "leadzumptwo")).await);
+    // Report mode lets everything through, listed or not.
+    assert!(picked_in_function(AnonymousMode::Report, &allow, "leadzumptwo", &["LeadZumpV2.other"], "BP1", "FINSUB").await.is_ok());
+}
+
 #[tokio::test]
 async fn report_and_off_never_refuse() {
     assert_eq!(picked(AnonymousMode::Report, "BP1", visitor("FINSUB", &[])).await.unwrap(), "BP1");
