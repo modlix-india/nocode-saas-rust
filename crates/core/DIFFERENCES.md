@@ -343,7 +343,9 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   (`mq.uri`, or `mq.host` with the user and password), events and notifications are logged and
   dropped, and `CreateEvent` / `SendNotification` / storage writes answer as if the broker had
   them. Java always has a broker. The local runs and the parity runs use this, so nothing
-  reaches the local `events` / `notifications` exchanges.
+  reaches the local `events` / `notifications` exchanges. core-events and core-scheduler
+  (while `[core.scheduler] enabled`) refuse to start without a broker instead: a scheduler with
+  publishing off counted every tick and one-off as raised and dropped them (PLAT-686).
 - **D27 an empty answer inside a definition.** Where a Java function completes empty
   (`IsBeingManagedBy*` / `GetClient` with security answering nothing, `Chat` without a security
   context, a `GetClientUsersPage` page security does not answer), core-exec raises 404

@@ -344,6 +344,7 @@ pub async fn run_scheduler() -> Result<()> {
     let telemetry = platform::telemetry::init(NAME, &loaded.config.telemetry)?;
     loaded.log_source(NAME);
     let cfg = loaded.config;
+    scheduler_needs_broker(&cfg)?;
     overridable::pojo::set_java_zone_offset_seconds(cfg.core.zone_offset_seconds()?);
     let mongo = platform::db::mongo_database(&cfg.mongo).await?;
     let pool = platform::db::mysql_pool(&cfg.database).await?;
@@ -368,6 +369,20 @@ pub async fn run_scheduler() -> Result<()> {
     Service { name: NAME.to_string(), server: cfg.server.clone(), telemetry, health, registry, cors: false }
         .run(axum::Router::new())
         .await
+}
+
+/// core-scheduler with its sweeps on must have a broker, as core-events must (PLAT-686). With
+/// publishing off every tick and one-off would go to `integrations::Dropped`, be counted as
+/// raised and left RUNNING, and never reach core-events; refusing to start makes that loud.
+/// With `[core.scheduler] enabled = false` the instance raises nothing and may start without one.
+pub fn scheduler_needs_broker(cfg: &CoreConfig) -> Result<()> {
+    if cfg.core.scheduler.enabled && cfg.mq.amqp_uri().filter(|_| cfg.mq.enabled).is_none() {
+        anyhow::bail!(
+            "core-scheduler needs a broker while [core.scheduler] is enabled: set [mq] (or MODLIX__MQ__URI), \
+             or set [core.scheduler] enabled = false"
+        );
+    }
+    Ok(())
 }
 
 /// The EventScheduler core-scheduler runs: definitions read through `store`, raised events
@@ -463,4 +478,47 @@ pub async fn run_events() -> Result<()> {
     Service { name: NAME.to_string(), server: cfg.server.clone(), telemetry, health, registry: exec.registry, cors: false }
         .run(axum::Router::new())
         .await
+}
+
+#[cfg(test)]
+mod scheduler_broker_tests {
+    use super::*;
+
+    fn cfg(scheduler_on: bool, mq_on: bool, uri: Option<&str>) -> CoreConfig {
+        let mut cfg = CoreConfig::default();
+        cfg.core.scheduler.enabled = scheduler_on;
+        cfg.mq.enabled = mq_on;
+        cfg.mq.uri = uri.map(str::to_string);
+        cfg.mq.host = None;
+        cfg
+    }
+
+    #[test]
+    fn refuses_without_a_broker_while_the_scheduler_is_on() {
+        let err = scheduler_needs_broker(&cfg(true, true, None)).unwrap_err().to_string();
+        assert!(err.contains("core-scheduler needs a broker"), "{err}");
+    }
+
+    #[test]
+    fn refuses_with_publishing_off_while_the_scheduler_is_on() {
+        assert!(scheduler_needs_broker(&cfg(true, false, Some("amqp://mq:5672/%2F"))).is_err());
+    }
+
+    #[test]
+    fn a_blank_uri_is_no_broker() {
+        assert!(scheduler_needs_broker(&cfg(true, true, Some("  "))).is_err());
+    }
+
+    #[test]
+    fn starts_with_a_broker() {
+        assert!(scheduler_needs_broker(&cfg(true, true, Some("amqp://mq:5672/%2F"))).is_ok());
+        let mut by_host = cfg(true, true, None);
+        by_host.mq.host = Some("mq".into());
+        assert!(scheduler_needs_broker(&by_host).is_ok());
+    }
+
+    #[test]
+    fn starts_without_a_broker_when_the_scheduler_is_off() {
+        assert!(scheduler_needs_broker(&cfg(false, false, None)).is_ok());
+    }
 }
