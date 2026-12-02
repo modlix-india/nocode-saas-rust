@@ -77,6 +77,13 @@ pub trait Kind: DocType {
         None
     }
 
+    /// Rust only: decides the access check for an object of `client` in `app` (both given)
+    /// before the base check runs, as core's Configuration does for a company's override of an
+    /// app's value. `None` leaves it to the base check.
+    async fn access_for(&self, _cx: &Commons, _ca: &ContextAuthentication, _method: Method, _app: &str, _client: &str, _write: bool) -> AppResult<Option<bool>> {
+        Ok(None)
+    }
+
     /// The start of `create`: names, validation, defaults (Application's name rule, the
     /// filler's name, URIPath's generated name, Storage's uniqueName).
     async fn before_create(&self, _cx: &Commons, _ca: &ContextAuthentication, _entity: &mut JMap) -> AppResult<()> {

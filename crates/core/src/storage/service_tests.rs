@@ -262,20 +262,25 @@ async fn report_and_off_never_refuse() {
 }
 
 /// The dynamic run of 2026-11-28: a plain Logged_IN user of any client sent `appCode` of a
-/// SYSTEM app and `clientCode: SYSTEM` and read, changed and wiped SYSTEM's rows. Every data
-/// operation is refused now; the same user on its own client still works.
+/// SYSTEM app and `clientCode: SYSTEM` and read, changed and wiped SYSTEM's rows. Every write
+/// and every read of a gated storage is refused now; the same user on its own client still
+/// works. Reading a storage without a `readAuth` is open, as it is to a visitor (2026-12-01).
 #[tokio::test]
 async fn a_signed_in_user_cannot_reach_system_rows_by_the_header() {
     let open = st(json!({"name": "open", "appCode": "leadzumptwo", "clientCode": "SYSTEM"}));
-    let f = fixture(vec![open]).await;
+    let gated = st(json!({"name": "gated", "appCode": "leadzumptwo", "clientCode": "SYSTEM", "readAuth": "Authorities.Logged_IN"}));
+    let f = fixture(vec![open, gated]).await;
     f.engine.insert("open", "1", doc(json!({"v": "system row"})));
+    f.engine.insert("gated", "1", doc(json!({"v": "system row"})));
     for who in ["FIN", "BP1"] {
         as_caller(caller(who, true, &["Authorities.Logged_IN"], "otherapp"), async {
             let sys = Some("SYSTEM");
             let app = Some("leadzumptwo");
             let forbidden = |r: CoreResult<_>| assert_eq!(r.map(|_| ()).unwrap_err().status(), StatusCode::FORBIDDEN);
-            forbidden(f.svc.read(app, sys, "open", "1", None, None).await.map(|_| ()));
-            forbidden(f.svc.read_page(app, sys, "open", &Query::default()).await.map(|_| ()));
+            assert!(f.svc.read(app, sys, "open", "1", None, None).await.is_ok());
+            assert!(f.svc.read_page(app, sys, "open", &Query::default()).await.is_ok());
+            forbidden(f.svc.read(app, sys, "gated", "1", None, None).await.map(|_| ()));
+            forbidden(f.svc.read_page(app, sys, "gated", &Query::default()).await.map(|_| ()));
             forbidden(f.svc.update(app, sys, "open", DataObject::of(doc(json!({"_id": "1", "v": "x"}))), false, None, None).await.map(|_| ()));
             forbidden(f.svc.delete(app, sys, "open", "1", None).await.map(|_| ()));
             forbidden(f.svc.delete_by_filter(app, sys, "open", &Query::default(), None, None).await.map(|_| ()));
@@ -309,7 +314,10 @@ async fn app_level_rows_need_a_url_client_related_to_the_caller() {
             None,
         )
     };
-    let read = |ctx| as_caller(ctx, f.svc.read(None, None, "shared", "1", None, None));
+    f.catalog.storages.lock().push(st(json!({"name": "sharedGated", "appCode": "leadzumptwo", "clientCode": "SYSTEM",
+                                             "isAppLevel": true, "readAuth": "Authorities.Logged_IN"})));
+    f.engine.insert("sharedGated", "1", doc(json!({"v": "row"})));
+    let read = |ctx| as_caller(ctx, f.svc.read(None, None, "sharedGated", "1", None, None));
     // Its own host, or a client it manages.
     assert!(read(on("FIN", "FIN", "")).await.is_ok());
     assert!(read(on("FIN", "BP1", "")).await.is_ok());
@@ -318,10 +326,216 @@ async fn app_level_rows_need_a_url_client_related_to_the_caller() {
     // Above it: reading when its client may use the app; refused without app access.
     assert!(read(on("BP1", "FIN", "leadzumptwo")).await.is_ok());
     assert_eq!(read(on("NOACCESS", "SYSTEM", "otherapp")).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    // Without a readAuth the rows read as the site's visitors read them, whoever signed in
+    // (2026-12-01).
+    let open = |ctx| as_caller(ctx, f.svc.read(None, None, "shared", "1", None, None));
+    assert!(open(on("BP1", "FINSUB", "leadzumptwo")).await.is_ok());
+    assert!(open(on("NOACCESS", "SYSTEM", "otherapp")).await.is_ok());
+    let all = Query::default();
+    let open_page = |ctx| as_caller(ctx, f.svc.read_page(None, None, "shared", &all));
+    assert_eq!(open_page(on("NOACCESS", "SYSTEM", "otherapp")).await.unwrap().content.len(), 1);
+    // Writing sideways stays refused, gated or not.
+    let sideways_write = || f.svc.update(None, None, "shared", DataObject::of(doc(json!({"_id": "1", "v": "x"}))), false, None, None);
+    assert_eq!(as_caller(on("BP1", "FINSUB", "leadzumptwo"), sideways_write()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    let sideways_create = || f.svc.create(None, None, "shared", DataObject::of(doc(json!({"v": "x"}))), None, None);
+    assert_eq!(as_caller(on("NOACCESS", "SYSTEM", "otherapp"), sideways_create()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    let sideways_delete = || f.svc.delete(None, None, "shared", "1", None);
+    assert_eq!(as_caller(on("BP1", "FINSUB", "leadzumptwo"), sideways_delete()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+    assert_eq!(f.engine.count("shared"), 1);
     // Writing above it: only from inside a definition of the app.
     let write = || f.svc.update(None, None, "shared", DataObject::of(doc(json!({"_id": "1", "v": "x"}))), false, None, None);
     assert_eq!(as_caller(on("BP1", "FIN", "leadzumptwo"), write()).await.unwrap_err().status(), StatusCode::FORBIDDEN);
     assert!(as_caller(on("BP1", "FIN", "leadzumptwo"), in_definition("leadzumptwo", "SYSTEM", write())).await.is_ok());
+}
+
+/// A signed-in user of `client` on `url`'s site, holding Logged_IN, with a token for `verified`.
+fn signed_in_on(client: &str, url: &str, verified: &str) -> Arc<context::RequestContext> {
+    request(
+        auth(
+            json!({"user": {"id": 110, "clientId": 28, "stringAuthorities": ["Authorities.Logged_IN"]},
+                   "authenticated": true, "clientCode": client, "clientLevelType": "CLIENT", "verifiedAppCode": verified}),
+            Some(url),
+            Some("sitezump"),
+        ),
+        false,
+        None,
+    )
+}
+
+/// sitezump.ai's blog (prod, 2026-12-01): `blogs` and `blogCategories` live in SYSTEM, the
+/// site's client, with no readAuth (Logged_IN for writes). The home page's onload reads them
+/// from the browser with `clientCode: SYSTEM`. A visitor read them; a signed-in FIN user got
+/// FORBIDDEN_CLIENT_CODE from `client_reach` (FIN does not manage SYSTEM, and the call is not
+/// inside a stored definition). Now the read is open; writes and gated storages stay refused.
+fn blog_storages() -> Vec<Storage> {
+    let writes = |name: &str, extra: serde_json::Value| {
+        let mut v = json!({"name": name, "appCode": "sitezump", "clientCode": "SYSTEM",
+                           "createAuth": "Authorities.Logged_IN", "updateAuth": "Authorities.Logged_IN",
+                           "deleteAuth": "Authorities.Logged_IN"});
+        v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        st(v)
+    };
+    vec![
+        writes("blogs", json!({"relations": {"category": {"storageName": "blogCategories", "relationType": "TO_MANY"}},
+                               "privacyFields": {"fields": [{"field": "authorPhone", "mask": "full", "unmaskAuth": "Authorities.Logged_IN"}]}})),
+        writes("blogCategories", json!({})),
+        writes("drafts", json!({"readAuth": "Authorities.Logged_IN"})),
+        writes("withDrafts", json!({"relations": {"draft": {"storageName": "drafts", "relationType": "TO_ONE"}}})),
+    ]
+}
+
+async fn blog_fixture() -> Fixture {
+    let f = fixture(blog_storages()).await;
+    f.engine.insert("blogCategories", "c1", doc(json!({"name": "News"})));
+    f.engine.insert("blogs", "b1", doc(json!({"title": "Hello", "date": 1, "category": ["c1"], "authorPhone": "9999"})));
+    f.engine.insert("drafts", "d1", doc(json!({"title": "secret"})));
+    f.engine.insert("withDrafts", "w1", doc(json!({"draft": "d1"})));
+    f
+}
+
+fn forbidden_client(r: CoreResult<()>, client: &str) {
+    let e = r.unwrap_err();
+    assert_eq!((e.status(), e.text()), (StatusCode::FORBIDDEN, format!("{client} is not a client you can act for.")));
+}
+
+#[tokio::test]
+async fn a_signed_in_user_of_another_client_reads_the_sites_ungated_storage() {
+    let f = blog_fixture().await;
+    let app = Some("sitezump");
+    let sys = Some("SYSTEM");
+    as_caller(signed_in_on("FIN", "SYSTEM", "sitezump"), async {
+        // The page's ReadPage, eager into the categories (ungated too).
+        let q = Query { eager: Some(true), ..Query::default() };
+        let page = f.svc.read_page(app, sys, "blogs", &q).await.unwrap();
+        assert_eq!(page.content.len(), 1);
+        assert_eq!(page.content[0]["category"].as_array().unwrap()[0].as_object().unwrap()["name"], Value::from("News"));
+        // The privacy fields mask it as they mask a visitor: Logged_IN of FIN does not unmask
+        // SYSTEM's field.
+        assert_eq!(page.content[0]["authorPhone"], Value::from("****"));
+        let row = f.svc.read(app, sys, "blogs", "b1", Some(true), None).await.unwrap();
+        assert_eq!((row["title"].clone(), row["authorPhone"].clone()), (Value::from("Hello"), Value::from("****")));
+        let (_, rows) = f.svc.read_rows_for_download(app, sys, "blogs", &Query::default()).await.unwrap();
+        assert_eq!(rows[0]["authorPhone"], Value::from("****"));
+        assert!(f.svc.aggregate(app, sys, "blogs", &AggregateQuery::default()).await.is_ok());
+        assert!(f.svc.read_page_version(app, sys, "blogs", "b1", &Query::default(), Some(true)).await.is_ok());
+        assert_ne!(f.svc.read_version(app, sys, "blogs", "v1").await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert!(f.svc.storage_fields(app, sys, "blogs").await.is_ok());
+        // The url's own client named by its code, or a client above the url's: the same.
+        assert!(f.svc.read_page(app, sys, "blogCategories", &Query::default()).await.is_ok());
+
+        // A storage with a readAuth: refused as before, though the caller holds the authority.
+        forbidden_client(f.svc.read(app, sys, "drafts", "d1", None, None).await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.read_page(app, sys, "drafts", &Query::default()).await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.aggregate(app, sys, "drafts", &AggregateQuery::default()).await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.read_version(app, sys, "drafts", "v1").await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.read_page_version(app, sys, "drafts", "d1", &Query::default(), None).await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.read_rows_for_download(app, sys, "drafts", &Query::default()).await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.storage_fields(app, sys, "drafts").await.map(|_| ()), "SYSTEM");
+        // A storage that does not resolve: refused, not a 404.
+        forbidden_client(f.svc.read_page(app, sys, "nope", &Query::default()).await.map(|_| ()), "SYSTEM");
+        // An ungated storage whose relation is gated: read, but not expanded into the gated one
+        // (refused as a relation the caller may not read is).
+        assert!(f.svc.read(app, sys, "withDrafts", "w1", None, None).await.is_ok());
+        let e = f.svc.read(app, sys, "withDrafts", "w1", Some(true), None).await.unwrap_err();
+        assert_eq!((e.status(), e.text()), (StatusCode::FORBIDDEN, "Unable to read data from storage drafts".to_string()));
+        let eager = Query { eager: Some(true), ..Query::default() };
+        assert_eq!(f.svc.read_page(app, sys, "withDrafts", &eager).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        // Nor joined into it.
+        let joined = Query { joins: Some(vec![appdata::model::StorageJoin::new("draft")]), ..Query::default() };
+        forbidden_client(f.svc.read_page(app, sys, "withDrafts", &joined).await.map(|_| ()), "SYSTEM");
+        forbidden_client(f.svc.read_rows_for_download(app, sys, "withDrafts", &joined).await.map(|_| ()), "SYSTEM");
+        let agg = AggregateQuery { joins: Some(vec![appdata::model::StorageJoin::new("draft")]), ..AggregateQuery::default() };
+        forbidden_client(f.svc.aggregate(app, sys, "withDrafts", &agg).await.map(|_| ()), "SYSTEM");
+    })
+    .await;
+    // A visitor of the site reads the same, masked the same.
+    as_caller(visitor("SYSTEM", &[]), async {
+        let page = f.svc.read_page(app, sys, "blogs", &Query::default()).await.unwrap();
+        assert_eq!(page.content[0]["authorPhone"], Value::from("****"));
+    })
+    .await;
+    // SYSTEM's own user holding the unmask authority sees the real value.
+    as_caller(signed_in_on("SYSTEM", "SYSTEM", "sitezump"), async {
+        let page = f.svc.read_page(app, sys, "blogs", &Query::default()).await.unwrap();
+        assert_eq!(page.content[0]["authorPhone"], Value::from("9999"));
+        assert!(f.svc.read(app, sys, "drafts", "d1", None, None).await.is_ok());
+    })
+    .await;
+}
+
+/// Every write, builder operation and the batch entry points: refused for the client the
+/// caller only reads (its Logged_IN would pass the storages' write gates on its own client).
+#[tokio::test]
+async fn the_client_a_signed_in_user_only_reads_takes_no_writes() {
+    let f = blog_fixture().await;
+    let app = Some("sitezump");
+    let sys = Some("SYSTEM");
+    as_caller(signed_in_on("FIN", "SYSTEM", "sitezump"), async {
+        let refused = |r: CoreResult<()>| forbidden_client(r, "SYSTEM");
+        let one = || DataObject::of(doc(json!({"_id": "b1", "title": "x"})));
+        refused(f.svc.create(app, sys, "blogs", DataObject::of(doc(json!({"title": "x"}))), None, None).await.map(|_| ()));
+        refused(f.svc.create_many(app, sys, "blogs", vec![DataObject::of(doc(json!({"title": "x"})))], None, None).await.map(|_| ()));
+        refused(f.svc.update(app, sys, "blogs", one(), false, None, None).await.map(|_| ()));
+        refused(f.svc.update(app, sys, "blogs", one(), true, None, None).await.map(|_| ()));
+        refused(f.svc.update_many(app, sys, "blogs", vec![one()], false, None, None).await.map(|_| ()));
+        refused(f.svc.delete(app, sys, "blogs", "b1", None).await.map(|_| ()));
+        refused(f.svc.delete_by_filter(app, sys, "blogs", &Query::default(), Some(true), None).await.map(|_| ()));
+        refused(f.svc.clear_all_rows(app, sys, "blogs", None).await.map(|_| ()));
+        refused(f.svc.delete_storage(app, sys, "blogs").await.map(|_| ()));
+        refused(f.svc.template_storage("sitezump", "SYSTEM", "blogs").await.map(|_| ()));
+        refused(f.svc.upload_rows(app, sys, "blogs", |_| async { Ok(Some(vec![doc(json!({"title": "x"}))])) }.boxed(), "CSV").await.map(|_| ()));
+        refused(f.svc.copy_live_data_to_draft(app, sys, "blogs", Some(true)).await.map(|_| ()));
+        refused(f.svc.clear_draft_data(app, sys).await.map(|_| ()));
+        refused(f.svc.copy_app_to_draft(app, sys, IndexMap::new()).await.map(|_| ()));
+        refused(f.svc.migration_status(app, sys, "blogs").await.map(|_| ()));
+        refused(f.svc.drift(app, sys, "blogs").await.map(|_| ()));
+        refused(f.svc.repair_drift(app, sys, "blogs", true).await.map(|_| ()));
+        refused(f.svc.update_if(app, sys, "blogs", "b1", &doc(json!({"title": "Hello"})), doc(json!({"title": "x"})), true).await.map(|_| ()));
+        refused(f.svc.next_sequence(app, sys, "blogs", "k", 1).await.map(|_| ()));
+        let op = |op| vec![NamedOp { op, name: None }];
+        let create = op(BatchOp::Create { storage: "blogs".into(), data: doc(json!({"title": "x"})) });
+        refused(f.svc.batch(app, sys, create, OnConflict::Throw).await.map(|_| ()));
+        let delete = op(BatchOp::Delete { storage: "blogs".into(), id: "b1".into() });
+        refused(f.svc.batch(app, sys, delete, OnConflict::Report).await.map(|_| ()));
+        let update = op(BatchOp::Update { storage: "blogs".into(), id: "b1".into(), data: doc(json!({"title": "x"})), partial: true });
+        refused(f.svc.batch(app, sys, update, OnConflict::Throw).await.map(|_| ()));
+    })
+    .await;
+    assert_eq!(f.engine.count("blogs"), 1);
+    assert_eq!(f.engine.rows.lock()["blogs"]["b1"]["title"], Value::from("Hello"));
+    assert!(f.engine.updates.lock().is_empty());
+}
+
+/// The clients a signed-in caller may only read are the ones a visitor of the same site may
+/// name: the url's client, SYSTEM, or a client managing the url's. Any other is refused.
+#[tokio::test]
+async fn only_the_sites_clients_are_open_to_read() {
+    let open = st(json!({"name": "open", "appCode": "leadzumptwo", "clientCode": "SYSTEM"}));
+    let f = fixture(vec![open]).await;
+    f.engine.insert("open", "1", doc(json!({"v": 1})));
+    let all = Query::default();
+    let read = |ctx, cc: &'static str| as_caller(ctx, f.svc.read_page(Some("leadzumptwo"), Some(cc), "open", &all));
+    // BP1's user on FINSUB's site: FINSUB (the url's), FIN (manages FINSUB) and SYSTEM are open.
+    assert!(read(signed_in_on("BP1", "FINSUB", ""), "FINSUB").await.is_ok());
+    assert!(read(signed_in_on("BP1", "FINSUB", ""), "FIN").await.is_ok());
+    assert!(read(signed_in_on("BP1", "FINSUB", ""), "SYSTEM").await.is_ok());
+    // A third client unrelated to the site: refused, as is a client below the url's.
+    forbidden_client(read(signed_in_on("FINSUB", "FIN", ""), "BP1").await.map(|_| ()), "BP1");
+    forbidden_client(read(signed_in_on("BP1", "FIN", ""), "FINSUB").await.map(|_| ()), "FINSUB");
+    forbidden_client(read(signed_in_on("BP1", "FINSUB", ""), "GHOST").await.map(|_| ()), "GHOST");
+    // No url client: only SYSTEM.
+    let no_url = || {
+        request(
+            auth(json!({"user": {"id": 110, "stringAuthorities": ["Authorities.Logged_IN"]}, "authenticated": true, "clientCode": "BP1"}), None, None),
+            false,
+            None,
+        )
+    };
+    assert!(read(no_url(), "SYSTEM").await.is_ok());
+    forbidden_client(read(no_url(), "FINSUB").await.map(|_| ()), "FINSUB");
+    // The client resolution the other operations use refuses the read-only client.
+    let f2 = fixture(vec![]).await;
+    forbidden_client(as_caller(signed_in_on("FIN", "SYSTEM", ""), f2.svc.client_code(Some("SYSTEM"), "leadzumptwo")).await.map(|_| ()), "SYSTEM");
 }
 
 /// XCLIENT-AUDIT F5, F11: dropping a storage needs write access as well as deleteAuth; write
@@ -971,13 +1185,13 @@ async fn a_created_rows_object_ids_expand_by_the_ids_it_was_written_with() {
         let backend = Backend { engine: f.engine.clone(), conn: None };
         let filled = f
             .svc
-            .fill_created("app", "SYSTEM", &storage, row.clone(), &sent, &backend, Some(&["one".to_string(), "many".to_string()]))
+            .fill_created("app", "SYSTEM", Reach::Own, &storage, row.clone(), &sent, &backend, Some(&["one".to_string(), "many".to_string()]))
             .await
             .unwrap();
         assert_eq!(filled["one"].as_object().unwrap()["n"], Value::Int(1));
         assert_eq!(filled["many"].as_array().unwrap().len(), 1);
         // Not asked for: the bean stays.
-        let kept = f.svc.fill_created("app", "SYSTEM", &storage, row, &sent, &backend, None).await.unwrap();
+        let kept = f.svc.fill_created("app", "SYSTEM", Reach::Own, &storage, row, &sent, &backend, None).await.unwrap();
         assert_eq!(kept["one"], Value::from_json(&bean));
     })
     .await;
