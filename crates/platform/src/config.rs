@@ -71,6 +71,9 @@ where
         fig = fig.merge(Serialized::defaults(doc));
     }
     fig = fig.merge(Env::prefixed("MODLIX__").split("__").lowercase(true));
+    // The token this unit presents on other units' `/internal` routes, from the same layers
+    // core reads its `[internal]` section from (PLAT-606).
+    crate::service_token::set(fig.extract_inner::<String>(crate::service_token::CONFIG_KEY).ok());
     fig.extract::<T>()
         .with_context(|| format!("configuration of {service} is invalid"))
 }
@@ -522,6 +525,24 @@ mod tests {
             assert_eq!(c.database.password, "s3cret");
             assert_eq!(c.database.port, 3306);
             assert_eq!(c.security.upstream.entries(), vec!["http://a:1", "http://b:2"]);
+            Ok(())
+        });
+    }
+
+    /// PLAT-606: every unit picks up the `[internal] service_token` core checks, from the same
+    /// layers, whether or not its own config struct has the section.
+    #[test]
+    fn the_service_token_comes_from_the_same_layers() {
+        figment::Jail::expect_with(|jail| {
+            let _: Sample = load("none-here").map_err(|e| e.to_string())?;
+            assert!(crate::service_token::token().is_none(), "not configured: none sent");
+            jail.create_dir("config")?;
+            jail.create_file("config/tok.toml", "[internal]\nservice_token = \"from-file\"\n")?;
+            let _: Sample = load("tok").map_err(|e| e.to_string())?;
+            assert_eq!(crate::service_token::token().as_deref(), Some("from-file"));
+            jail.set_env("MODLIX__INTERNAL__SERVICE_TOKEN", "from-env");
+            let _: Sample = load("tok").map_err(|e| e.to_string())?;
+            assert_eq!(crate::service_token::token().as_deref(), Some("from-env"), "the environment wins");
             Ok(())
         });
     }
