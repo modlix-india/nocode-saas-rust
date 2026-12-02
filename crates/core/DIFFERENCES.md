@@ -191,7 +191,8 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   only automations the client owns start on its events (an inherited one, such as the app
   owner's that is not a template, never does); an event a user raised for another client
   (`CreateEvent` allows any `clientCode`) reaches the client's automations only when the user's
-  own client or signed-in site is that client, or the user is SYSTEM; `_AUTOMATION_WAKE` is
+  own client or signed-in site is that client, or the user is SYSTEM (since PLAT-556 `CreateEvent`
+  itself refuses a client the acting client may not act for); `_AUTOMATION_WAKE` is
   taken only from the scheduler (no user on it) and only for a run of the same app, client and
   surface. The run routes show and stop only the caller's own runs (SYSTEM may name a client).
 - **`core:sendNotification`** (built-in): one of the app's notifications (the catalog offers
@@ -216,6 +217,25 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   `dataObject._id` for a storage event), so an automation made by the AI assistant or saved
   before the page filled the path in still records its runs on the deal. The automation's own
   path wins when set; `oncePerSubject` counts by the subject found either way.
+
+## `CoreServices.Event.CreateEvent`: only for clients the caller may act for (2026-12-02, PLAT-556)
+
+Java checked only that a caller existed and that the app/client had the EventDefinition, then
+published the event; core-events then ran that client's EventAction (mail through the client's
+connection, its server functions, with the data the caller chose) under the raiser's
+authentication. So a server function any tenant wrote could raise any app's event for any client.
+
+- **The app and client** now pass the connection functions' acting-client rule (XCLIENT-AUDIT
+  F1): the client owning the running definition's copy (else the token's client) must be the
+  named client, manage it, or be SYSTEM, and the app must be the definition's own app or one
+  that client may read. Otherwise 403 `CORE.EVENT_CLIENT_FORBIDDEN` ("... may not raise events
+  for client X in app Y: ..."), nothing published. An app's functions owned by SYSTEM still raise
+  for any tenant (leadzumptwo's `autoDealEvent` / `waReceive`, adzumptwo's `synRaise`, cxzump's
+  `cxAutoRaise`, all the local callers there are); a partner's function still raises for the
+  clients it manages; a client's function never raises for its manager or a sibling.
+- **A blank `appCode` / `clientCode`** is the caller's app / client in the event published too.
+  Java looked the definition up with them but published them blank, so core-events found no
+  EventAction for the event.
 
 ## D: this unit
 
@@ -655,8 +675,9 @@ parity tools do not cover them and the unit tests run every job against fake ser
 - **P2 the guard.** Each runs only when `context::event_action()` is set (only core-events sets
   it, around one EventAction's tasks), that action is app `platform` and client `SYSTEM`
   (compared exactly), the caller is the event runner (`Authorities._Event_Runner`: the event was
-  raised without a caller, by the scheduler; `CoreServices.Event.CreateEvent` lets any server
-  function raise any app's event for any client, carrying the raiser's authentication), and no
+  raised without a caller, by the scheduler; `CoreServices.Event.CreateEvent` lets a server
+  function raise an app's event for a client it may act for (any, when SYSTEM owns the function),
+  carrying the raiser's authentication), and no
   definition owned by another app is running (`context::owner_app_code()` is none or
   `platform`). Otherwise 403 "CoreServices.Platform.<name> runs only as a task of the platform
   app's events", before the arguments are read and with no call made: the execute route (signed
