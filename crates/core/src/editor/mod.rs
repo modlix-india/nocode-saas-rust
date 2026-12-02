@@ -2,7 +2,7 @@
 //! not core-exec's (function execution, the repositories, the data and connection routes),
 //! core-scheduler's or core-events': CRUD, drafts, fork and publish of functions, schemas,
 //! storages, connections, templates, notifications, event definitions and actions,
-//! workflows, actions and fillers, their version history, publish-all, transport, an app's
+//! workflows, actions, automations, configurations and fillers, their version history, publish-all, transport, an app's
 //! wipe, and the controllers' own routes (schedules, template previews, the index, the
 //! caches, billing). The write path is the `overridable` crate's; this module plugs in the
 //! core document kinds.
@@ -11,6 +11,7 @@ pub mod beans;
 pub mod billing;
 pub mod cache;
 pub mod caller;
+pub mod configuration;
 pub mod docs;
 pub mod index;
 pub mod kinds;
@@ -101,8 +102,9 @@ pub fn state(store: Store, cache: CacheService, callers: Arc<dyn CallerSource>, 
     let workflows = svc(CoreObject::Workflow);
     let actions = svc(CoreObject::Action);
     let automations = svc(CoreObject::Automation);
+    let configurations = svc(CoreObject::Configuration);
     let fillers = OverridableService::new(core_filler(&cache), cx.clone());
-    let transport_list = CoreEditor::transport_services(&schemas, &storages, &functions, &templates, &event_definitions, &event_actions, &automations, &fillers);
+    let transport_list = CoreEditor::transport_services(&schemas, &configurations, &storages, &functions, &templates, &event_definitions, &event_actions, &automations, &fillers);
     let transports = Arc::new(TransportService::new(cx.clone(), transport_list, "core", "cmodl"));
     let schedules = (parts.schedules)(event_definitions.clone(), cx.clone());
     Arc::new(CoreEditor {
@@ -119,6 +121,7 @@ pub fn state(store: Store, cache: CacheService, callers: Arc<dyn CallerSource>, 
         workflows,
         actions,
         automations,
+        configurations,
         fillers,
         transports,
         storage: ops,

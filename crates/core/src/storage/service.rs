@@ -201,6 +201,11 @@ pub(crate) enum Reach {
     Upward,
     /// A caller who is not signed in.
     Anonymous,
+    /// A signed-in caller naming a client it may not act for, but one a visitor of the same
+    /// site may name (the url's client, or a client that manages it, SYSTEM among them): only
+    /// reads of storages without a `readAuth` (Kiran, 2026-12-01: the blog of sitezump.ai read
+    /// by a signed-in FIN user). [`AppDataService::target`] refuses it for everything else.
+    OpenRead,
 }
 
 impl Reach {
@@ -209,6 +214,39 @@ impl Reach {
     fn at_or_below(self) -> bool {
         matches!(self, Reach::Own | Reach::Managed)
     }
+}
+
+/// A storage without a read gate: `readAuth` absent or blank.
+fn ungated_read(s: &Storage) -> bool {
+    s.read_auth.as_deref().is_none_or(|a| a.trim().is_empty())
+}
+
+/// An [`Reach::OpenRead`] read of `s`, which only an ungated storage allows. A gated one is
+/// refused as the client was before (the caller's own authorities never open another client's
+/// gated storage).
+fn open_read_allows(reach: Reach, client: &str, s: &Storage) -> CoreResult<()> {
+    if reach == Reach::OpenRead && !ungated_read(s) {
+        return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, client));
+    }
+    Ok(())
+}
+
+/// The storage a read names, reached as `reach`: for [`Reach::OpenRead`] it must resolve and
+/// be ungated (refused as the client was before otherwise).
+fn open_read_target(reach: Reach, client: &str, s: Option<&Storage>) -> CoreResult<()> {
+    match s {
+        Some(s) => open_read_allows(reach, client, s),
+        None if reach == Reach::OpenRead => Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, client)),
+        None => Ok(()),
+    }
+}
+
+/// Anything but a read: an [`Reach::OpenRead`] client is refused as it was before.
+fn refuse_open_read(client: &str, reach: Reach) -> CoreResult<()> {
+    if reach == Reach::OpenRead {
+        return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, client));
+    }
+    Ok(())
 }
 
 /// What a step inside `genericOperation` can end with besides a value: Java's empty Mono,
@@ -419,18 +457,25 @@ impl AppDataService {
         self
     }
 
-    /// The privacy fields' view of an operation of `app` for `client`.
-    fn masker<'a>(&'a self, app: &'a str, client: &'a str) -> super::privacy::Masker<'a> {
-        super::privacy::Masker { runner: self.runner.get().map(|r| r.as_ref()), answers: &self.unmask_answers, app, client }
+    /// The privacy fields' view of an operation of `app` for `client`, reached as `reach`: an
+    /// [`Reach::OpenRead`] caller is masked as a visitor is.
+    fn masker<'a>(&'a self, app: &'a str, client: &'a str, reach: Reach) -> super::privacy::Masker<'a> {
+        super::privacy::Masker {
+            runner: self.runner.get().map(|r| r.as_ref()),
+            answers: &self.unmask_answers,
+            app,
+            client,
+            as_visitor: reach == Reach::OpenRead,
+        }
     }
 
     /// One row as the caller may see it ([`super::privacy`]).
-    async fn mask_one(&self, app: &str, client: &str, storage: &Storage, row: Document) -> Document {
+    async fn mask_one(&self, app: &str, client: &str, reach: Reach, storage: &Storage, row: Document) -> Document {
         if storage.privacy().is_none() {
             return row;
         }
         let mut rows = [row];
-        self.masker(app, client).mask_rows(storage, &mut rows, super::privacy::RowView::Plain).await;
+        self.masker(app, client, reach).mask_rows(storage, &mut rows, super::privacy::RowView::Plain).await;
         let [row] = rows;
         row
     }
@@ -486,9 +531,12 @@ impl AppDataService {
             .unwrap_or_default()
     }
 
-    /// `clientCode(clientCode)` for `app`: the client whose rows an operation touches.
+    /// `clientCode(clientCode)` for `app`: the client whose rows an operation touches. A
+    /// [`Reach::OpenRead`] client is refused: only the read entry points take it.
     async fn client_code(&self, client_code: Option<&str>, app: &str) -> CoreResult<String> {
-        Ok(self.client_reach(client_code, app).await?.0)
+        let (client, reach) = self.client_reach(client_code, app).await?;
+        refuse_open_read(&client, reach)?;
+        Ok(client)
     }
 
     /// The client an operation of `app` acts on, and how the caller reaches it
@@ -501,7 +549,9 @@ impl AppDataService {
     ///   partner, SYSTEM) only from inside a stored definition of `app`, whose own logic
     ///   decides (a customer's page reading its business's rows through the app's server
     ///   functions). A data route or a direct `CoreServices.Storage.*` execution naming a client
-    ///   above the caller, or any sideways client, is refused.
+    ///   above the caller, or any sideways client, is refused, but for the clients a visitor of
+    ///   the same site may name ([`Self::open_read`]), which are [`Reach::OpenRead`]: reads of
+    ///   their ungated storages only (2026-12-01).
     async fn client_reach(&self, client_code: Option<&str>, app: &str) -> CoreResult<(String, Reach)> {
         let ca = context::authentication();
         let blank = client_code.is_none_or(|c| c.trim().is_empty());
@@ -525,10 +575,24 @@ impl AppDataService {
             if self.may_use_app(&ca, app).await? {
                 return Ok((cc.to_string(), Reach::Managed));
             }
-            return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc));
+            return self.open_read(&ca, cc).await;
         }
         if context::in_definition_of(app) && self.manages(cc, own).await? {
             return Ok((cc.to_string(), Reach::Upward));
+        }
+        self.open_read(&ca, cc).await
+    }
+
+    /// A signed-in caller naming `cc`, a client it may not act for: [`Reach::OpenRead`] when a
+    /// visitor of the same site could name it (the url's client, SYSTEM, or a client that
+    /// manages the url's client; see [`Self::anonymous_client_pick`] in enforce mode), else
+    /// FORBIDDEN_CLIENT_CODE. A failed manages answer is a "no".
+    async fn open_read(&self, ca: &crate::auth::Authentication, cc: &str) -> CoreResult<(String, Reach)> {
+        let url = ca.url_client_code().unwrap_or_default();
+        let visitor_may = cc == "SYSTEM"
+            || (!url.trim().is_empty() && (cc == url || matches!(self.manages(cc, url).await, Ok(true))));
+        if visitor_may {
+            return Ok((cc.to_string(), Reach::OpenRead));
         }
         Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc))
     }
@@ -611,9 +675,10 @@ impl AppDataService {
     /// header), so a signed-in caller must be related to that client (XCLIENT-AUDIT F4): its
     /// own, or one it manages; a client above it (the business hosting the site, SYSTEM) for
     /// reading when its own client may use the app, and for anything from inside a stored
-    /// definition of the app. A sideways url client is refused.
+    /// definition of the app. A sideways url client is refused. Reading a storage without a
+    /// `readAuth` is open to every signed-in caller, as it is to the site's visitors (2026-12-01).
     async fn app_level_tenant_check(&self, s: &Storage, gate: Gate) -> CoreResult<()> {
-        if !s.app_level() {
+        if !s.app_level() || (gate == Gate::Read && ungated_read(s)) {
             return Ok(());
         }
         let ca = context::authentication();
@@ -669,13 +734,50 @@ impl AppDataService {
         self.resolve_storage(name, app, client, false).await
     }
 
-    /// The four steps every entry point starts with.
+    /// The four steps every entry point starts with. A [`Reach::OpenRead`] client is refused
+    /// here, before anything else: only [`Self::read_target`] takes it.
     async fn target(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str) -> CoreResult<Target> {
+        self.target_of(app_code, client_code, storage_name, false).await
+    }
+
+    /// [`Self::target`] for a read: a [`Reach::OpenRead`] client is taken when the storage has
+    /// no `readAuth` (a gated one, or none at all, is refused as the client was before).
+    async fn read_target(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str) -> CoreResult<Target> {
+        let t = self.target_of(app_code, client_code, storage_name, true).await?;
+        open_read_target(t.reach, &t.client, t.storage.as_ref())?;
+        Ok(t)
+    }
+
+    async fn target_of(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, read: bool)
+        -> CoreResult<Target> {
         let app = Self::app_code(app_code);
         let (client, reach) = self.client_reach(client_code, &app).await?;
+        if !read {
+            refuse_open_read(&client, reach)?;
+        }
         let backend = self.backend(&app, &client).await?;
         let storage = self.storage_with_kirun_validation(storage_name, &app, &client).await?;
         Ok(Target { app, client, reach, backend, storage })
+    }
+
+    /// An [`Reach::OpenRead`] read's joins and sub queries: each storage they read must be
+    /// ungated too (the engine would gate them on the caller's own authorities). One that does
+    /// not resolve is left to the engine.
+    async fn open_read_attached(
+        &self,
+        t: &Target,
+        joins: Option<&Vec<appdata::model::StorageJoin>>,
+        subs: Option<&Vec<appdata::model::StorageSubQuery>>,
+    ) -> CoreResult<()> {
+        if t.reach != Reach::OpenRead {
+            return Ok(());
+        }
+        let Some(base) = t.storage.as_ref() else { return Ok(()) };
+        let (joins, subs) = self.attached_storages(&t.app, &t.client, base, joins, subs).await;
+        for (_, s) in joins.iter().chain(&subs) {
+            open_read_allows(t.reach, &t.client, s)?;
+        }
+        Ok(())
     }
 
     /// `genericOperation`: 404 without a storage, the gate's FORBIDDEN without the authority,
@@ -775,9 +877,9 @@ impl AppDataService {
                 })
                 .await?;
             let storage = t.storage.as_ref().expect("gated");
-            let created = self.mask_one(&t.app, &t.client, storage, created).await;
+            let created = self.mask_one(&t.app, &t.client, t.reach, storage, created).await;
             let fields = resolve_eager_fields(storage, eager, eager_fields.as_deref());
-            self.fill_created(&t.app, &t.client, storage, created, &sent, &t.backend, fields.as_deref()).await
+            self.fill_created(&t.app, &t.client, t.reach, storage, created, &sent, &t.backend, fields.as_deref()).await
         }
         .boxed()
     }
@@ -804,8 +906,8 @@ impl AppDataService {
                     arr.insert("dataArr".into(), Value::Array(vec![Value::Object(created)]));
                     created = self.generate_event(&t.app, &t.client, s, "Create", arr, None).await?;
                 }
-                let created = self.mask_one(&t.app, &t.client, s, created).await;
-                out.push(self.fill_created(&t.app, &t.client, s, created, &sent, &t.backend, fields.as_deref()).await?);
+                let created = self.mask_one(&t.app, &t.client, t.reach, s, created).await;
+                out.push(self.fill_created(&t.app, &t.client, t.reach, s, created, &sent, &t.backend, fields.as_deref()).await?);
             }
             Ok(out)
         })
@@ -1012,9 +1114,9 @@ impl AppDataService {
             })
             .await?;
         let storage = t.storage.as_ref().expect("gated");
-        let updated = self.mask_one(&t.app, &t.client, storage, updated).await;
+        let updated = self.mask_one(&t.app, &t.client, t.reach, storage, updated).await;
         let fields = resolve_eager_fields(storage, eager, eager_fields.as_deref());
-        self.fill_one(&t.app, &t.client, storage, updated, &t.backend, fields.as_deref()).await
+        self.fill_one(&t.app, &t.client, t.reach, storage, updated, &t.backend, fields.as_deref()).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1037,8 +1139,8 @@ impl AppDataService {
                 let data = self.process_relations_for_update(&t.app, &t.client, &t.backend, s, data, override_).await?;
                 let (updated, existing) = self.update_with_triggers(&t.app, &t.client, &t.backend, s, data, override_).await?;
                 let updated = self.generate_event(&t.app, &t.client, s, "Update", updated, existing).await?;
-                let updated = self.mask_one(&t.app, &t.client, s, updated).await;
-                out.push(self.fill_one(&t.app, &t.client, s, updated, &t.backend, fields.as_deref()).await?);
+                let updated = self.mask_one(&t.app, &t.client, t.reach, s, updated).await;
+                out.push(self.fill_one(&t.app, &t.client, t.reach, s, updated, &t.backend, fields.as_deref()).await?);
             }
             Ok(out)
         })
@@ -1192,16 +1294,16 @@ impl AppDataService {
         mask: bool,
     ) -> BoxFuture<'a, CoreResult<Document>> {
         async move {
-            let t = self.target(app_code, client_code, storage_name).await?;
+            let t = self.read_target(app_code, client_code, storage_name).await?;
             let row = self
                 .generic(t.storage.as_ref(), Gate::Read, |s| async {
                     Ok(t.backend.engine.read(&ctx(), &t.client, t.backend.conn(), s, id).await?)
                 })
                 .await?;
             let storage = t.storage.as_ref().expect("gated");
-            let row = if mask { self.mask_one(&t.app, &t.client, storage, row).await } else { row };
+            let row = if mask { self.mask_one(&t.app, &t.client, t.reach, storage, row).await } else { row };
             let fields = resolve_eager_fields(storage, eager, eager_fields.as_deref());
-            self.fill_one(&t.app, &t.client, storage, row, &t.backend, fields.as_deref()).await
+            self.fill_one(&t.app, &t.client, t.reach, storage, row, &t.backend, fields.as_deref()).await
         }
         .boxed()
     }
@@ -1209,7 +1311,8 @@ impl AppDataService {
     pub async fn read_page(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, query: &Query)
         -> CoreResult<Page<Document>> {
         tracing::info!(app_code, client_code, storage_name, "readPage");
-        let t = self.target(app_code, client_code, storage_name).await?;
+        let t = self.read_target(app_code, client_code, storage_name).await?;
+        self.open_read_attached(&t, query.joins.as_ref(), query.sub_queries.as_ref()).await?;
         let page = self
             .generic(t.storage.as_ref(), Gate::Read, |s| async {
                 Ok(t.backend.engine.read_page(&ctx(), &t.client, t.backend.conn(), s, query).await?)
@@ -1217,21 +1320,22 @@ impl AppDataService {
             .await?;
         let storage = t.storage.as_ref().expect("gated");
         let mut page = page;
-        self.masker(&t.app, &t.client).mask_rows(storage, &mut page.content, super::privacy::RowView::Plain).await;
+        self.masker(&t.app, &t.client, t.reach).mask_rows(storage, &mut page.content, super::privacy::RowView::Plain).await;
         if !storage.has_relations() {
             return Ok(page);
         }
         let fields = resolve_eager_fields(storage, query.eager, query.eager_fields.as_deref());
         let tree = EagerTree::of(fields.as_deref());
         let mut rows = page.content;
-        self.fill_related(&t.app, &t.client, storage, &mut rows, &t.backend, &tree, 0).await?;
+        self.fill_related(&t.app, &t.client, t.reach, storage, &mut rows, &t.backend, &tree, 0).await?;
         let total = page.total;
         Ok(Page::of(rows, page.pageable, || total))
     }
 
     pub async fn aggregate(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, query: &AggregateQuery)
         -> CoreResult<Page<Document>> {
-        let t = self.target(app_code, client_code, storage_name).await?;
+        let t = self.read_target(app_code, client_code, storage_name).await?;
+        self.open_read_attached(&t, query.joins.as_ref(), query.sub_queries.as_ref()).await?;
         let mut page = self
             .generic(t.storage.as_ref(), Gate::Read, |s| async {
                 Ok(t.backend.engine.aggregate(&ctx(), &t.client, t.backend.conn(), s, query).await?)
@@ -1240,7 +1344,7 @@ impl AppDataService {
         let storage = t.storage.as_ref().expect("gated");
         let (joins, subs) = self.aggregate_storages(&t.app, &t.client, storage, query).await;
         if storage.privacy().is_some() || joins.iter().chain(&subs).any(|(_, s)| s.privacy().is_some()) {
-            self.masker(&t.app, &t.client).mask_aggregate(storage, &joins, &subs, query, &mut page.content);
+            self.masker(&t.app, &t.client, t.reach).mask_aggregate(storage, &joins, &subs, query, &mut page.content);
         }
         Ok(page)
     }
@@ -1249,8 +1353,20 @@ impl AppDataService {
     /// alias, for their privacy fields. One that does not resolve is left out.
     async fn aggregate_storages(&self, app: &str, client: &str, base: &Storage, query: &AggregateQuery)
         -> (Vec<(String, Storage)>, Vec<(String, Storage)>) {
+        self.attached_storages(app, client, base, query.joins.as_ref(), query.sub_queries.as_ref()).await
+    }
+
+    /// [`Self::aggregate_storages`] for any query's joins and sub queries.
+    async fn attached_storages(
+        &self,
+        app: &str,
+        client: &str,
+        base: &Storage,
+        join_list: Option<&Vec<appdata::model::StorageJoin>>,
+        sub_list: Option<&Vec<appdata::model::StorageSubQuery>>,
+    ) -> (Vec<(String, Storage)>, Vec<(String, Storage)>) {
         let mut joins = Vec::new();
-        for j in query.joins.iter().flatten() {
+        for j in join_list.into_iter().flatten() {
             let (Some(alias), Some(rel)) = (j.resolved_alias(), j.relation.as_deref()) else { continue };
             let Some(target) = base.relation(rel).and_then(|r| r.storage_name.clone()) else { continue };
             if let Ok(Some(s)) = self.defs.storage(&target, app, client).await {
@@ -1258,7 +1374,7 @@ impl AppDataService {
             }
         }
         let mut subs = Vec::new();
-        for sq in query.sub_queries.iter().flatten() {
+        for sq in sub_list.into_iter().flatten() {
             let (Some(alias), Some(name)) = (sq.resolved_alias(), sq.storage.as_deref()) else { continue };
             if let Ok(Some(s)) = self.defs.storage(name, app, client).await {
                 subs.push((alias, s));
@@ -1269,14 +1385,14 @@ impl AppDataService {
 
     pub async fn read_version(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, version_id: &str)
         -> CoreResult<Document> {
-        let t = self.target(app_code, client_code, storage_name).await?;
+        let t = self.read_target(app_code, client_code, storage_name).await?;
         let row = self
             .generic(t.storage.as_ref(), Gate::Read, |s| async {
                 Ok(t.backend.engine.read_version(&ctx(), &t.client, t.backend.conn(), s, version_id).await?)
             })
             .await?;
         let mut rows = [row];
-        self.masker(&t.app, &t.client).mask_rows(t.storage.as_ref().expect("gated"), &mut rows, super::privacy::RowView::Version).await;
+        self.masker(&t.app, &t.client, t.reach).mask_rows(t.storage.as_ref().expect("gated"), &mut rows, super::privacy::RowView::Version).await;
         let [row] = rows;
         Ok(row)
     }
@@ -1290,7 +1406,8 @@ impl AppDataService {
         query: &Query,
         include_object: Option<bool>,
     ) -> CoreResult<Page<Document>> {
-        let t = self.target(app_code, client_code, storage_name).await?;
+        let t = self.read_target(app_code, client_code, storage_name).await?;
+        self.open_read_attached(&t, query.joins.as_ref(), query.sub_queries.as_ref()).await?;
         let mut page = self
             .generic(t.storage.as_ref(), Gate::Read, |s| async {
                 Ok(t
@@ -1301,21 +1418,23 @@ impl AppDataService {
             })
             .await?;
         let storage = t.storage.as_ref().expect("gated");
-        self.masker(&t.app, &t.client).mask_rows(storage, &mut page.content, super::privacy::RowView::Version).await;
+        self.masker(&t.app, &t.client, t.reach).mask_rows(storage, &mut page.content, super::privacy::RowView::Version).await;
         Ok(page)
     }
 
     /// `readPageAsFlux` for a download.
     pub async fn read_rows_for_download(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str, query: &Query)
         -> CoreResult<(Storage, Vec<Document>)> {
-        let t = self.target(app_code, client_code, storage_name).await?;
+        let t = self.read_target(app_code, client_code, storage_name).await?;
+        self.open_read_attached(&t, query.joins.as_ref(), query.sub_queries.as_ref()).await?;
         let mut rows = self
             .generic(t.storage.as_ref(), Gate::Read, |s| async {
                 Ok(t.backend.engine.read_page_rows(&ctx(), &t.client, t.backend.conn(), s, query).await?)
             })
             .await?;
+        let reach = t.reach;
         let storage = t.storage.expect("gated");
-        self.masker(&t.app, &t.client).mask_rows(&storage, &mut rows, super::privacy::RowView::Plain).await;
+        self.masker(&t.app, &t.client, reach).mask_rows(&storage, &mut rows, super::privacy::RowView::Plain).await;
         Ok((storage, rows))
     }
 
@@ -1332,8 +1451,9 @@ impl AppDataService {
     pub async fn storage_fields(&self, app_code: Option<&str>, client_code: Option<&str>, storage_name: &str)
         -> CoreResult<serde_json::Map<String, serde_json::Value>> {
         let app = Self::app_code(app_code);
-        let client = self.client_code(client_code, &app).await?;
+        let (client, reach) = self.client_reach(client_code, &app).await?;
         let storage = self.storage_with_kirun_validation(storage_name, &app, &client).await?;
+        open_read_target(reach, &client, storage.as_ref())?;
         let s = self.generic(storage.as_ref(), Gate::Read, |s| async move { Ok(s.clone()) }).await?;
         let raw = s
             .schema
@@ -1361,6 +1481,7 @@ impl AppDataService {
         &self,
         app: &str,
         client: &str,
+        reach: Reach,
         storage: &Storage,
         mut row: Document,
         sent: &Document,
@@ -1379,7 +1500,7 @@ impl AppDataService {
                 row.insert(key, given.clone());
             }
         }
-        let mut filled = self.fill_one(app, client, storage, row, backend, fields).await?;
+        let mut filled = self.fill_one(app, client, reach, storage, row, backend, fields).await?;
         for (key, stored, given) in kept {
             if filled.get(&key) == Some(&given) {
                 filled.insert(key, stored);
@@ -1388,21 +1509,33 @@ impl AppDataService {
         Ok(filled)
     }
 
-    async fn fill_one(&self, app: &str, client: &str, storage: &Storage, row: Document, backend: &Backend, fields: Option<&[String]>)
-        -> CoreResult<Document> {
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_one(
+        &self,
+        app: &str,
+        client: &str,
+        reach: Reach,
+        storage: &Storage,
+        row: Document,
+        backend: &Backend,
+        fields: Option<&[String]>,
+    ) -> CoreResult<Document> {
         let tree = EagerTree::of(fields);
         let mut rows = vec![row];
-        self.fill_related(app, client, storage, &mut rows, backend, &tree, 0).await?;
+        self.fill_related(app, client, reach, storage, &mut rows, backend, &tree, 0).await?;
         Ok(rows.pop().unwrap_or_default())
     }
 
     /// `fillRelatedObjects`: per relation, one read of every object the rows reference, the
-    /// target storage gated on its own readAuth; then the next level over the objects fetched.
+    /// target storage gated on its own readAuth (for an [`Reach::OpenRead`] read: refused when
+    /// it has one, as a relation the caller may not read is); then the next level over the
+    /// objects fetched.
     #[allow(clippy::too_many_arguments)]
     fn fill_related<'a>(
         &'a self,
         app: &'a str,
         client: &'a str,
+        reach: Reach,
         storage: &'a Storage,
         rows: &'a mut Vec<Document>,
         backend: &'a Backend,
@@ -1416,14 +1549,14 @@ impl AppDataService {
             let relations = storage.relations.as_ref().expect("has relations");
             let fields: Vec<String> = tree.0.keys().filter(|f| relations.contains_key(*f)).cloned().collect();
             for field in fields {
-                let Some(mut fetched) = self.related_objects_for(app, client, storage, rows, backend, &field).await? else {
+                let Some(mut fetched) = self.related_objects_for(app, client, reach, storage, rows, backend, &field).await? else {
                     continue;
                 };
                 let nested = &tree.0[&field];
                 if !nested.is_empty() && !fetched.by_id.is_empty() {
                     if let Some(target) = fetched.target.clone() {
                         let mut objects: Vec<Document> = fetched.by_id.values().cloned().collect();
-                        self.fill_related(app, client, &target, &mut objects, backend, nested, depth + 1).await?;
+                        self.fill_related(app, client, reach, &target, &mut objects, backend, nested, depth + 1).await?;
                         for (slot, filled) in fetched.by_id.values_mut().zip(objects) {
                             *slot = filled;
                         }
@@ -1438,8 +1571,17 @@ impl AppDataService {
 
     /// `relatedObjectsFor`: `None` when the target storage is skipped (an `onlyThruKIRun`
     /// one, or one that does not resolve, with ids to fetch).
-    async fn related_objects_for(&self, app: &str, client: &str, storage: &Storage, rows: &[Document], backend: &Backend, field: &str)
-        -> CoreResult<Option<RelatedFetch>> {
+    #[allow(clippy::too_many_arguments)]
+    async fn related_objects_for(
+        &self,
+        app: &str,
+        client: &str,
+        reach: Reach,
+        storage: &Storage,
+        rows: &[Document],
+        backend: &Backend,
+        field: &str,
+    ) -> CoreResult<Option<RelatedFetch>> {
         let relation = storage.relation(field).expect("a relation of the storage");
         let mut ids: IndexSet<String> = IndexSet::new();
         for row in rows {
@@ -1455,6 +1597,9 @@ impl AppDataService {
             }));
         }
         let Some(target) = target else { return Ok(None) };
+        if reach == Reach::OpenRead && !ungated_read(&target) {
+            return Err(gate_refusal(Gate::Read.message(), &target.name));
+        }
         let condition = FilterCondition::new("_id", FilterOperator::In, None)
             .with_multi_value(ids.iter().map(|i| Value::String(i.clone())).collect());
         let mut query = Query::default().with_condition(condition);
@@ -1465,7 +1610,7 @@ impl AppDataService {
             })
             .await?;
         // Each level as its own storage's privacy fields say.
-        self.masker(app, client).mask_rows(&target, &mut objects, super::privacy::RowView::Plain).await;
+        self.masker(app, client, reach).mask_rows(&target, &mut objects, super::privacy::RowView::Plain).await;
         let mut by_id = IndexMap::new();
         for o in objects {
             if let Some(id) = o.get("_id").filter(|v| !v.is_null()) {
