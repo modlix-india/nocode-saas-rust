@@ -292,6 +292,7 @@ pub(crate) fn storage_service(
         events,
     )
     .with_anonymous_client_pick(cfg.anonymous.client_pick)
+    .with_anonymous_client_pick_allow(&cfg.anonymous.client_pick_allow)
     .with_privacy_cache(cache)
 }
 
