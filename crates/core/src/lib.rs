@@ -23,6 +23,7 @@ pub mod catalogue;
 pub mod catch_policy;
 pub mod clients;
 pub mod config;
+pub mod configuration;
 pub mod connection_routes;
 pub mod context;
 pub mod cron;
@@ -235,7 +236,7 @@ pub(crate) fn storage_defs(
     definitions: Arc<Definitions>,
     core_schemas: Arc<dyn repos::SchemaSource>,
 ) -> Arc<storage::defs::StorageDefs> {
-    Arc::new(storage::defs::StorageDefs::new(definitions, core_schemas, cache.family()))
+    Arc::new(storage::defs::StorageDefs::new(definitions, core_schemas, cache.family(), cache.family()))
 }
 
 /// `AppDataService` over the two engines, which call back into it for storages, schemas, row

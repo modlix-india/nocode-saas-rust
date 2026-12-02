@@ -115,7 +115,8 @@ Java has no way to show a stored value masked. A storage definition may carry `p
 (`crate::storage::privacy`), kept on create and update (`updatable_fill`), taken whole from the
 base by a client's override, checked on save (each field a path the schema declares, listed once,
 a mask of `full`, `first`, `last` or `middle`, `chars` 1 or more, an `unmaskAuth` that parses,
-functions named `Namespace.name`; a field naming a `rule` is refused until named rules have a home):
+functions named `Namespace.name`; a field naming a `rule` must name one of the app's `privacyRules`
+configurations, see "Configurations" below):
 
 ```json
 "privacyFields": {
@@ -149,6 +150,26 @@ functions named `Namespace.name`; a field naming a `rule` is refused until named
   more) it is replaced by its masked form.
 - Replaces the first cut of LZT-2828 (a key-name filter on the execute route's answer configured
   in core-exec's `[privacy]`), which never shipped.
+
+## Storage clients a signed-in caller names (XCLIENT-AUDIT, 2026-11-28 and 2026-12-01)
+
+Since XCLIENT-AUDIT F2 a signed-in caller naming a client it neither is nor manages is refused
+(FORBIDDEN_CLIENT_CODE), but from inside a stored definition of the app for a client above it.
+That made a signed-in user worse off than a visitor: sitezump.ai's home page reads SYSTEM's blog
+(`clientCode` = the site's client) from the browser, and a signed-in FIN user got 403 where a
+visitor got the rows. Since 2026-12-01 such a client is `Reach::OpenRead` when a visitor of the
+same site could name it (the url's client, SYSTEM, or a client managing the url's):
+
+- only reads (`read`, `read_page`, `aggregate`, the versions, the download rows,
+  `storage_fields`) of a storage without a `readAuth`; a gated one, or one that does not resolve,
+  is refused as before, whatever authorities the caller holds in its own client;
+- a relation expanded, a join or a sub query into a gated storage is refused too;
+- privacy fields mask the rows as they mask a visitor (no `unmaskAuth`, no unmask function);
+- every write, builder operation and batch entry point refuses the client as before.
+
+An app level storage without a `readAuth` is read by any signed-in caller (its table is the url
+client's, which its visitors read anyway). Any other client a signed-in caller names is still
+refused.
 
 ## Automations: a new document kind and its engine (2026-11-19, Rust only)
 
@@ -216,6 +237,57 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   `dataObject._id` for a storage event), so an automation made by the AI assistant or saved
   before the page filled the path in still records its runs on the deal. The automation's own
   path wins when set; `oncePerSubject` counts by the subject found either way.
+
+## Configurations: a new document kind (2026-12-01, Rust only, LZT-2828)
+
+Java has nothing like it. `Configuration` (`crate::configuration`, `crate::editor::configuration`)
+is a named setting of an app: `name`, `description`, `type` and `value`. An app holds several.
+
+```json
+{ "name": "phoneRules", "appCode": "leadzumptwo", "clientCode": "SYSTEM", "type": "privacyRules",
+  "description": "Who sees customer phone numbers and how they are hidden",
+  "value": { "rules": { "customerPhone": { "mask": "middle", "chars": 6,
+                                            "unmaskAuth": "Authorities.ROLE_CustomerPhone",
+                                            "unmaskFunction": "LeadZumpV2.lzPhoneUnmask" } } } }
+```
+
+- **The document** (core-editor): `/api/core/configurations` with everything the other kinds have
+  (create, read, update, delete, list, versions, draft, fork, publish). Publish-all starts with it
+  (before the storages that name its rules); the app delete, the purges, transport (before
+  Storage, also in `tools/app-transport.sh`), core's index (`configurations`) and the builder's
+  object tree (multi's index) include it.
+- **Types** are a closed list (`TYPES`); an unknown or missing type is refused on save (400), and
+  a configuration's type never changes. `privacyRules`: `value` holds only `rules`, each named by
+  letters, digits, `_` or `-`, with a `mask` and optionally `chars`, `unmaskAuth`,
+  `unmaskFunction`, checked as a privacy field's settings are. A rule defined in two
+  configurations of the app is refused.
+- **No authorities of its own.** The app's own copy (the app owner's, or an EXPLICIT app's
+  explicit owner's) is guarded as the filler is: `Authorities.Application_CREATE` / `_UPDATE` /
+  `_DELETE` and write access to the app for the caller's client (and the copy's). Another
+  client's copy is a company's override of the value: it must stand on the app's copy (else 403),
+  keeps the app's type, and is created, changed and deleted with `Authorities.Application_UPDATE`
+  by the company itself or a client managing it, the company having access (read) to the app;
+  write access to the app is not needed. Builder reads take `Authorities.Application_READ`;
+  version reads map `CONFIGURATION` to `Application`. The platform's own reads need nothing.
+- **Overrides** store only the difference: the value is merged onto the app's key by key (a rule
+  the company leaves out of the value it sends is taken out for it), the type is the app's.
+- **Privacy rules.** A storage's privacy field may name a `rule`. On save it must be one the
+  storage's client sees in the app's `privacyRules` configurations, live or in a draft (else
+  400). On every read of the storage definition (`StorageDefs::storage`,
+  `storage_for_tenant`, so every data route and `CoreServices.Storage.*`) the rule is resolved
+  for the same client and surface, the company's override winning; the field's own `mask`,
+  `chars`, `unmaskAuth` and `unmaskFunction` win over the rule's. A rule that no longer exists,
+  or rules that cannot be read, mask the field fully for everyone but event and automation runs
+  and `realValueFunctions` (no `unmaskAuth`, no unmask function), and a warning is logged. The
+  resolved rules are kept per app, client and surface in the `cmn` cache
+  `ConfigurationRules_<app>`, evicted everywhere on every save, draft, publish and delete of a
+  configuration of the app (and by the purges).
+- **`CoreServices.Configuration.Get`** (`name`): `{value, found}` for the calling app's
+  configuration of that name as the calling client resolves it (its override merged), on the
+  request's surface. The app is the running definition's, else the url's; the client the url's.
+  No authority is asked, and only the calling app's configurations are read. It works only
+  inside a running definition: called straight from the execute route (by anyone, signed in or
+  not) it is refused with 403 (`CORE.SERVER_FUNCTION_ONLY`).
 
 ## D: this unit
 
