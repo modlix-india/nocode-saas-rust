@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 use super::catalog::{POST_WEBHOOK, RAISE_EVENT, SEND_EMAIL, SEND_NOTIFICATION};
 use super::engine::{Actions, Automations, Run, RunStatus, RunStore, Timers, WAKE_EVENT};
-use crate::docs::{AutomationDoc, AUTOMATION_COLLECTION};
+use crate::docs::{AutomationDoc, EventDefinitionDoc, AUTOMATION_COLLECTION};
 use crate::error::CoreError;
 use crate::exec::{self, Arguments};
 use crate::scheduler::{OneOffs, ScheduleRequest};
@@ -290,6 +290,17 @@ impl Automations for StoreAutomations {
             }
         }
         Ok(out)
+    }
+
+    /// As the catalog lists the trigger: the EventDefinition's `automation.subjectPath`, else,
+    /// for a storage event, the entry's id.
+    async fn subject_path(&self, app: &str, client: &str, draft: bool, event: &str) -> Result<Option<String>, CoreError> {
+        if let Some(r) = self.store.read(&EventDefinitionDoc, event, app, client, client, draft).await? {
+            if let Some(p) = super::catalog::subject_path(&r.entity) {
+                return Ok(Some(p));
+            }
+        }
+        Ok(super::storage_trigger::storage_event(event).map(|_| super::catalog::STORAGE_SUBJECT_PATH.to_string()))
     }
 }
 
