@@ -24,6 +24,8 @@ use crate::spring::Pageable;
 use crate::web::{nothing, to_u64, unreadable};
 
 const PROFILE: &str = "Profile";
+/// `ProfileService`'s profile cache (named as the class), keyed by profile id.
+pub(crate) const PROFILE_CACHE: &str = PROFILE;
 /// `ProfileService.CACHE_AUTHORITIES_BY_ID`.
 const AUTHORITIES_CACHE: &str = "profileAuthsById";
 
@@ -191,15 +193,40 @@ impl Internal {
             .collect())
     }
 
-    /// `fillProfileArrangements`.
+    /// `fillProfileArrangements`. PLAT-294: a line naming a role that no longer exists is left
+    /// out (Java failed the whole read with a 500 on `role` being null), so a profile whose role
+    /// was deleted before role deletes cleaned arrangements still reads, and saves healed.
     async fn fill_profile_arrangements(&self, p: &mut Profile) -> AuthResult<()> {
         let Some(arr) = p.arrangement.as_mut() else { return Ok(()) };
-        let index = arrangement::fill_prepare(arr)?;
+        let mut index = arrangement::fill_prepare(arr)?;
         if index.is_empty() {
             return Ok(());
         }
         let facts = self.role_facts(&index).await?;
+        let gone: HashMap<u64, Option<String>> = index.iter().filter(|(id, _)| !facts.contains_key(id)).map(|(id, _)| (*id, None)).collect();
+        if !gone.is_empty() {
+            arrangement::drop_roles(arr, &gone)?;
+            index = arrangement::fill_prepare(arr)?;
+        }
         arrangement::fill_apply(arr, &index, |id| facts.get(&id).cloned())
+    }
+
+    /// PLAT-294: takes out the lines naming a role that no longer exists, before a save checks,
+    /// cleans and records the arrangement's roles.
+    async fn drop_missing_roles(&self, arr: Option<&mut JMap>) -> AuthResult<()> {
+        let Some(arr) = arr else { return Ok(()) };
+        let mut ids = arrangement::named_role_ids(arr)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let found: HashSet<u64> = self.db.roles_by_ids(&ids).await?.iter().map(|r| r.id).collect();
+        let gone: HashMap<u64, Option<String>> = ids.into_iter().filter(|id| !found.contains(id)).map(|id| (id, None)).collect();
+        if !gone.is_empty() {
+            arrangement::drop_roles(arr, &gone)?;
+        }
+        Ok(())
     }
 
     /// `cleanProfileArrangement`.
@@ -500,7 +527,8 @@ impl Internal {
                 self.db.replace_profile_roles(id, &Self::distinct_role_ids(arrangements.as_ref())?, &[]).await?;
                 return self.profile_dao_read(id, h).await;
             };
-            let root = self.read_root_profile(root_id, h, false).await?;
+            let mut root = self.read_root_profile(root_id, h, false).await?;
+            self.drop_missing_roles(root.arrangement.as_mut()).await?;
             Self::null_fields_matching(&mut p, &root);
             p.arrangement = Some(extract_map(p.arrangement.as_ref(), root.arrangement.as_ref()));
             let id = self.db.insert_profile(&p.write()).await.map_err(|e| write_error(e, name.as_deref()))?;
@@ -514,7 +542,8 @@ impl Internal {
             self.db.replace_profile_roles(id, &Self::distinct_role_ids(arrangements.as_ref())?, &[]).await?;
             return self.profile_dao_read(id, h).await;
         };
-        let root = self.read_root_profile(root_id, h, false).await?;
+        let mut root = self.read_root_profile(root_id, h, false).await?;
+        self.drop_missing_roles(root.arrangement.as_mut()).await?;
         Self::null_fields_matching(&mut p, &root);
         p.arrangement = Some(extract_map(p.arrangement.as_ref(), root.arrangement.as_ref()));
         self.db.update_profile(id, &p.write(), true).await.map_err(|e| write_error(e, name.as_deref()))?;
@@ -547,6 +576,7 @@ impl Internal {
         self.settle_profile_target(&mut p, body_client, app_id).await?;
         let h = self.dir().hierarchy(p.client_id.unwrap_or_default()).await?;
         self.check_profile_name(&mut p, &h).await?;
+        self.drop_missing_roles(p.arrangement.as_mut()).await?;
         if !self.has_access_to_roles(app_id, &h, &Self::distinct_role_ids(p.arrangement.as_ref())?).await? {
             return Err(refuse(StatusCode::BAD_REQUEST, "forbidden_role_access", &[]));
         }
@@ -577,7 +607,7 @@ impl Internal {
                 }
             }
         }
-        service.evict_everywhere(PROFILE, &id.to_string()).await;
+        service.evict_everywhere(PROFILE_CACHE, &id.to_string()).await;
         Ok(())
     }
 

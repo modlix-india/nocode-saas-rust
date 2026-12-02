@@ -383,6 +383,91 @@ pub fn clean_apply(arr: &mut JMap, index: &[(u64, Path)], role: impl Fn(u64) -> 
     Ok(())
 }
 
+/// PLAT-294: every role id a line names, assignable or not, depth first.
+pub fn named_role_ids(arr: &JMap) -> AuthResult<Vec<u64>> {
+    let mut out = Vec::new();
+    for (_, v) in &arr.entries {
+        let JV::Map(m) = v else { continue };
+        if let Some(r) = m.value("roleId") {
+            out.push(role_id_of(r)?);
+        }
+        if let Some(JV::Map(sub)) = m.get("subArrangements") {
+            out.extend(named_role_ids(sub)?);
+        }
+    }
+    Ok(out)
+}
+
+/// What [`drop_roles`] did: whether anything changed, and the paths of the lines it removed.
+#[derive(Debug, Default, PartialEq)]
+pub struct Dropped {
+    pub changed: bool,
+    pub removed: Vec<Vec<String>>,
+}
+
+/// PLAT-294: takes out the lines that name a deleted role (the keys of `gone`). A line with
+/// sub-lines stays as a plain group of them, without the role, named after it when `gone` knows
+/// the name and the line has none of its own; a line without sub-lines goes (and so does a line
+/// whose sub-lines all went).
+pub fn drop_roles(arr: &mut JMap, gone: &std::collections::HashMap<u64, Option<String>>) -> AuthResult<Dropped> {
+    let mut out = Dropped::default();
+    drop_in(arr, gone, &mut Vec::new(), &mut out)?;
+    Ok(out)
+}
+
+fn drop_in(arr: &mut JMap, gone: &std::collections::HashMap<u64, Option<String>>, prefix: &mut Vec<String>, out: &mut Dropped) -> AuthResult<()> {
+    let mut i = 0;
+    while i < arr.entries.len() {
+        let (key, node) = &mut arr.entries[i];
+        let JV::Map(m) = node else {
+            i += 1;
+            continue;
+        };
+        prefix.push(key.clone());
+        if let Some(JV::Map(sub)) = m.get_mut("subArrangements") {
+            drop_in(sub, gone, prefix, out)?;
+        }
+        let dead = match m.value("roleId") {
+            Some(r) => gone.get(&role_id_of(r)?),
+            None => None,
+        };
+        let path = prefix.clone();
+        prefix.pop();
+        let Some(name) = dead else {
+            i += 1;
+            continue;
+        };
+        out.changed = true;
+        if matches!(m.get("subArrangements"), Some(JV::Map(s)) if !s.is_empty()) {
+            m.remove("roleId");
+            m.remove("role");
+            if let Some(n) = name {
+                m.put_if_absent("name", JV::String(n.clone()));
+            }
+            i += 1;
+        } else {
+            arr.entries.remove(i);
+            out.removed.push(path);
+        }
+    }
+    Ok(())
+}
+
+/// PLAT-294: removes the line at `path` (a top-level key, then `subArrangements` keys), as an
+/// override's difference keeps the root's keys. True when it was there.
+pub fn remove_line(arr: &mut JMap, path: &[String]) -> bool {
+    let Some((last, parents)) = path.split_last() else { return false };
+    let mut cur = arr;
+    for k in parents {
+        let Some(JV::Map(m)) = cur.get_mut(k) else { return false };
+        let Some(JV::Map(sub)) = m.get_mut("subArrangements") else { return false };
+        cur = sub;
+    }
+    let found = cur.contains(last);
+    cur.remove(last);
+    found
+}
+
 /// `getRoleIdsFromArrangements`: the roles of assignable lines, depth first.
 pub fn role_ids(arr: Option<&JMap>) -> AuthResult<Vec<u64>> {
     let mut out = Vec::new();
@@ -502,5 +587,54 @@ mod tests {
         let mut bad = jm(json!({"a": {"subArrangements": {"x": "str"}}}));
         assert!(fill_prepare(&mut bad).unwrap_err().to_string().contains("java.lang.String cannot be cast"));
         assert!(role_ids(Some(&jm(json!({"a": {"roleId": 1.0}})))).unwrap_err().to_string().contains("\"1.0\""));
+    }
+
+    /// PLAT-294: lines of a deleted role go; a line with sub-lines stays as their group.
+    #[test]
+    fn drops_lines_of_deleted_roles() {
+        let mut arr = jm(json!({
+            "top": {"order": 0, "roleId": 9, "assignable": true, "subArrangements": {
+                "s1": {"roleId": "9"}, "s2": {"roleId": 4, "assignable": false}}},
+            "leaf": {"roleId": 9, "role": {"id": 9}},
+            "kept": {"roleId": 5},
+            "group": {"name": "G", "subArrangements": {}},
+            "odd": 3
+        }));
+        assert_eq!(named_role_ids(&arr).unwrap(), vec![9, 9, 4, 9, 5]);
+        let gone = std::collections::HashMap::from([(9u64, Some("Nine".to_string()))]);
+        let dropped = drop_roles(&mut arr, &gone).unwrap();
+        assert!(dropped.changed);
+        let path = |p: &[&str]| p.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(dropped.removed, vec![path(&["top", "s1"]), path(&["leaf"])]);
+        let v = Value::Object(arr.to_map());
+        assert_eq!(
+            v,
+            json!({
+                "top": {"order": 0, "assignable": true, "subArrangements": {"s2": {"roleId": 4, "assignable": false}}, "name": "Nine"},
+                "kept": {"roleId": 5},
+                "group": {"name": "G", "subArrangements": {}},
+                "odd": 3
+            })
+        );
+        // Nothing left to take: unchanged. A line keeps its own name; one whose sub-lines all go
+        // goes with them.
+        assert_eq!(drop_roles(&mut arr, &gone).unwrap(), Dropped::default());
+        let mut emptied = jm(json!({"t": {"roleId": 9, "subArrangements": {"a": {"roleId": 9}}}, "u": {"roleId": 5}}));
+        assert_eq!(drop_roles(&mut emptied, &gone).unwrap().removed, vec![path(&["t", "a"]), path(&["t"])]);
+        assert_eq!(Value::Object(emptied.to_map()), json!({"u": {"roleId": 5}}));
+        // An override's difference loses the removed lines by their keys.
+        let mut diff = jm(json!({"leaf": {"assignable": false}, "top": {"subArrangements": {"s1": {"order": 2}, "s2": {"order": 1}}}}));
+        assert!(remove_line(&mut diff, &path(&["leaf"])));
+        assert!(remove_line(&mut diff, &path(&["top", "s1"])));
+        assert!(!remove_line(&mut diff, &path(&["top", "nope", "x"])) && !remove_line(&mut diff, &[]));
+        assert_eq!(Value::Object(diff.to_map()), json!({"top": {"subArrangements": {"s2": {"order": 1}}}}));
+        let mut own_name = jm(json!({"t": {"roleId": 9, "name": "Mine", "subArrangements": {"a": {"roleId": 5}}}}));
+        drop_roles(&mut own_name, &std::collections::HashMap::from([(9u64, None)])).unwrap();
+        assert_eq!(Value::Object(own_name.to_map()), json!({"t": {"name": "Mine", "subArrangements": {"a": {"roleId": 5}}}}));
+        // The healed arrangement fills and grants as before, without the dead role.
+        let index = fill_prepare(&mut arr).unwrap();
+        assert_eq!(index.iter().map(|(id, _)| *id).collect::<Vec<_>>(), vec![5, 4]);
+        assert_eq!(role_ids(Some(&arr)).unwrap(), vec![5]);
+        assert!(drop_roles(&mut jm(json!({"a": {"roleId": "x"}})), &gone).is_err());
     }
 }
