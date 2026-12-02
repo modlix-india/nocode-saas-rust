@@ -15,7 +15,9 @@
 //! 2. When `[internal] service_token` is set (from `MODLIX__INTERNAL__SERVICE_TOKEN`, never
 //!    logged), a caller presenting `x-modlix-service-token` with that value is a unit. With
 //!    `mode = "enforce"` a request without it is refused; with `report` (the default, until
-//!    every caller sends it) it is counted and logged; `off` skips this step.
+//!    every caller sends it) it is counted and logged; `off` skips this step. Every Rust unit
+//!    sends it on its `/internal` calls through `platform::meter::send_to_service`, read from the
+//!    same `[internal] service_token` (PLAT-606); the AI service sends it on the OAuth token read.
 //!
 //! The paths guarded are every path with an `/internal/` segment, on core-exec and core-editor.
 
