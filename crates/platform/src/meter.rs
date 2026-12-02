@@ -278,10 +278,12 @@ pub async fn send(target: &str, rb: reqwest::RequestBuilder) -> reqwest::Result<
 }
 
 /// [`send`] for a call to another Modlix service, named by its path (`/api/security/...` is
-/// `security`, see [`service_of`]).
+/// `security`, see [`service_of`]). A call to an `/internal` route carries this unit's service
+/// token ([`crate::service_token`]).
 pub async fn send_to_service(rb: reqwest::RequestBuilder) -> reqwest::Result<reqwest::Response> {
     let (client, request) = rb.build_split();
-    let request = request?;
+    let mut request = request?;
+    crate::service_token::add_to(&mut request);
     let target = service_of(request.url().path());
     execute(target, client, request).await
 }
