@@ -1499,6 +1499,14 @@ async fn template_previews_cache_and_billing() {
     assert_eq!(p.status, StatusCode::OK, "{}", p.text());
     assert_eq!(p.obj().get("subject"), Some(&s("Hi Ann")));
     assert_eq!(p.obj().get("body"), Some(&s("<p></p>")));
+    // PLAT-652: the escaping built-ins the docs tell authors to use render (they used to come out blank).
+    let p = e
+        .send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"template":{"templateParts":{"en":{"subject":"Hi ${name?html}","link":"?q=${q?url}","nick":"[${nick!?html}]"}},"sampleData":{"name":"Tom & <b>","q":"a b/é"}}}"#)
+        .await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text());
+    assert_eq!(p.obj().get("subject"), Some(&s("Hi Tom &amp; &lt;b&gt;")));
+    assert_eq!(p.obj().get("link"), Some(&s("?q=a%20b%2F%C3%A9")));
+    assert_eq!(p.obj().get("nick"), Some(&s("[]")));
     assert_eq!(e.send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"template":3}"#).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(e.send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"language":[]}"#).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(e.send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"data":"x"}"#).await.status, StatusCode::BAD_REQUEST);
