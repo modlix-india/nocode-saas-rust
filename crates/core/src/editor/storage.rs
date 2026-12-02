@@ -240,7 +240,8 @@ impl StorageOps {
         if !columns.is_empty() {
             return Err(cx.error(StatusCode::BAD_REQUEST, kinds::INVALID_COLUMN_DEFINITION, &[&columns.join("; ")]));
         }
-        let privacy = privacy_problems(e.get("privacyFields"), schema.as_ref());
+        let rules = self.known_privacy_rules(cx, ca, e).await?;
+        let privacy = privacy_problems(e.get("privacyFields"), schema.as_ref(), &rules);
         if !privacy.is_empty() {
             return Err(cx.error(StatusCode::BAD_REQUEST, kinds::INVALID_PRIVACY_FIELDS, &[&privacy.join("; ")]));
         }
@@ -280,6 +281,24 @@ impl StorageOps {
             }
         }
         Ok(())
+    }
+
+    /// Rust only (LZT-2828): the privacy rules the storage's client sees in the app's
+    /// `privacyRules` configurations, live or in a draft ([`crate::configuration`]). Read only
+    /// when a privacy field names a rule.
+    async fn known_privacy_rules(&self, cx: &Commons, ca: &ContextAuthentication, e: &JMap) -> AppResult<std::collections::BTreeSet<String>> {
+        let mut known = std::collections::BTreeSet::new();
+        if privacy_rules_named(e.get("privacyFields")).is_empty() {
+            return Ok(known);
+        }
+        let app = str_field(e, "appCode").unwrap_or("");
+        // A create names its client after this check runs: the caller's then.
+        let client = str_field(e, "clientCode").filter(|c| !c.trim().is_empty()).unwrap_or(ca.client_code());
+        for draft in [false, true] {
+            let rules = crate::configuration::privacy_rules(&cx.store, app, client, client, draft).await.map_err(AppError::Internal)?;
+            known.extend(rules.rules.into_keys());
+        }
+        Ok(known)
     }
 
     // ── update ─────────────────────────────────────────────────
@@ -654,26 +673,81 @@ fn path_in_schema(schema: &appdata::model::Schema, path: &[crate::storage::priva
     true
 }
 
+/// A text setting: absent, null or blank is `None`; anything but text is `Err`.
+fn privacy_text(m: &JMap, k: &str) -> Result<Option<String>, ()> {
+    match m.get(k) {
+        None | Some(JValue::Null) => Ok(None),
+        Some(JValue::Str(s)) if s.trim().is_empty() => Ok(None),
+        Some(JValue::Str(s)) => Ok(Some(s.trim().to_string())),
+        Some(_) => Err(()),
+    }
+}
+
+/// Rust only (LZT-2828): what is wrong with the masking settings of a privacy field or of a
+/// named privacy rule (`label` names it in the messages): a mask of `full`, `first`, `last` or
+/// `middle`, `chars` 1 or more, an `unmaskAuth` that parses, an `unmaskFunction` named
+/// `Namespace.name`. Each may be left out.
+pub fn privacy_setting_problems(label: &str, f: &JMap) -> Vec<String> {
+    let mut out = Vec::new();
+    match privacy_text(f, "mask") {
+        Ok(None) => {}
+        Ok(Some(m)) if appdata::model::MaskKind::from_name(&m).is_some() => {}
+        _ => out.push(format!("{label}: mask must be full, first, last or middle")),
+    }
+    let chars_ok = match f.get("chars") {
+        None | Some(JValue::Null) => true,
+        Some(JValue::Int(n)) => *n >= 1,
+        Some(JValue::Float(x)) => x.fract() == 0.0 && *x >= 1.0,
+        Some(_) => false,
+    };
+    if !chars_ok {
+        out.push(format!("{label}: chars must be a whole number, 1 or more"));
+    }
+    match privacy_text(f, "unmaskAuth") {
+        Ok(None) => {}
+        Ok(Some(a)) => {
+            // Evaluated against one authority: with none it is not parsed at all.
+            if let Err(err) = crate::authorities::has_authority(Some(&a), &["Authorities.Logged_IN".to_string()]) {
+                out.push(format!("{label}: unmaskAuth does not parse ({err})"));
+            }
+        }
+        Err(()) => out.push(format!("{label}: unmaskAuth must be text")),
+    }
+    match privacy_text(f, "unmaskFunction") {
+        Ok(None) => {}
+        Ok(Some(n)) if function_name_ok(&n) => {}
+        _ => out.push(format!("{label}: unmaskFunction must be Namespace.name")),
+    }
+    out
+}
+
+/// The rules a storage's `privacyFields` name (each once, in order).
+pub fn privacy_rules_named(section: Option<&JValue>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let Some(JValue::Array(list)) = section.and_then(JValue::as_object).and_then(|s| s.get("fields")) else { return out };
+    for f in list.iter().filter_map(JValue::as_object) {
+        if let Ok(Some(r)) = privacy_text(f, "rule") {
+            if !out.contains(&r) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
 /// Rust only (LZT-2828): what is wrong with a storage's `privacyFields`
 /// ([`crate::storage::privacy`]): each field a path the schema declares (when it declares
-/// fields), listed once, a mask of `full`, `first`, `last` or `middle`, `chars` 1 or more, an
-/// `unmaskAuth` that parses, functions named `Namespace.name`. Named rules have no home yet: a
-/// field naming one is refused.
-pub fn privacy_problems(section: Option<&JValue>, schema: Option<&appdata::model::Schema>) -> Vec<String> {
+/// fields), listed once, its settings as [`privacy_setting_problems`] checks them, functions
+/// named `Namespace.name`, and a `rule` one of `rules`, the rules the app's `privacyRules`
+/// configurations define ([`crate::configuration`]).
+pub fn privacy_problems(section: Option<&JValue>, schema: Option<&appdata::model::Schema>, rules: &std::collections::BTreeSet<String>) -> Vec<String> {
     let mut out = Vec::new();
     let section = match section {
         None | Some(JValue::Null) => return out,
         Some(JValue::Object(m)) => m,
         Some(_) => return vec!["privacyFields must be an object with fields and realValueFunctions".into()],
     };
-    let text = |m: &JMap, k: &str| -> Result<Option<String>, ()> {
-        match m.get(k) {
-            None | Some(JValue::Null) => Ok(None),
-            Some(JValue::Str(s)) if s.trim().is_empty() => Ok(None),
-            Some(JValue::Str(s)) => Ok(Some(s.trim().to_string())),
-            Some(_) => Err(()),
-        }
-    };
+    let text = privacy_text;
     let mut seen: Vec<String> = Vec::new();
     match section.get("fields") {
         None | Some(JValue::Null) => {}
@@ -699,37 +773,12 @@ pub fn privacy_problems(section: Option<&JValue>, schema: Option<&appdata::model
                     out.push(format!("{field} is listed twice"));
                 }
                 seen.push(field.clone());
-                match text(f, "mask") {
+                out.extend(privacy_setting_problems(&field, f));
+                match text(f, "rule") {
                     Ok(None) => {}
-                    Ok(Some(m)) if appdata::model::MaskKind::from_name(&m).is_some() => {}
-                    _ => out.push(format!("{field}: mask must be full, first, last or middle")),
-                }
-                let chars_ok = match f.get("chars") {
-                    None | Some(JValue::Null) => true,
-                    Some(JValue::Int(n)) => *n >= 1,
-                    Some(JValue::Float(x)) => x.fract() == 0.0 && *x >= 1.0,
-                    Some(_) => false,
-                };
-                if !chars_ok {
-                    out.push(format!("{field}: chars must be a whole number, 1 or more"));
-                }
-                match text(f, "unmaskAuth") {
-                    Ok(None) => {}
-                    Ok(Some(a)) => {
-                        // Evaluated against one authority: with none it is not parsed at all.
-                        if let Err(err) = crate::authorities::has_authority(Some(&a), &["Authorities.Logged_IN".to_string()]) {
-                            out.push(format!("{field}: unmaskAuth does not parse ({err})"));
-                        }
-                    }
-                    Err(()) => out.push(format!("{field}: unmaskAuth must be text")),
-                }
-                match text(f, "unmaskFunction") {
-                    Ok(None) => {}
-                    Ok(Some(n)) if function_name_ok(&n) => {}
-                    _ => out.push(format!("{field}: unmaskFunction must be Namespace.name")),
-                }
-                if !matches!(text(f, "rule"), Ok(None)) {
-                    out.push(format!("{field}: named privacy rules are not available yet; give the mask on the field"));
+                    Ok(Some(r)) if rules.contains(&r) => {}
+                    Ok(Some(r)) => out.push(format!("{field}: no privacy rule named {r} in the app's privacyRules configurations")),
+                    Err(()) => out.push(format!("{field}: rule must be text")),
                 }
             }
         }
@@ -936,16 +985,28 @@ mod tests {
         assert!(!ok("nope") && !ok("addr.nope") && !ok("contacts[].nope") && !ok("phone[]") && !ok("phone.x"));
         // A list walked without `[]` still reaches its elements' fields.
         assert!(ok("contacts.phone"));
-        let p = |s: &str| privacy_problems(Some(&overridable::json::parse(s.as_bytes()).unwrap()), Some(&sch));
+        let none = std::collections::BTreeSet::new();
+        let p = |s: &str| privacy_problems(Some(&overridable::json::parse(s.as_bytes()).unwrap()), Some(&sch), &none);
         assert!(p(r#"{"fields":[{"field":"phone","mask":"middle","chars":6},{"field":"contacts[].phone","mask":"LAST","chars":4.0}],"realValueFunctions":["A.b"]}"#).is_empty());
         assert_eq!(p(r#"{"fields":[{"field":"phone","unmaskAuth":"Authorities.A and ("}]}"#).len(), 1);
         assert_eq!(p(r#"{"fields":[{"field":"a[x].b"}]}"#).len(), 1);
         assert_eq!(p(r#"{"fields":"phone"}"#), vec!["privacyFields.fields must be a list".to_string()]);
         assert_eq!(p(r#"[1]"#).len(), 1);
-        assert!(privacy_problems(None, Some(&sch)).is_empty());
-        assert!(privacy_problems(Some(&JValue::Null), None).is_empty());
+        assert!(privacy_problems(None, Some(&sch), &none).is_empty());
+        assert!(privacy_problems(Some(&JValue::Null), None, &none).is_empty());
         // No schema of its own (a client's delta): the paths are not checked.
-        assert!(privacy_problems(Some(&overridable::json::parse(br#"{"fields":[{"field":"anything"}]}"#).unwrap()), None).is_empty());
+        assert!(privacy_problems(Some(&overridable::json::parse(br#"{"fields":[{"field":"anything"}]}"#).unwrap()), None, &none).is_empty());
+        // A named rule must be one the app's privacyRules configurations define.
+        let known: std::collections::BTreeSet<String> = ["customerPhone".to_string()].into_iter().collect();
+        let r = |s: &str| privacy_problems(Some(&overridable::json::parse(s.as_bytes()).unwrap()), Some(&sch), &known);
+        assert!(r(r#"{"fields":[{"field":"phone","rule":"customerPhone"},{"field":"addr.pin","rule":"customerPhone","mask":"full"}]}"#).is_empty());
+        assert_eq!(r(r#"{"fields":[{"field":"phone","rule":"customerEmail"}]}"#), vec!["phone: no privacy rule named customerEmail in the app's privacyRules configurations".to_string()]);
+        assert_eq!(r(r#"{"fields":[{"field":"phone","rule":7}]}"#), vec!["phone: rule must be text".to_string()]);
+        assert_eq!(p(r#"{"fields":[{"field":"phone","rule":"customerPhone"}]}"#).len(), 1, "no rules known: refused");
+        let named = privacy_rules_named(Some(&overridable::json::parse(br#"{"fields":[{"field":"a","rule":"x"},{"field":"b","rule":"x"},{"field":"c","rule":" "},{"field":"d","rule":"y"}]}"#).unwrap()));
+        assert_eq!(named, ["x", "y"]);
+        assert!(privacy_rules_named(None).is_empty());
+        assert_eq!(privacy_setting_problems("r", &match overridable::json::parse(br#"{"mask":"half","chars":0,"unmaskAuth":3,"unmaskFunction":"nodot"}"#).unwrap() { JValue::Object(m) => m, _ => unreachable!() }).len(), 4);
         assert!(function_name_ok("A.B.c") && !function_name_ok("abc") && !function_name_ok(".a") && !function_name_ok("a.") && !function_name_ok("A. b"));
     }
 
