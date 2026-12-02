@@ -100,6 +100,11 @@ pub struct AnonymousSection {
     /// A storage call from a caller who is not signed in that names a client other than the
     /// url's client or one that manages it. Event and webhook runs are exempt.
     pub client_pick: AnonymousMode,
+    /// PLAT-1561: the open functions whose picks are only reported, even in enforce mode, so an
+    /// env can enforce while the public pages that still pass another client keep working.
+    /// Each entry is `<appCode>/<Namespace.name>`: it holds when that function is running (or
+    /// one it runs inside is) and the definition doing the storage call belongs to `appCode`.
+    pub client_pick_allow: Vec<String>,
 }
 
 /// `events.mq.queues` and how core-events consumes them.

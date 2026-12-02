@@ -344,12 +344,15 @@ pub struct AppDataService {
     runner: OnceLock<Arc<dyn TriggerRunner>>,
     /// `[anonymous] client_pick`.
     anonymous_client_pick: AnonymousMode,
+    /// `[anonymous] client_pick_allow` as (app, `Namespace.name`) pairs (PLAT-1561).
+    anonymous_client_pick_allow: Vec<(String, String)>,
     /// Rust only (LZT-2828): the privacy fields' unmask functions' answers.
     unmask_answers: super::privacy::UnmaskAnswers,
 }
 
 /// Storage calls from callers who are not signed in that named a client other than the url's
-/// client or one that manages it, by `app` and `mode` (report: let through, enforce: refused).
+/// client or one that manages it, by `app` and `mode` (report: let through, enforce: refused,
+/// allowed: let through inside a `[anonymous] client_pick_allow` function, in any mode).
 pub const ANONYMOUS_CLIENT_PICK: &str = "core_anonymous_client_pick_total";
 
 /// The description of the counter above, for `/metrics`.
@@ -446,6 +449,7 @@ impl AppDataService {
             events,
             runner: OnceLock::new(),
             anonymous_client_pick: AnonymousMode::default(),
+            anonymous_client_pick_allow: Vec::new(),
             unmask_answers: Default::default(),
         }
     }
@@ -502,6 +506,37 @@ impl AppDataService {
     pub fn with_anonymous_client_pick(mut self, mode: AnonymousMode) -> Self {
         self.anonymous_client_pick = mode;
         self
+    }
+
+    /// Applies `[anonymous] client_pick_allow` (`<appCode>/<Namespace.name>` entries). An entry
+    /// without both parts is left out with a warning: a bare name would let any app's function
+    /// of that name through.
+    pub fn with_anonymous_client_pick_allow(mut self, entries: &[String]) -> Self {
+        self.anonymous_client_pick_allow = entries
+            .iter()
+            .filter_map(|e| {
+                let parsed = e
+                    .split_once('/')
+                    .map(|(app, name)| (app.trim(), name.trim()))
+                    .filter(|(app, name)| !app.is_empty() && !name.is_empty());
+                if parsed.is_none() {
+                    tracing::warn!(entry = e.as_str(), "[anonymous] client_pick_allow entry is not <appCode>/<Namespace.name>; left out");
+                }
+                parsed.map(|(app, name)| (app.to_string(), name.to_string()))
+            })
+            .collect();
+        self
+    }
+
+    /// The running definition belongs to an app with a `client_pick_allow` entry whose function
+    /// is running (itself or as one the definition runs inside).
+    fn in_allowed_open_function(&self) -> bool {
+        if self.anonymous_client_pick_allow.is_empty() {
+            return false;
+        }
+        let Some(owner) = context::owner_app_code() else { return false };
+        let running = context::running_functions();
+        self.anonymous_client_pick_allow.iter().any(|(app, name)| *app == owner && running.iter().any(|f| f == name))
     }
 
     /// Runs triggers with `runner` instead of the execution state (tests).
@@ -629,7 +664,9 @@ impl AppDataService {
     ///   whatever the mode, but `off` (XCLIENT-AUDIT F6: a test automation of client B named C).
     /// - A visitor may name the url's client or one that manages it (a tenant site reading its
     ///   partner's or SYSTEM's shared rows). Anything else is counted and logged, and refused in
-    ///   enforce mode: a visitor of one site must not read or write another tenant's rows.
+    ///   enforce mode: a visitor of one site must not read or write another tenant's rows, but
+    ///   from inside a `[anonymous] client_pick_allow` function (PLAT-1561: the public pages that
+    ///   still pass another client), which is counted as `allowed` and let through.
     async fn anonymous_client_pick(&self, ca: &crate::auth::Authentication, cc: &str, app: &str) -> CoreResult<()> {
         let mode = self.anonymous_client_pick;
         if mode == AnonymousMode::Off {
@@ -661,10 +698,17 @@ impl AppDataService {
         let app = context::owner_app_code()
             .or_else(|| ca.url_app_code().map(str::to_string))
             .unwrap_or_else(|| app.to_string());
-        let enforce = mode == AnonymousMode::Enforce;
-        metrics::counter!(ANONYMOUS_CLIENT_PICK, "app" => app.clone(), "mode" => if enforce { "enforce" } else { "report" })
-            .increment(1);
-        tracing::warn!(app, url_client = url, client = cc, in_kirun = context::in_kirun(), enforce, "anonymous storage call names another client");
+        let allowed = self.in_allowed_open_function();
+        let enforce = mode == AnonymousMode::Enforce && !allowed;
+        let label = if allowed {
+            "allowed"
+        } else if enforce {
+            "enforce"
+        } else {
+            "report"
+        };
+        metrics::counter!(ANONYMOUS_CLIENT_PICK, "app" => app.clone(), "mode" => label).increment(1);
+        tracing::warn!(app, url_client = url, client = cc, in_kirun = context::in_kirun(), enforce, allowed, "anonymous storage call names another client");
         if enforce {
             return Err(forbidden(msg::FORBIDDEN_CLIENT_CODE, cc));
         }

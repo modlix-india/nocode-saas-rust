@@ -903,4 +903,47 @@ mod live {
         assert!(s.profile_read(&on_i, parent).await.unwrap().is_some(), "handed down");
         fx.finish().await;
     }
+
+    /// PLAT-297: a Profile_DELETE holder deletes only a profile its own client (or a client it
+    /// manages) owns. A profile handed down from above with no overrides used to be deleted
+    /// outright by any client below that could see it (prod 2026-11-27, SYSTEM's profiles).
+    #[tokio::test]
+    async fn delete_only_what_the_caller_owns() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let run = fx.run.clone();
+        let del = &["Authorities.Profile_DELETE"];
+        let (e, x) = (fx.user(m, "de").await, fx.user(i, "dx").await);
+        let on_m = fx.as_user(&e, "ZZRUM", del);
+        let on_i = fx.as_user(&x, "ZZRUI", del);
+        let exists = |id: u64| async move { s.db.profile(id).await.unwrap().is_some() };
+        let refused = |r: AuthResult<bool>| r.unwrap_err().status() == StatusCode::FORBIDDEN;
+
+        // ZZRUL's profile, handed down to both clients below, with no overrides.
+        let parent = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz dp {run}")}))).await.unwrap().id.unwrap();
+        assert!(refused(s.profile_delete(&on_m, parent).await), "a client below cannot delete its manager's profile");
+        assert!(refused(s.profile_delete(&on_i, parent).await), "nor can an individual's client below");
+        assert!(exists(parent).await);
+
+        // With an override, the client below deletes only its own copy; once that is gone the
+        // id resolves to the parent again, and the delete is refused.
+        let copy = s.profile_create(&sys, body(json!({"rootProfileId": parent, "appId": 2, "clientId": m, "name": "", "title": "Mine"}))).await.unwrap().id.unwrap();
+        assert!(s.profile_delete(&on_m, parent).await.unwrap(), "its own override");
+        assert!(!exists(copy).await && exists(parent).await);
+        assert!(refused(s.profile_delete(&on_m, parent).await), "the parent, now without overrides");
+        assert!(exists(parent).await);
+
+        // A client deletes its own profile; a sibling cannot reach it.
+        let private = s.profile_create(&sys, body(json!({"appId": 2, "clientId": m, "name": format!("zz dm {run}")}))).await.unwrap().id.unwrap();
+        assert!(s.profile_delete(&on_i, private).await.is_err(), "a sibling's profile");
+        assert!(exists(private).await);
+        assert!(s.profile_delete(&on_m, private).await.unwrap(), "its own");
+        assert!(!exists(private).await);
+
+        // SYSTEM, which manages ZZRUL, still deletes it.
+        assert!(s.profile_delete(&sys, parent).await.unwrap());
+        assert!(!exists(parent).await);
+        fx.finish().await;
+    }
 }
