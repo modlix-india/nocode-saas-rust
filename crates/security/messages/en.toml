@@ -515,6 +515,14 @@ java_text = "Root profile not found"
 when = "Reading a profile override whose base profile is not visible."
 audience = "signed-in"
 
+[SEC.DEFAULT_PROFILE_FORBIDDEN]
+status = 403
+text = "You can't make this profile a default profile: only the app's owner can."
+action = "Save the profile with Default profile turned off, or ask the app's owner."
+java_text = "Only SYSTEM or the app owner may save a default profile"
+when = "Saving a profile with defaultProfile true as a client that is neither SYSTEM nor the app's owner (PLAT-298)."
+audience = "signed-in"
+
 # ---- Users ----
 
 [SEC.USER_IDENTIFICATION_NOT_FOUND]

@@ -685,3 +685,16 @@ settings page (Settings, Policies) showed them empty and its Save wrote them bac
 Tests: `admin::clients::policies::tests::admin_routes_show_the_write_only_settings_but_never_the_code`,
 `a_put_keeps_what_the_body_leaves_out_and_the_stored_code`, `percentage_name_is_stored_in_its_column`,
 `bodies_and_copies`.
+
+## Default profiles stay with the app owner and the user's own chain (2026-12-02, PLAT-298)
+
+Java gave a user with no profile in an app every profile of that app marked `DEFAULT_PROFILE`, whichever client made it,
+and counted any such profile as access to the app at sign-in and in tokens. Any client that could read an app and
+manage a client below it could save `defaultProfile: true`, so one tenant's default reached the users of every client.
+Now (Kiran's decision: defaults from the "Owner or own chain", saved by "Owner and SYSTEM"):
+- `default_profile_ids` and the default count in `user_has_any_profile` take only the defaults made by the app owner's
+  client or by a client in the user's chain (the user's client and the clients managing it).
+- `POST/PUT app/profiles` with `defaultProfile: true` answers 403 `SEC.DEFAULT_PROFILE_FORBIDDEN` unless the caller is
+  SYSTEM or the app owner's client. A client's own override of a root that is already a default may keep the flag (it
+  only mirrors the root and reaches no one outside that client's chain).
+Tests: `admin::users::profiles::live::default_profiles_stay_in_their_chain`, `live_mysql::authority_reads_for_user_142`.

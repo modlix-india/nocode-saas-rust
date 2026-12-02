@@ -574,7 +574,14 @@ impl Internal {
         }
         let body_client = p.client_id.unwrap_or_default();
         self.settle_profile_target(&mut p, body_client, app_id).await?;
-        let h = self.dir().hierarchy(p.client_id.unwrap_or_default()).await?;
+        if p.default_profile && !self.may_save_default_profile(ca, &p, app_id).await? {
+            return Err(AuthError::literal(
+                StatusCode::FORBIDDEN,
+                "SEC.DEFAULT_PROFILE_FORBIDDEN",
+                "Only SYSTEM or the app owner may save a default profile",
+            ));
+        }
+        let h =self.dir().hierarchy(p.client_id.unwrap_or_default()).await?;
         self.check_profile_name(&mut p, &h).await?;
         self.drop_missing_roles(p.arrangement.as_mut()).await?;
         if !self.has_access_to_roles(app_id, &h, &Self::distinct_role_ids(p.arrangement.as_ref())?).await? {
@@ -589,6 +596,18 @@ impl Internal {
         self.fill_profile_arrangements(&mut saved).await?;
         self.evict_profile(&saved).await?;
         Ok(saved)
+    }
+
+    /// PLAT-298 (2026-12-02, Kiran: "Owner and SYSTEM"): a default profile reaches every user of the
+    /// app without a profile in it, so only SYSTEM or the app owner's client may save one. Another
+    /// client may still save its override of a root that is already a default: the flag only
+    /// mirrors the root's, and the copy reaches no one outside that client's own chain.
+    async fn may_save_default_profile(&self, ca: &ContextAuth, p: &Profile, app_id: u64) -> AuthResult<bool> {
+        if ca.is_system_client() || self.dir().app_by_id(app_id).await?.client_id == ca.user.client_id() {
+            return Ok(true);
+        }
+        let Some(root_id) = p.root_profile_id else { return Ok(false) };
+        Ok(self.db.profile(root_id).await?.is_some_and(|r| r.root_profile_id.is_none() && r.default_profile))
     }
 
     /// `evictAuthoritiesAndProfileCache`.
@@ -974,6 +993,56 @@ mod live {
         // SYSTEM, which manages ZZRUL, still deletes it.
         assert!(s.profile_delete(&sys, parent).await.unwrap());
         assert!(!exists(parent).await);
+        fx.finish().await;
+    }
+
+    /// PLAT-298: a default profile reaches only the users of its own client chain (or every user,
+    /// when the app owner made it), and only SYSTEM or the app owner may save one.
+    #[tokio::test]
+    async fn default_profiles_stay_in_their_chain() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let run = fx.run.clone();
+        let store = s.dir().store.clone();
+        let app = s.dir().app_by_id(2).await.unwrap();
+        let code = app.app_code.clone();
+        let edit = &["Authorities.Profile_CREATE", "Authorities.Profile_UPDATE", "Authorities.Profile_READ", "Authorities.Client_UPDATE"];
+        let refused = |r: AuthResult<Profile>| r.unwrap_err().code() == "SEC.DEFAULT_PROFILE_FORBIDDEN";
+        let chain_m = s.dir().hierarchy(m).await.unwrap().client_ids();
+        let chain_i = s.dir().hierarchy(i).await.unwrap().client_ids();
+        let before_i = store.default_profile_ids(Some(&code), &chain_i).await.unwrap();
+
+        // SYSTEM makes a default for ZZRUM: ZZRUM's users get it, its sibling ZZRUI's do not.
+        let on_m = s.profile_create(&sys, body(json!({"appId": 2, "clientId": m, "name": format!("zz dfm {run}"), "defaultProfile": true}))).await.unwrap().id.unwrap();
+        assert!(store.default_profile_ids(Some(&code), &chain_m).await.unwrap().contains(&on_m));
+        assert!(!store.default_profile_ids(Some(&code), &chain_i).await.unwrap().contains(&on_m), "a sibling's default");
+        assert!(!store.default_profile_ids(Some(&code), &[NONE]).await.unwrap().contains(&on_m), "another tree");
+        let (um, ui) = (fx.user(m, "dfm").await, fx.user(i, "dfi").await);
+        assert!(store.user_has_any_profile(um.id, &code).await.unwrap(), "its own chain's default opens the app");
+        if before_i.is_empty() {
+            assert!(!store.user_has_any_profile(ui.id, &code).await.unwrap(), "a sibling's default opens nothing");
+        }
+
+        // ZZRUL is neither SYSTEM nor the app owner: it may not save a default profile...
+        assert_ne!(app.client_id, c);
+        let (a, e) = (fx.user(c, "dfa").await, fx.user(m, "dfe").await);
+        let mut as_c = fx.as_user(&a, "ZZRUL", edit);
+        as_c.user.string_authorities.as_mut().unwrap().push("Authorities.ROLE_Owner".into());
+        let as_m = fx.as_user(&e, "ZZRUM", edit);
+        assert!(refused(s.profile_create(&as_c, body(json!({"appId": 2, "clientId": m, "name": format!("zz dfx {run}"), "defaultProfile": true}))).await));
+        assert!(refused(s.profile_create(&as_c, body(json!({"id": on_m, "appId": 2, "clientId": m, "name": format!("zz dfm {run}"), "defaultProfile": true}))).await));
+        // ...but saves the same profile as an ordinary one.
+        let plain = s.profile_create(&as_c, body(json!({"appId": 2, "clientId": m, "name": format!("zz dfp {run}"), "defaultProfile": false}))).await.unwrap();
+        assert!(!plain.default_profile);
+        // An override of a non-default root may not turn the flag on.
+        let over_plain = body(json!({"rootProfileId": plain.id.unwrap(), "appId": 2, "clientId": m, "name": "", "title": "T", "defaultProfile": true}));
+        assert!(refused(s.profile_create(&as_m, over_plain).await));
+        // Its own copy of a root that is already a default keeps the root's flag.
+        let root_c = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz dfc {run}"), "defaultProfile": true}))).await.unwrap().id.unwrap();
+        let copy = body(json!({"id": root_c, "appId": 2, "clientId": m, "name": "", "title": "Mine", "defaultProfile": true}));
+        let copy = s.profile_create(&as_m, copy).await.unwrap();
+        assert_eq!((copy.root_profile_id, copy.client_id), (Some(root_c), Some(m)));
         fx.finish().await;
     }
 }
