@@ -304,11 +304,13 @@ fi
 # matters: StorageService.validate resolves the storage's schema ref against the
 # app's schemas and reads every storage its relations name, failing the save if
 # either is missing -- so Schema has to go in before Storage, and a storage
-# before the ones pointing at it. Since we chunk uploads, that ordering is ours
+# before the ones pointing at it. A storage's privacy field may name a rule of
+# the app's privacyRules Configurations, which the save checks, so Configuration
+# goes in before Storage too. Since we chunk uploads, that ordering is ours
 # to keep as much as the server's. Keep these lists in step with each service's
 # getServieMap(). Folders not listed here are applied last, sorted.
 TYPE_ORDER_ui="Application Page Style Theme Function Schema Filler URIPath"
-TYPE_ORDER_core="Schema Storage Function Template EventDefinition EventAction Filler"
+TYPE_ORDER_core="Schema Configuration Storage Function Template EventDefinition EventAction Filler"
 
 FAILED_LIST=""
 

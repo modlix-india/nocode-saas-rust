@@ -5,7 +5,7 @@
 //! `getObjectName()` gives the cache names (`FunctionCache_<app>_<name>`, ...), which are the
 //! ones the Java core evicts on save.
 
-use overridable::difference::apply_map;
+use overridable::difference::{apply_map, apply_value, extract_value};
 use overridable::pojo::{map_field, set_opt_map, CloneRule as C, Field, Kind as K, Pojo, OVERRIDABLE_BASE};
 use overridable::{DocType, JMap, JValue};
 
@@ -121,6 +121,14 @@ pub const AUTOMATION: Pojo = Pojo {
     ],
 };
 
+/// `Configuration` (Rust only, see [`crate::configuration`]): one named setting of an app, of a
+/// type from a closed list, its `value` checked by that type. A company's copy overrides the
+/// value only.
+pub const CONFIGURATION: Pojo = Pojo {
+    name: "Configuration",
+    parts: &[OVERRIDABLE_BASE, &[Field::new("type", K::Str, C::Copy), Field::new("value", K::Object, C::Copy)]],
+};
+
 /// `Template`.
 pub const TEMPLATE: Pojo = Pojo {
     name: "Template",
@@ -162,6 +170,10 @@ pub struct ConnectionDoc;
 pub struct EventDefinitionDoc;
 pub struct EventActionDoc;
 pub struct AutomationDoc;
+pub struct ConfigurationDoc;
+
+/// `Configuration`'s collection.
+pub const CONFIGURATION_COLLECTION: &str = "configuration";
 
 /// `Automation`'s collection.
 pub const AUTOMATION_COLLECTION: &str = "automation";
@@ -254,6 +266,37 @@ impl DocType for AutomationDoc {
         Some(this)
     }
     fn extract_difference(&self, this: JMap, _base: &JMap) -> Option<JMap> {
+        Some(this)
+    }
+}
+
+impl DocType for ConfigurationDoc {
+    fn object_name(&self) -> &'static str {
+        "Configuration"
+    }
+    fn collection(&self) -> &'static str {
+        CONFIGURATION_COLLECTION
+    }
+    fn pojo(&self) -> &'static Pojo {
+        &CONFIGURATION
+    }
+    /// The type is the base's; the value merged onto the base's key by key when both are
+    /// objects (a key set to null in the copy is a key the company took out), else the copy's
+    /// value whole, the base's when the copy has none.
+    fn apply_override(&self, mut this: JMap, base: &JMap) -> Option<JMap> {
+        fallback(&mut this, base, "type");
+        let value = apply_value(this.get("value"), base.get("value")).unwrap_or_else(|| base.get("value").cloned().unwrap_or(JValue::Null));
+        this.insert("value".into(), value);
+        Some(this)
+    }
+    /// What the copy changes: the value's difference (null when the same), the type only when
+    /// it differs (the editor refuses that).
+    fn extract_difference(&self, mut this: JMap, base: &JMap) -> Option<JMap> {
+        if this.get("type") == base.get("type") {
+            this.insert("type".into(), JValue::Null);
+        }
+        let value = extract_value(this.get("value"), base.get("value")).unwrap_or(JValue::Null);
+        this.insert("value".into(), value);
         Some(this)
     }
 }

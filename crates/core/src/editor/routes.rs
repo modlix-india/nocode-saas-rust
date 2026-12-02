@@ -50,6 +50,8 @@ pub struct CoreEditor {
     pub workflows: OverridableService<CoreKind>,
     pub actions: OverridableService<CoreKind>,
     pub automations: OverridableService<CoreKind>,
+    /// Rust only (LZT-2828): [`crate::configuration`].
+    pub configurations: OverridableService<CoreKind>,
     pub fillers: OverridableService<Filler>,
     pub transports: Arc<TransportService>,
     pub storage: Arc<StorageOps>,
@@ -72,10 +74,12 @@ impl CoreEditor {
     }
 
     /// `CorePublishService`: storage, connection, template, notification, eventDefinition,
-    /// eventAction, action, workflow, function, schema, filler. Automations (Rust only) go
-    /// last, after everything they name.
+    /// eventAction, action, workflow, function, schema, filler. Configurations (Rust only) go
+    /// first, before the storages whose privacy fields name their rules; automations (Rust
+    /// only) last, after everything they name.
     pub fn publish_services(&self) -> Vec<Arc<dyn AnyService>> {
         vec![
+            Self::any(&self.configurations),
             Self::any(&self.storages),
             Self::any(&self.connections),
             Self::any(&self.templates),
@@ -107,14 +111,18 @@ impl CoreEditor {
             Arc::new(self.transports.documents().clone()),
             Self::any(&self.workflows),
             Self::any(&self.automations),
+            Self::any(&self.configurations),
         ]
     }
 
     /// core's `TransportService`, in import order: schema, storage, function, template,
     /// eventDefinition, eventAction, filler (no connection, notification, action or workflow).
-    /// Automations (Rust only) follow the events and functions they name.
+    /// Configurations (Rust only) go in before the storages that name their privacy rules;
+    /// automations (Rust only) follow the events and functions they name.
+    #[allow(clippy::too_many_arguments)]
     pub fn transport_services(
         schemas: &OverridableService<CoreKind>,
+        configurations: &OverridableService<CoreKind>,
         storages: &OverridableService<CoreKind>,
         functions: &OverridableService<CoreKind>,
         templates: &OverridableService<CoreKind>,
@@ -125,6 +133,7 @@ impl CoreEditor {
     ) -> Vec<Arc<dyn AnyService>> {
         vec![
             Self::any(schemas),
+            Self::any(configurations),
             Self::any(storages),
             Self::any(functions),
             Self::any(templates),
@@ -136,7 +145,7 @@ impl CoreEditor {
     }
 
     /// `CoreIndexService`'s sources, in order.
-    fn index_sources(&self) -> [(&'static str, &OverridableService<CoreKind>); 11] {
+    fn index_sources(&self) -> [(&'static str, &OverridableService<CoreKind>); 12] {
         [
             ("storages", &self.storages),
             ("schemas", &self.schemas),
@@ -149,6 +158,7 @@ impl CoreEditor {
             ("workflows", &self.workflows),
             ("actions", &self.actions),
             ("automations", &self.automations),
+            ("configurations", &self.configurations),
         ]
     }
 }
@@ -169,6 +179,7 @@ pub fn router(st: St) -> Router {
         .merge(lib::overridable_router("/api/core/workflows", st.workflows.clone(), callers.clone()))
         .merge(lib::overridable_router("/api/core/workflow/actions", st.actions.clone(), callers.clone()))
         .merge(lib::overridable_router("/api/core/automations", st.automations.clone(), callers.clone()))
+        .merge(lib::overridable_router("/api/core/configurations", st.configurations.clone(), callers.clone()))
         .merge(lib::overridable_router("/api/core/filler", st.fillers.clone(), callers.clone()))
         .merge(lib::transport_router("/api/core/transports", st.transports.clone(), callers.clone()))
         .merge(lib::version_router("/api/core/versions", st.cx.versions.clone(), callers.clone()))

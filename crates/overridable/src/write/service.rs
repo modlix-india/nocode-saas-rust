@@ -257,6 +257,9 @@ impl<K: Kind> OverridableService<K> {
         let (Some(app), Some(client)) = (non_blank(app), non_blank(client)) else {
             return Ok(false);
         };
+        if let Some(answer) = self.kind().access_for(self.commons(), ca, method, app, client, write).await? {
+            return Ok(answer);
+        }
         let authority = format!("Authorities.{}_{}", self.kind().access_check_name(), method.as_str());
         if !ca.has_authority(&authority) {
             return Ok(false);
