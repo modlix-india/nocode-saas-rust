@@ -1102,6 +1102,43 @@ mod get_authentication_tests {
         assert!(all.contains(&"Authorities.CRM.PROFILE_Crm_Owner".to_string()));
     }
 
+    /// PLAT-292: a role nested two or more levels down (A -> B -> C -> D) is granted, with its
+    /// permissions, whether the top role is held directly or comes through a profile; a cycle in
+    /// the tree ends the walk.
+    #[tokio::test]
+    async fn nested_sub_roles_are_granted_at_any_depth() {
+        let tree = |d: &mut Data| {
+            d.roles.push((5, "Page Export".into(), None));
+            d.roles.push((6, "Page Export CSV".into(), None));
+            d.permissions.push((3, "Page EXPORT".into(), None));
+            d.role_permissions.push((6, 3));
+            // Page Manager (2) -> Page READ (4) -> Page Export (5) -> Page Export CSV (6) -> back to 2.
+            d.sub_roles.extend([(4, 5), (5, 6), (6, 2)]);
+        };
+        let h = harness();
+        h.store.with(|d| {
+            tree(d);
+            d.user_roles.push((11, 2));
+        });
+        let a = h.auth.dir.user_authorities(Some("crm"), 2, 11).await.unwrap();
+        for want in ["Authorities.ROLE_Page_READ", "Authorities.ROLE_Page_Export", "Authorities.ROLE_Page_Export_CSV", "Authorities.Page_EXPORT"] {
+            assert!(a.contains(&want.to_string()), "{want} missing from {a:?}");
+        }
+        assert_eq!(a.iter().filter(|x| *x == "Authorities.ROLE_Page_Manager").count(), 1, "the cycle adds no repeat");
+
+        // The same tree through the default crm profile, for a user holding no role directly
+        // (a fresh harness: the profile's list is cached per client).
+        let h = harness();
+        h.store.with(|d| {
+            tree(d);
+            d.profile_roles.push((3, 2, 0));
+        });
+        let p = h.auth.dir.profile_authorities(Some("crm"), 2, 11).await.unwrap();
+        for want in ["Authorities.ROLE_Page_Export", "Authorities.ROLE_Page_Export_CSV", "Authorities.Page_EXPORT"] {
+            assert!(p.contains(&want.to_string()), "{want} missing from {p:?}");
+        }
+    }
+
     #[tokio::test]
     async fn child_profile_overrides_drop_the_role() {
         let h = harness();

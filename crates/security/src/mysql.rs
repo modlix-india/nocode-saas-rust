@@ -208,22 +208,22 @@ impl Store for MySqlStore {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
+        // A role held directly makes its holder an owner when Owner is that role or sits under
+        // it at any depth (PLAT-292: this looked one level down only).
+        let owner_roles: Vec<u64> = sqlx::query_scalar("SELECT ID FROM security_v2_role WHERE NAME = 'Owner'")
+            .fetch_all(&self.pool)
+            .await?;
+        let granting: Vec<u64> =
+            crate::data::Db::new(self.pool.clone()).role_closure_from(&owner_roles, false).await?.into_iter().collect();
         let mut qb: QueryBuilder<sqlx::MySql> = QueryBuilder::new(
             "SELECT pu.USER_ID FROM security_profile_user pu \
              JOIN security_profile_role pr ON pr.PROFILE_ID = pu.PROFILE_ID \
              JOIN security_v2_role r ON r.ID = pr.ROLE_ID WHERE r.NAME = 'Owner' AND ",
         );
         push_in(&mut qb, "pu.USER_ID", ids);
-        qb.push(
-            " UNION SELECT ur.USER_ID FROM security_v2_user_role ur \
-             JOIN security_v2_role r ON r.ID = ur.ROLE_ID WHERE r.NAME = 'Owner' AND ",
-        );
-        push_in(&mut qb, "ur.USER_ID", ids);
-        qb.push(
-            " UNION SELECT ur.USER_ID FROM security_v2_user_role ur \
-             JOIN security_v2_role_role rr ON rr.ROLE_ID = ur.ROLE_ID \
-             JOIN security_v2_role r ON r.ID = rr.SUB_ROLE_ID WHERE r.NAME = 'Owner' AND ",
-        );
+        qb.push(" UNION SELECT ur.USER_ID FROM security_v2_user_role ur WHERE ");
+        push_in(&mut qb, "ur.ROLE_ID", &granting);
+        qb.push(" AND ");
         push_in(&mut qb, "ur.USER_ID", ids);
         let rows = qb.build().fetch_all(&self.pool).await?;
         rows.iter().map(|r| Ok(r.try_get::<u64, _>(0)?)).collect()
@@ -428,7 +428,8 @@ impl Store for MySqlStore {
     }
 
     async fn user_roles(&self, user_id: u64) -> AuthResult<Vec<NamedRow>> {
-        // RoleV2DAO.getRoleAuthoritiesPerApp: the user's roles and their direct sub-roles.
+        // RoleV2DAO.getRoleAuthoritiesPerApp: the user's roles and their direct sub-roles
+        // (Directory.role_map walks the deeper levels).
         let rows = sqlx::query(
             "SELECT a.APP_CODE, r.NAME, r.ID FROM security_v2_role r LEFT JOIN security_app a ON r.APP_ID = a.ID \
              WHERE r.ID IN (SELECT rr.SUB_ROLE_ID FROM security_v2_role_role rr \
