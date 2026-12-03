@@ -258,9 +258,9 @@ Kept so both implementations answer alike while both run; each is a candidate fi
 - `PATCH clients/{id}` and `PATCH` of a policy run `update(entity)` inside `update(key, fields)`:
   two sox log rows and two client activities per patch. A null for a primitive (`tokenValidityMinutes`)
   is its default, 0.
-- `PUT` of a client, app or policy writes every column of the DTO: what the body leaves out is
-  stored as null (or the DTO's default: a policy's `length` 4, a client's `tokenValidityMinutes`
-  0), except `NOT NULL` columns, which keep their value.
+- `PUT` of a client or app writes every column of the DTO: what the body leaves out is
+  stored as null (or the DTO's default: a client's `tokenValidityMinutes` 0), except `NOT NULL`
+  columns, which keep their value. A policy `PUT` no longer does (see "Policy settings" below).
 - The sox and activity rows these services write have no `CREATED_BY` (Java's detached
   `.subscribe()` carries no security context); apps and policies are created without a creator.
 - `POST clienturls` for a client the caller does not manage answers an empty 200.
@@ -337,6 +337,7 @@ piece 1's user side of it (`admin/users/registration.rs`). Kept as Java has them
 | U5 | Cached objects Java fills in place (`client.activeUsers` and the other counts, a picker's `managagingClient`, a user's `profiles`) | carried by later reads that did not ask for them | only what the request asked for | The same leak as piece 2's and security-internal's; the parity script strips these properties where they were not asked for. |
 | U6 | `USER_INVITED`, `USER_<TYPE>_CHANGED`, `USER_<TYPE>_RESET_DONE`, `USER_OTP_GENERATE` | published on the `events` exchange | published through the unit's `EventSink` (`[events]` / `[otp] publish_events`, off locally: logged) | Locally nothing is published. The invite mail's `urlPrefix` is the invited client's app URL (its `URL` property, else its own newest LIVE URL), else the app's platform address; never another client's URL (see "Invite links use only the invited client's URL" below). |
 | U7 | `GET users/{id}` for a user of another client | `UserService.read` checks only `User_READ`: any holder reads any user by id, whatever the client | the user is answered to SYSTEM, to the user's own client, to a caller whose client manages the user's client at any level (`ClientHierarchy.isManagedBy`; no client-manager role or assignment needed), and to a caller whose client's DIRECT managing client is the user's client, unless that is SYSTEM (the root nobody manages); anyone else (an unrelated or sibling client, a manager above the direct one) gets the 404 a missing id gets | Decided 2026-10-17 as manager-only; widened 2026-10-21 (QA-0482, Kiran: option A): business staff read their partners' and customers' users (deal owners, booking customers) without being client managers, and a partner reads its business's user, which core's `GetUser` already allows (`isRelatedClient`). The 404 does not reveal that the id exists elsewhere. Writes keep the manager check (update, delete, reporting manager, designation). The users list (`UserDAO.filter`) is unchanged and stays Java's. |
+| U8 | `PUT users/{id}`, `PATCH users/{id}` on another user | no authority checked: `caller_manages_client` and the sub-organisation check only, so a line manager (or an Owner) without `User_UPDATE` edited anyone in their line (status and manager too until 2026-10-30; then still names, locale and time zone, with a 200 while the other changes were dropped) | 403 `Access Denied` without `User_UPDATE`, before the user is looked up; one's own record needs no authority (and still keeps its status, designation and manager without `User_UPDATE`) | PLAT-178, decided 2026-12-02 (Kiran: "403 without User_UPDATE"). `DELETE users/{id}` is unchanged: `User_DELETE` alone marks the user deleted. |
 
 ## security-admin piece 1: Java behaviour kept as it is
 
@@ -653,3 +654,47 @@ billing config is ACTIVE, so the plan cards and the Users note show Free from th
 first billable action). A client created before the config was switched on (`ACTIVATED_AT`) gets nothing and stays credits only;
 an INACTIVE config or an app with no config does nothing; a failure is logged and the sign up carries on.
 Tests: `internal_billing::a_new_organisation_gets_its_free_wallet_at_sign_up`, `sign_up_makes_no_wallet_for_old_clients_inactive_or_unconfigured_apps`.
+
+## Social sign-in secrets are neither searchable nor sortable (2026-12-02, PLAT-246)
+
+Java's `GET appRegIntegration` and `POST appRegIntegration/query` filtered and sorted on every column, `intgSecret` too.
+The replies mask the secret (XCLIENT-AUDIT X12), but a filter such as `intgSecret LIKE "GOCSPX-a%"` still changed the count,
+so the secret could be rebuilt a character at a time from the rows a caller sees (own and managed clients). Now a
+condition on `intgSecret` (a plain field or inside a `fieldExpr`) is ignored, as a condition on an unknown field is, and a
+`sort` on it is dropped; the other conditions and sorts still apply. The column stays in the row as stored and read
+(social sign-in reads the secret from it).
+Tests: `admin::clients::integrations::tests::secret_is_not_searchable_or_sortable`,
+`admin::clients::live_tests::cross_client_attacks_from_a_system_host` (a right and a wrong prefix answer the same rows).
+
+## Policy settings: the admin routes show them and a PUT keeps what it leaves out (2026-12-01, PLAT-129)
+
+Java marked most policy settings `WRITE_ONLY` and its `PUT` copied every updatable property from the body, so the
+settings page (Settings, Policies) showed them empty and its Save wrote them back null or false. Now, for
+`clientPasswordPolicy`, `clientPinPolicy` and `clientOtpPolicy`:
+- The signed-in routes (`GET`, `POST query`, `GET {id}`, and the answers of `POST`, `PUT {id}`, `PATCH {id}`) also
+  return `userLockTime`; password `passExpiryInDays`, `passExpiryWarnInDays`, `passHistoryCount`; PIN
+  `reLoginAfterInterval`, `expiryInDays`, `expiryWarnInDays`, `pinHistoryCount`; OTP `constant`, `resendSameOtp`,
+  `noResendAttempts`. The OTP `constantValue` is never returned: `hasConstantValue` (true when a code is stored) stands
+  in for it. `clientId` and `appId` stay out. The anonymous `GET codes/policy` answers as before.
+- `PUT {id}` copies only the keys the body carries: a key left out keeps its stored value (Java wrote null, or the
+  DTO's default; `noFailedAttempts` and `userLockTime` sent as null still become 3 and 15). An empty or null OTP
+  `constantValue` keeps the stored code (a `PATCH` with `""` too), since no route sends the code out to be sent back.
+- The password policy's `percentageName` is stored in and read from `PERCENTAGE_NAME_MATCH`. Java mapped it to a
+  `PERCENTAGE_NAME` column that does not exist, so it was always dropped; it is now also in `codes/policy` when set.
+  Nothing judges a password by it yet.
+Tests: `admin::clients::policies::tests::admin_routes_show_the_write_only_settings_but_never_the_code`,
+`a_put_keeps_what_the_body_leaves_out_and_the_stored_code`, `percentage_name_is_stored_in_its_column`,
+`bodies_and_copies`.
+
+## Default profiles stay with the app owner and the user's own chain (2026-12-02, PLAT-298)
+
+Java gave a user with no profile in an app every profile of that app marked `DEFAULT_PROFILE`, whichever client made it,
+and counted any such profile as access to the app at sign-in and in tokens. Any client that could read an app and
+manage a client below it could save `defaultProfile: true`, so one tenant's default reached the users of every client.
+Now (Kiran's decision: defaults from the "Owner or own chain", saved by "Owner and SYSTEM"):
+- `default_profile_ids` and the default count in `user_has_any_profile` take only the defaults made by the app owner's
+  client or by a client in the user's chain (the user's client and the clients managing it).
+- `POST/PUT app/profiles` with `defaultProfile: true` answers 403 `SEC.DEFAULT_PROFILE_FORBIDDEN` unless the caller is
+  SYSTEM or the app owner's client. A client's own override of a root that is already a default may keep the flag (it
+  only mirrors the root and reaches no one outside that client's chain).
+Tests: `admin::users::profiles::live::default_profiles_stay_in_their_chain`, `live_mysql::authority_reads_for_user_142`.

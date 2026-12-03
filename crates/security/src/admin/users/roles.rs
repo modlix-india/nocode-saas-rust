@@ -8,6 +8,8 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{Map, Value};
 
+use super::arrangement::{self, JMap};
+use super::profiles::PROFILE_CACHE;
 use super::common::{
     not_found, object_body, page_response, patch_error, pre_authorize, pre_authorize_all, refuse, string_value, u64_value, ulong_patch_failure, Fields,
 };
@@ -16,7 +18,7 @@ use crate::caches;
 use crate::condition::{from_params, to_sql, Cond};
 use crate::data::audit::{action, entity_changed, object};
 use crate::data::crud::client_check;
-use crate::data::roles::{role, role_values, ROLE};
+use crate::data::roles::{role, role_values, ArrangementRow, ROLE};
 use crate::dto::Role;
 use crate::errors::AuthResult;
 use crate::jackson::json;
@@ -188,11 +190,24 @@ impl Admin {
         if !self.can_manage_role(ca, &existing).await? {
             return Err(refuse(StatusCode::FORBIDDEN, "forbidden_delete", &[ROLE_NAME]));
         }
-        match self.db.delete_role(id).await {
-            Ok(_) => {}
+        // PLAT-294: the profiles whose authorities change, found while the role's relation rows
+        // still exist (the delete cascades them away), evicted once the delete is in.
+        let ancestors: Vec<u64> = self.db.role_closure(id, false).await?.into_iter().collect();
+        let holders = self.db.profile_ids_with_any_role(&ancestors).await?;
+        let gone = HashMap::from([(id, existing.name.clone())]);
+        let rewritten = match self.db.delete_role(id, |rows| strip_role_lines(rows, &gone)).await {
+            Ok((_, rewritten)) => rewritten,
             Err(sqlx::Error::Database(_)) => return Err(refuse(StatusCode::FORBIDDEN, "delete_role_error", &[])),
             Err(e) => return Err(e.into()),
+        };
+        let service = &self.caches().service;
+        for pid in holders.iter().chain(&rewritten) {
+            service.evict_all_everywhere(&format!("{}{pid}", caches::PROFILE_AUTHS_PREFIX)).await;
         }
+        for pid in &rewritten {
+            service.evict_everywhere(PROFILE_CACHE, &pid.to_string()).await;
+        }
+        service.evict_all_everywhere(caches::USER_ROLES).await;
         entity_changed(&self.db, None, object::ROLE, action::DELETE, id, existing.client_id, CLASS, existing.name.as_deref());
         Ok(())
     }
@@ -360,6 +375,39 @@ impl Admin {
     }
 }
 
+/// PLAT-294: the arrangements to write when a role goes. Each profile loses its lines naming the
+/// role; an override also loses the lines its root lost, as its difference is keyed by the
+/// root's lines and would otherwise leave a line with no role behind. A profile whose JSON does
+/// not read as an arrangement is left as it is.
+fn strip_role_lines(rows: Vec<ArrangementRow>, gone: &HashMap<u64, Option<String>>) -> Vec<(u64, String)> {
+    let parse = |text: &Option<String>| match text.as_deref().map(serde_json::from_str::<Value>) {
+        Some(Ok(Value::Object(m))) => Some(JMap::from_map(&m)),
+        _ => None,
+    };
+    let mut out = Vec::new();
+    let mut removed_in_root: HashMap<u64, Vec<Vec<String>>> = HashMap::new();
+    for (id, _, text) in rows.iter().filter(|r| r.1.is_none()) {
+        let Some(mut arr) = parse(text) else { continue };
+        let Ok(dropped) = arrangement::drop_roles(&mut arr, gone) else { continue };
+        if dropped.changed {
+            out.push((*id, Value::Object(arr.to_map()).to_string()));
+        }
+        removed_in_root.insert(*id, dropped.removed);
+    }
+    for (id, root, text) in rows.iter().filter(|r| r.1.is_some()) {
+        let Some(mut arr) = parse(text) else { continue };
+        let Ok(dropped) = arrangement::drop_roles(&mut arr, gone) else { continue };
+        let mut changed = dropped.changed;
+        for path in root.and_then(|r| removed_in_root.get(&r)).into_iter().flatten() {
+            changed |= arrangement::remove_line(&mut arr, path);
+        }
+        if changed {
+            out.push((*id, Value::Object(arr.to_map()).to_string()));
+        }
+    }
+    out
+}
+
 fn role_json(r: &Role) -> Value {
     r.to_json()
 }
@@ -479,6 +527,29 @@ mod tests {
         let j = Role { id: 1, sub_roles: Some(vec![]), ..Default::default() }.to_json();
         assert!(j.get("subRoles").is_none());
     }
+
+    /// PLAT-294: what a role delete writes. Root 1 loses its leaf line of role 9 and keeps the
+    /// group line as "Nine"; its override 2 (a difference that only switched the leaf off) loses
+    /// that line too; override 3 names role 9 itself; profile 4 does not read and is left alone;
+    /// override 5 of a root that did not change is not written.
+    #[test]
+    fn role_delete_rewrites() {
+        let t = |v: Value| Some(v.to_string());
+        let rows = vec![
+            (1, None, t(json!({"g": {"roleId": 9, "subArrangements": {"a": {"roleId": 5}}}, "leaf": {"roleId": "9"}, "k": {"roleId": 6}}))),
+            (2, Some(1), t(json!({"leaf": {"assignable": false}, "k": {"assignable": false}}))),
+            (3, Some(7), t(json!({"x": {"roleId": 9}, "y": {"roleId": 6}}))),
+            (4, None, Some("[1]".into())),
+            (5, Some(8), t(json!({"leaf": {"assignable": false}}))),
+            (6, None, None),
+        ];
+        let gone = HashMap::from([(9u64, Some("Nine".to_string()))]);
+        let out: HashMap<u64, Value> = strip_role_lines(rows, &gone).into_iter().map(|(id, s)| (id, serde_json::from_str(&s).unwrap())).collect();
+        assert_eq!(out.len(), 3, "{out:?}");
+        assert_eq!(out[&1], json!({"g": {"subArrangements": {"a": {"roleId": 5}}, "name": "Nine"}, "k": {"roleId": 6}}));
+        assert_eq!(out[&2], json!({"k": {"assignable": false}}));
+        assert_eq!(out[&3], json!({"y": {"roleId": 6}}));
+    }
 }
 
 #[cfg(test)]
@@ -567,6 +638,57 @@ mod live {
         s.profile_restrict_client(&sys, empty, c).await.unwrap();
         let own_only = s.assignable_roles(&own, "appbuilder").await.unwrap();
         assert!(own_only.iter().all(|r| r.client_id == Some(c)), "restricted to a profile without roles");
+        fx.finish().await;
+    }
+
+    /// PLAT-294: deleting a role a profile's arrangement names leaves the profile (and the
+    /// client below's override of it) readable and saveable, and a profile already left naming a
+    /// missing role reads and saves healed.
+    #[tokio::test]
+    async fn deleted_role_leaves_profiles_readable() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m) = (&fx.s, fx.c, fx.m);
+        let sys = sys();
+        let run = fx.run.clone();
+        let body = |v: Value| super::super::profiles::profile_from_body(v.as_object().unwrap()).unwrap();
+        let role = |n: &str| Role { client_id: Some(c), name: Some(format!("zz {n} {run}")), ..Default::default() };
+        let (dead, kept) = (s.role_create(&sys, role("d294")).await.unwrap(), s.role_create(&sys, role("k294")).await.unwrap());
+        let arrangement = json!({"g": {"roleId": dead.id, "subArrangements": {"a": {"roleId": kept.id}}}, "leaf": {"roleId": kept.id}});
+        let root = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz p294 {run}"), "arrangement": arrangement}))).await.unwrap().id.unwrap();
+        let flat = json!({"x": {"roleId": dead.id}, "y": {"roleId": kept.id}});
+        let other = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz q294 {run}"), "arrangement": flat}))).await.unwrap().id.unwrap();
+        let off = json!({"g": {"roleId": dead.id, "assignable": false, "subArrangements": {"a": {"roleId": kept.id}}}, "leaf": {"roleId": kept.id}});
+        let below = s.profile_create(&sys, body(json!({"rootProfileId": root, "appId": 2, "clientId": m, "name": "", "arrangement": off}))).await.unwrap().id.unwrap();
+
+        s.role_delete(&sys, dead.id).await.unwrap();
+        for id in [root, other, below] {
+            let sql = format!("SELECT COUNT(*) FROM security_profile WHERE ID = {id} AND JSON_CONTAINS(ARRANGEMENT->'$**.roleId', '{}')", dead.id);
+            assert_eq!(fx.count(&sql).await, 0, "profile {id} still names the deleted role");
+        }
+        let read = s.profile_read(&sys, root).await.unwrap().unwrap().to_json();
+        assert_eq!(read["arrangement"]["g"]["name"], json!(dead.name), "the group keeps the role's name");
+        assert!(read["arrangement"]["g"].get("roleId").is_none());
+        assert_eq!(read["arrangement"]["g"]["subArrangements"]["a"]["roleId"], json!(kept.id));
+        let read = s.profile_read(&sys, other).await.unwrap().unwrap().to_json();
+        assert!(read["arrangement"].get("x").is_none() && read["arrangement"]["y"]["roleId"] == json!(kept.id));
+        let e = fx.user(m, "e294").await;
+        let on_m = fx.as_user(&e, "ZZRUM", &["Authorities.Profile_READ"]);
+        assert_eq!(s.profile_read(&on_m, root).await.unwrap().unwrap().id, Some(below));
+
+        // A profile left naming a missing role (as before this fix): reads, and saves healed.
+        sqlx::query("UPDATE security_profile SET ARRANGEMENT = JSON_SET(ARRANGEMENT, '$.z', JSON_OBJECT('roleId', ?)) WHERE ID = ?")
+            .bind(NONE)
+            .bind(other)
+            .execute(&s.db.pool)
+            .await
+            .unwrap();
+        let read = s.profile_read(&sys, other).await.unwrap().unwrap().to_json();
+        assert!(read["arrangement"].get("z").is_none(), "{read}");
+        let mut again = read.clone();
+        again["arrangement"]["z"] = json!({"roleId": NONE});
+        s.profile_create(&sys, body(again)).await.unwrap();
+        assert_eq!(fx.count(&format!("SELECT COUNT(*) FROM security_profile WHERE ID = {other} AND JSON_CONTAINS(ARRANGEMENT->'$**.roleId', '{NONE}')")).await, 0);
+        assert_eq!(fx.count(&format!("SELECT COUNT(*) FROM security_profile_role WHERE PROFILE_ID = {other} AND ROLE_ID = {}", kept.id)).await, 1);
         fx.finish().await;
     }
 }

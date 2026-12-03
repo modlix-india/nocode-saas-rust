@@ -16,6 +16,7 @@ pub mod messages;
 pub mod meter;
 pub mod ratelimit;
 pub mod security;
+pub mod service_token;
 pub mod telemetry;
 pub mod upstream;
 

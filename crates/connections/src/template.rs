@@ -16,7 +16,7 @@
 //!   Java `DecimalFormat` pattern, booleans), `is_number` and the other `is_*`, `matches`, the
 //!   loop variable ones (`index`, `counter`, `has_next`, `is_last`, `is_first`, `item_parity`),
 //!   `size`, `trim`, `upper_case`, `lower_case`, `cap_first`, `uncap_first`, `contains`,
-//!   `starts_with`, `ends_with`, `c`, `round`, `floor`, `ceiling`, `abs`, `int`.
+//!   `starts_with`, `ends_with`, `c`, `round`, `floor`, `ceiling`, `abs`, `int`, `html`, `url`.
 //!
 //! Anything else (macros, `<#assign>`, `<@...>`, other built-ins) fails to render with a message
 //! naming it, rather than rendering something Java would not. Error messages are not FreeMarker's.
@@ -2170,6 +2170,14 @@ impl<'a> Env<'a> {
                     (Val::Bool(b), None) => Val::Str(b.to_string()),
                     (Val::Str(s), None) => Val::Str(s),
                     (Val::Empty, None) => Val::Str(String::new()),
+                    // Template data is JSON, so a date reaches the template as a string, and
+                    // FreeMarker has no ?string(pattern) for a string either.
+                    (Val::Str(_) | Val::Empty, Some(_)) => {
+                        return Err(format!(
+                            "?string(pattern) formats numbers only, and {} is a string (dates arrive as text: format them before rendering)",
+                            describe(target)
+                        ))
+                    }
                     (v, _) => return Err(format!("?string is not supported here for a {}", v.type_name())),
                 }
             }
@@ -2230,6 +2238,16 @@ impl<'a> Env<'a> {
                     _ => s.ends_with(&a),
                 })
             }
+            "html" => Val::Str(html_escape(&self.string_target(target)?)),
+            "url" => {
+                if args.is_some_and(|a| !a.is_empty()) {
+                    let charset = self.arg_str(args, 0, "url")?;
+                    if !charset.eq_ignore_ascii_case("UTF-8") && !charset.eq_ignore_ascii_case("UTF8") {
+                        return Err(format!("?url supports only the UTF-8 charset, not \"{charset}\""));
+                    }
+                }
+                Val::Str(url_escape(&self.string_target(target)?))
+            }
             "trim" => Val::Str(crate::java::trim(&self.string_target(target)?).to_string()),
             "upper_case" => Val::Str(self.string_target(target)?.to_uppercase()),
             "lower_case" => Val::Str(self.string_target(target)?.to_lowercase()),
@@ -2284,6 +2302,40 @@ fn java_replace_empty(s: &str, to: &str) -> String {
     out
 }
 
+/// `?html` (`StringUtil.XHTMLEnc` under `incompatible_improvements` 2.3.24 and later, which
+/// adds `'` to the four characters older versions escaped).
+fn html_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + s.len() / 8);
+    for c in s.chars() {
+        match c {
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// `?url` (`StringUtil.URLEnc`): letters, digits and `_ - . ! ~ ' ( ) *` stay, everything else
+/// is written as UTF-8 bytes in upper case `%XX` (a space is `%20`, not `+`, and `/` is escaped).
+/// FreeMarker takes the charset from the `url_escaping_charset` or `output_encoding` setting;
+/// this is always UTF-8 (see DIFFERENCES.md item 17).
+fn url_escape(s: &str) -> String {
+    let safe = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'!' | b'~' | b'\''..=b'*');
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for &b in s.as_bytes() {
+        if safe(b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// `BigDecimalEngine.toNumber(String)`.
 fn to_number(s: &str) -> R<Num> {
     match s {
@@ -2317,6 +2369,25 @@ mod tests {
         assert_eq!(render("${(a + b)}", json!({"a": 0.1, "b": 0.2})), "0.3");
         assert_eq!(render("${x!}|${x!\"d\"}", json!({})), "|d");
         assert!(render("${missing}", json!({})).starts_with("ERR"));
+    }
+
+    #[test]
+    fn html_and_url_escaping() {
+        let data = json!({"c": "<b>Tom & \"Jerry's\"</b>", "q": "a b/c?d=é&x=(1)*~!'_-."});
+        assert_eq!(render("${c?html}", data.clone()), "&lt;b&gt;Tom &amp; &quot;Jerry&#39;s&quot;&lt;/b&gt;");
+        assert_eq!(render("${q?url}", data.clone()), "a%20b%2Fc%3Fd%3D%C3%A9%26x%3D(1)*~!'_-.");
+        assert_eq!(render("${q?url(\"UTF-8\")}", data.clone()), render("${q?url}", data.clone()));
+        assert!(render("${q?url(\"ISO-8859-1\")}", data.clone()).starts_with("ERR"));
+        // The default applies first, so a missing value escapes to nothing.
+        assert_eq!(render("[${missing!?html}][${missing!?url}][${missing!\"<x>\"?html}]", json!({})), "[][][&lt;x&gt;]");
+        assert_eq!(render("${n?html}", json!({"n": 1234.5})), "1,234.5");
+        assert!(render("${missing?html}", json!({})).starts_with("ERR"));
+    }
+
+    #[test]
+    fn string_pattern_on_a_date_string_says_why() {
+        let out = render("${d?string(\"dd MMM yyyy\")}", json!({"d": "2026-12-02"}));
+        assert!(out.starts_with("ERR") && out.contains("formats numbers only"), "{out}");
     }
 
     #[test]

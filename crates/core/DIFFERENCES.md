@@ -93,6 +93,25 @@ org is. The client (and every client nested in it: owners' client, managing clie
 security sends none. LeadZumpV2 reads it to pick the deal duplicate check default for orgs
 created from 2026-11-12 (IST). Every other field is unchanged.
 
+## `CoreServices.Event.CreateEvent`: only for clients the caller may act for (2026-12-02, PLAT-556)
+
+Java checked only that a caller existed and that the app/client had the EventDefinition, then
+published the event; core-events then ran that client's EventAction (mail through the client's
+connection, its server functions, with the data the caller chose) under the raiser's
+authentication. So a server function any tenant wrote could raise any app's event for any client.
+
+- **The app and client** now pass the connection functions' acting-client rule (XCLIENT-AUDIT
+  F1): the client owning the running definition's copy (else the token's client) must be the
+  named client, manage it, or be SYSTEM, and the app must be the definition's own app or one
+  that client may read. Otherwise 403 `CORE.EVENT_CLIENT_FORBIDDEN` ("... may not raise events
+  for client X in app Y: ..."), nothing published. An app's functions owned by SYSTEM still raise
+  for any tenant (leadzumptwo's `autoDealEvent` / `waReceive`, adzumptwo's `synRaise`, cxzump's
+  `cxAutoRaise`, all the local callers there are); a partner's function still raises for the
+  clients it manages; a client's function never raises for its manager or a sibling.
+- **A blank `appCode` / `clientCode`** is the caller's app / client in the event published too.
+  Java looked the definition up with them but published them blank, so core-events found no
+  EventAction for the event.
+
 ## Field encryption: `CoreServices.Crypto.EncryptField` / `DecryptField` (2026-11-19, Rust only, CXZ-1961)
 
 Java has no way to keep a value in app data encrypted. Two functions (`crate::field_crypto`,
@@ -122,7 +141,8 @@ Java has no way to show a stored value masked. A storage definition may carry `p
 (`crate::storage::privacy`), kept on create and update (`updatable_fill`), taken whole from the
 base by a client's override, checked on save (each field a path the schema declares, listed once,
 a mask of `full`, `first`, `last` or `middle`, `chars` 1 or more, an `unmaskAuth` that parses,
-functions named `Namespace.name`; a field naming a `rule` is refused until named rules have a home):
+functions named `Namespace.name`; a field naming a `rule` must name one of the app's `privacyRules`
+configurations, see "Configurations" below):
 
 ```json
 "privacyFields": {
@@ -156,6 +176,26 @@ functions named `Namespace.name`; a field naming a `rule` is refused until named
   more) it is replaced by its masked form.
 - Replaces the first cut of LZT-2828 (a key-name filter on the execute route's answer configured
   in core-exec's `[privacy]`), which never shipped.
+
+## Storage clients a signed-in caller names (XCLIENT-AUDIT, 2026-11-28 and 2026-12-01)
+
+Since XCLIENT-AUDIT F2 a signed-in caller naming a client it neither is nor manages is refused
+(FORBIDDEN_CLIENT_CODE), but from inside a stored definition of the app for a client above it.
+That made a signed-in user worse off than a visitor: sitezump.ai's home page reads SYSTEM's blog
+(`clientCode` = the site's client) from the browser, and a signed-in FIN user got 403 where a
+visitor got the rows. Since 2026-12-01 such a client is `Reach::OpenRead` when a visitor of the
+same site could name it (the url's client, SYSTEM, or a client managing the url's):
+
+- only reads (`read`, `read_page`, `aggregate`, the versions, the download rows,
+  `storage_fields`) of a storage without a `readAuth`; a gated one, or one that does not resolve,
+  is refused as before, whatever authorities the caller holds in its own client;
+- a relation expanded, a join or a sub query into a gated storage is refused too;
+- privacy fields mask the rows as they mask a visitor (no `unmaskAuth`, no unmask function);
+- every write, builder operation and batch entry point refuses the client as before.
+
+An app level storage without a `readAuth` is read by any signed-in caller (its table is the url
+client's, which its visitors read anyway). Any other client a signed-in caller names is still
+refused.
 
 ## Automations: a new document kind and its engine (2026-11-19, Rust only)
 
@@ -198,7 +238,8 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   only automations the client owns start on its events (an inherited one, such as the app
   owner's that is not a template, never does); an event a user raised for another client
   (`CreateEvent` allows any `clientCode`) reaches the client's automations only when the user's
-  own client or signed-in site is that client, or the user is SYSTEM; `_AUTOMATION_WAKE` is
+  own client or signed-in site is that client, or the user is SYSTEM (since PLAT-556 `CreateEvent`
+  itself refuses a client the acting client may not act for); `_AUTOMATION_WAKE` is
   taken only from the scheduler (no user on it) and only for a run of the same app, client and
   surface. The run routes show and stop only the caller's own runs (SYSTEM may name a client).
 - **`core:sendNotification`** (built-in): one of the app's notifications (the catalog offers
@@ -223,6 +264,57 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   `dataObject._id` for a storage event), so an automation made by the AI assistant or saved
   before the page filled the path in still records its runs on the deal. The automation's own
   path wins when set; `oncePerSubject` counts by the subject found either way.
+
+## Configurations: a new document kind (2026-12-01, Rust only, LZT-2828)
+
+Java has nothing like it. `Configuration` (`crate::configuration`, `crate::editor::configuration`)
+is a named setting of an app: `name`, `description`, `type` and `value`. An app holds several.
+
+```json
+{ "name": "phoneRules", "appCode": "leadzumptwo", "clientCode": "SYSTEM", "type": "privacyRules",
+  "description": "Who sees customer phone numbers and how they are hidden",
+  "value": { "rules": { "customerPhone": { "mask": "middle", "chars": 6,
+                                            "unmaskAuth": "Authorities.ROLE_CustomerPhone",
+                                            "unmaskFunction": "LeadZumpV2.lzPhoneUnmask" } } } }
+```
+
+- **The document** (core-editor): `/api/core/configurations` with everything the other kinds have
+  (create, read, update, delete, list, versions, draft, fork, publish). Publish-all starts with it
+  (before the storages that name its rules); the app delete, the purges, transport (before
+  Storage, also in `tools/app-transport.sh`), core's index (`configurations`) and the builder's
+  object tree (multi's index) include it.
+- **Types** are a closed list (`TYPES`); an unknown or missing type is refused on save (400), and
+  a configuration's type never changes. `privacyRules`: `value` holds only `rules`, each named by
+  letters, digits, `_` or `-`, with a `mask` and optionally `chars`, `unmaskAuth`,
+  `unmaskFunction`, checked as a privacy field's settings are. A rule defined in two
+  configurations of the app is refused.
+- **No authorities of its own.** The app's own copy (the app owner's, or an EXPLICIT app's
+  explicit owner's) is guarded as the filler is: `Authorities.Application_CREATE` / `_UPDATE` /
+  `_DELETE` and write access to the app for the caller's client (and the copy's). Another
+  client's copy is a company's override of the value: it must stand on the app's copy (else 403),
+  keeps the app's type, and is created, changed and deleted with `Authorities.Application_UPDATE`
+  by the company itself or a client managing it, the company having access (read) to the app;
+  write access to the app is not needed. Builder reads take `Authorities.Application_READ`;
+  version reads map `CONFIGURATION` to `Application`. The platform's own reads need nothing.
+- **Overrides** store only the difference: the value is merged onto the app's key by key (a rule
+  the company leaves out of the value it sends is taken out for it), the type is the app's.
+- **Privacy rules.** A storage's privacy field may name a `rule`. On save it must be one the
+  storage's client sees in the app's `privacyRules` configurations, live or in a draft (else
+  400). On every read of the storage definition (`StorageDefs::storage`,
+  `storage_for_tenant`, so every data route and `CoreServices.Storage.*`) the rule is resolved
+  for the same client and surface, the company's override winning; the field's own `mask`,
+  `chars`, `unmaskAuth` and `unmaskFunction` win over the rule's. A rule that no longer exists,
+  or rules that cannot be read, mask the field fully for everyone but event and automation runs
+  and `realValueFunctions` (no `unmaskAuth`, no unmask function), and a warning is logged. The
+  resolved rules are kept per app, client and surface in the `cmn` cache
+  `ConfigurationRules_<app>`, evicted everywhere on every save, draft, publish and delete of a
+  configuration of the app (and by the purges).
+- **`CoreServices.Configuration.Get`** (`name`): `{value, found}` for the calling app's
+  configuration of that name as the calling client resolves it (its override merged), on the
+  request's surface. The app is the running definition's, else the url's; the client the url's.
+  No authority is asked, and only the calling app's configurations are read. It works only
+  inside a running definition: called straight from the execute route (by anyone, signed in or
+  not) it is refused with 403 (`CORE.SERVER_FUNCTION_ONLY`).
 
 ## D: this unit
 
@@ -350,7 +442,9 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   (`mq.uri`, or `mq.host` with the user and password), events and notifications are logged and
   dropped, and `CreateEvent` / `SendNotification` / storage writes answer as if the broker had
   them. Java always has a broker. The local runs and the parity runs use this, so nothing
-  reaches the local `events` / `notifications` exchanges.
+  reaches the local `events` / `notifications` exchanges. core-events and core-scheduler
+  (while `[core.scheduler] enabled`) refuse to start without a broker instead: a scheduler with
+  publishing off counted every tick and one-off as raised and dropped them (PLAT-686).
 - **D27 an empty answer inside a definition.** Where a Java function completes empty
   (`IsBeingManagedBy*` / `GetClient` with security answering nothing, `Chat` without a security
   context, a `GetClientUsersPage` page security does not answer), core-exec raises 404
@@ -528,7 +622,22 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   `registeredText` when one is kept. At most 300 an hour per company and 10 an hour to one number,
   per core instance. Refusals are answers (`INVALID`, `NO_SMS`, `NOT_ACTIVE`, `LIMIT`,
   `SEND_FAILED`, the last also for a 2xx reply matching `sms.errorWhen`). Answers `sent`, `reason`,
-  `message`, `target`, `text`, `characters`, `parts`. Only inside a server function.
+  `message`, `target`, `text`, `characters`, `parts`. Only inside a server function. A sent
+  message is recorded against the company's `messages.sms` billing meter, one unit per part
+  (`figures {parts, characters}`); a failed record is logged and the answer stays `sent`
+  (PLAT-1646, 2026-12-02).
+- **PLAT-1646 billing producers** (2026-12-02, Rust only). core-editor's 15-minute metering loop
+  also sends `core.storage.count`: for each STORAGE_COUNT meter security lists, the billed
+  client's live rows of `sourceConfig.storageName` (narrowed by `sourceConfig.filter`, a storage
+  condition, when set), with the meter's `meterId`. The rows and the counts run apart; a failure
+  to list one action's instructions still fails the run after the other ran.
+  `CoreServices.Billing.RecordUsage`, `ReverseUsage` and `Allowed` take an optional `clientCode`
+  (the company a webhook, an outbox drain or an outside user's action is for), accepted only when
+  the signed-in or URL client is it or manages it (`doesClientManageClientCode`); otherwise
+  `Allowed` and `ReverseUsage` fail with 403 `CORE.BILLING_CLIENT_FORBIDDEN`. `RecordUsage` never
+  fails the run any more: a refused client or a security error answers `recorded` false and is
+  logged (a use is recorded after the fact; a failed outbox send would be retried and the message
+  sent twice).
 - **D56 `CoreServices.Security.GetUsersOrg` and `GetClientOrg`** (2026-11-14, Rust only, HRMS
   phase 3). `GetUsersOrg(ids)` (at most 1000) answers `users`, `{<userId>: {reportingTo,
   designationId, designationName, departmentId, departmentName}}` for users of the signed-in
@@ -575,6 +684,15 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   (`deploy/pdf-render/docx_html.py`: CSS inlined, flex and columns as tables, `@page` as the page,
   the running header and footer as Word headers and footers, "Page x of y" as fields). Close to the
   PDF, not identical: no text fallback, so a sidecar that is down or cannot convert is an error.
+- **D61 Remote repositories need a live entity-processor** (2026-12-02, Rust only, PLAT-502). An
+  app listed in `core_remote_repositories` gets entity-processor's functions and schemas only while
+  that upstream has somewhere to send to: a fixed address, or a `lighthouse:` name with an UP
+  instance. entity-processor retired on 2026-10-18 but the default upstream is still
+  `lighthouse:ENTITY-PROCESSOR`, so every lookup that reached the remote source (a function or
+  schema not found locally, and every `repositoryFilter`) answered 500 "no UP instance of
+  ENTITY-PROCESSOR in lighthouse". Now those rows are ignored: a missing name is not found (404)
+  and the lists hold the local definitions only. Java called the service and failed the same way
+  when it was down.
 
 ### Step 4: core-scheduler and core-events (the Java `worker` retired)
 
@@ -662,8 +780,9 @@ parity tools do not cover them and the unit tests run every job against fake ser
 - **P2 the guard.** Each runs only when `context::event_action()` is set (only core-events sets
   it, around one EventAction's tasks), that action is app `platform` and client `SYSTEM`
   (compared exactly), the caller is the event runner (`Authorities._Event_Runner`: the event was
-  raised without a caller, by the scheduler; `CoreServices.Event.CreateEvent` lets any server
-  function raise any app's event for any client, carrying the raiser's authentication), and no
+  raised without a caller, by the scheduler; `CoreServices.Event.CreateEvent` lets a server
+  function raise an app's event for a client it may act for (any, when SYSTEM owns the function),
+  carrying the raiser's authentication), and no
   definition owned by another app is running (`context::owner_app_code()` is none or
   `platform`). Otherwise 403 "CoreServices.Platform.<name> runs only as a task of the platform
   app's events", before the arguments are read and with no call made: the execute route (signed

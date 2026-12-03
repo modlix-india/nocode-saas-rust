@@ -11,7 +11,11 @@
 //!   cap on a storage's rows (one project, one ad account), which security cannot count.
 //!
 //! The client billed is the signed-in user's, or for an anonymous caller (a public form) the
-//! URL's; the app is the URL's. Neither is a parameter, so a function cannot bill someone else.
+//! URL's; the app is the URL's, never a parameter. An optional `clientCode` names another client
+//! (PLAT-1646, Kiran 2026-12-02): the company a webhook, an outbox drain or an outside user's
+//! action is for. It is taken only when it is the signed-in or URL client, or one of them manages
+//! it, so a function can bill only within its own hierarchy. Any other client fails `Allowed` and
+//! `ReverseUsage` (403); `RecordUsage` never fails the run (see [`RecordUsage::run`]).
 
 use std::sync::Arc;
 
@@ -22,7 +26,7 @@ use kirun::{Map as KMap, Value};
 use serde_json::json;
 
 use super::arg_string;
-use super::support::{definition_context_authentication, output_map, required_argument, Java, JavaFunction};
+use super::support::{definition_context_authentication, forbidden, output_map, required_argument, Java, JavaFunction};
 use crate::auth::Authentication;
 use crate::clients::SecurityCalls;
 use crate::error::CoreError;
@@ -49,6 +53,28 @@ pub fn billed(ca: &Authentication) -> Option<(String, String)> {
     Some((app, client?.to_string()))
 }
 
+/// The (app, client) to bill: [`billed`], or the named `clientCode` when the signed-in or URL
+/// client is it or manages it. `None` when there is no app or client at all.
+pub async fn billed_for(ca: &Authentication, security: &SecurityCalls, named: Option<&str>) -> Result<Option<(String, String)>, CoreError> {
+    let Some((app, default)) = billed(ca) else { return Ok(None) };
+    let Some(named) = named.filter(|n| *n != default) else { return Ok(Some((app, default))) };
+    let mut managers: Vec<&str> = Vec::new();
+    for c in [ca.client_code().filter(|_| ca.is_authenticated()), ca.url_client_code()].into_iter().flatten() {
+        if c == named {
+            return Ok(Some((app, named.to_string())));
+        }
+        if !managers.contains(&c) {
+            managers.push(c);
+        }
+    }
+    for m in managers {
+        if security.does_client_manage_client_code(m, named).await?.unwrap_or(false) {
+            return Ok(Some((app, named.to_string())));
+        }
+    }
+    Err(forbidden("CORE.BILLING_CLIENT_FORBIDDEN", format!("Billing for {named} is not allowed from here.")))
+}
+
 fn meter_key(args: &KMap<Value>) -> Result<String, CoreError> {
     optional(args, "meterKey")?.ok_or_else(|| required_argument("meterKey"))
 }
@@ -65,11 +91,22 @@ impl JavaFunction for RecordUsage {
         "CoreServices.Billing.RecordUsage"
     }
 
+    /// A use is recorded after the thing happened (a message sent, a lead saved), so billing
+    /// trouble never fails the run: a refused `clientCode` or an unreachable security answers
+    /// `recorded` false and is logged, and the caller's work stands (a failed outbox send would
+    /// otherwise be retried and the message sent twice).
     async fn run(&self, args: &KMap<Value>) -> Result<FunctionOutput, CoreError> {
         let key = meter_key(args)?;
         let ca = definition_context_authentication("RecordUsage")?;
-        let Some((app, client)) = billed(&ca) else {
-            return Ok(output_map([("recorded", Value::Bool(false)), ("overLimit", Value::Bool(false)), ("charged", Value::from(0))]));
+        let not_recorded = || output_map([("recorded", Value::Bool(false)), ("overLimit", Value::Bool(false)), ("charged", Value::from(0)), ("suspended", Value::Bool(false))]);
+        let named = optional(args, "clientCode")?;
+        let (app, client) = match billed_for(&ca, &self.0, named.as_deref()).await {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(not_recorded()),
+            Err(e) => {
+                tracing::error!(meter = key, client = named.as_deref().unwrap_or(""), error = %e.text(), "usage NOT RECORDED: client refused");
+                return Ok(not_recorded());
+            }
         };
         let figures = match args.get("figures") {
             Some(Value::Object(m)) => Value::Object(m.clone()),
@@ -79,7 +116,13 @@ impl JavaFunction for RecordUsage {
         if let Some(q) = args.get("quantity").filter(|q| !q.is_null()) {
             body["quantity"] = q.clone();
         }
-        let r = self.0.billing_record(&body).await?.unwrap_or_else(|| json!({}));
+        let r = match self.0.billing_record(&body).await {
+            Ok(r) => r.unwrap_or_else(|| json!({})),
+            Err(e) => {
+                tracing::error!(meter = key, app, client, error = %e.text(), "usage NOT RECORDED: security did not take it");
+                return Ok(not_recorded());
+            }
+        };
         Ok(output_map([
             ("recorded", as_bool(&r, "recorded")),
             ("overLimit", as_bool(&r, "overLimit")),
@@ -101,7 +144,7 @@ impl JavaFunction for ReverseUsage {
         let key = meter_key(args)?;
         let reference = optional(args, "reference")?.ok_or_else(|| required_argument("reference"))?;
         let ca = definition_context_authentication("ReverseUsage")?;
-        let Some((app, client)) = billed(&ca) else {
+        let Some((app, client)) = billed_for(&ca, &self.0, optional(args, "clientCode")?.as_deref()).await? else {
             return Ok(output_map([("reversed", Value::Bool(false)), ("reason", Value::from("no app or client"))]));
         };
         let body = json!({"clientCode": client, "appCode": app, "meterKey": key, "reference": reference});
@@ -127,7 +170,7 @@ impl JavaFunction for Allowed {
             _ => None,
         };
         let ca = definition_context_authentication("Allowed")?;
-        let Some((app, client)) = billed(&ca) else {
+        let Some((app, client)) = billed_for(&ca, &self.0, optional(args, "clientCode")?.as_deref()).await? else {
             return Ok(output_map([("allowed", Value::Bool(true)), ("reason", Value::Null)]));
         };
         let r = self.0.billing_allowed(&app, &client, key.as_deref(), model.as_deref(), count).await?.unwrap_or_else(|| json!({"allowed": true}));

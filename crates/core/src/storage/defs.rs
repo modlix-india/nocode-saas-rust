@@ -17,6 +17,7 @@ use mongodb::bson::{doc, Bson, Document as BsonDocument};
 use overridable::{DocType, JMap, JValue};
 use platform::cache::LocalCaches;
 
+use crate::configuration::PrivacyRules;
 use crate::context;
 use crate::docs::{ConnectionDoc, EventDefinitionDoc, StorageDoc};
 use crate::error::CoreError;
@@ -108,6 +109,9 @@ pub struct StorageDefs {
     defs: Arc<Definitions>,
     core_schemas: Arc<dyn SchemaSource>,
     references: Arc<LocalCaches<String, ReferenceIndex>>,
+    /// Rust only (LZT-2828): each app's privacy rules as a client resolves them, per client and
+    /// surface, in `ConfigurationRules_<app>` ([`crate::configuration`]).
+    rules: Arc<LocalCaches<String, Arc<PrivacyRules>>>,
 }
 
 /// An overridable document's map as an engine value.
@@ -136,8 +140,9 @@ impl StorageDefs {
         defs: Arc<Definitions>,
         core_schemas: Arc<dyn SchemaSource>,
         references: Arc<LocalCaches<String, ReferenceIndex>>,
+        rules: Arc<LocalCaches<String, Arc<PrivacyRules>>>,
     ) -> Self {
-        Self { defs, core_schemas, references }
+        Self { defs, core_schemas, references, rules }
     }
 
     pub fn definitions(&self) -> &Arc<Definitions> {
@@ -156,12 +161,54 @@ impl StorageDefs {
         Ok(r.map(|r| r.entity.clone()))
     }
 
-    /// `StorageService.read(name, appCode, clientCode)`.
+    /// `StorageService.read(name, appCode, clientCode)`, its privacy fields' named rules
+    /// resolved for the same client and surface (Rust only, LZT-2828).
     pub async fn storage(&self, name: &str, app_code: &str, client_code: &str) -> Result<Option<Storage>, CoreError> {
-        match self.read(&StorageDoc, name, app_code, client_code).await? {
-            Some(e) => Ok(Some(storage_of(&e)?)),
-            None => Ok(None),
+        let Some(e) = self.read(&StorageDoc, name, app_code, client_code).await? else { return Ok(None) };
+        let mut s = storage_of(&e)?;
+        if s.privacy_fields.as_ref().is_some_and(crate::configuration::names_rules) {
+            let auth = context::authentication();
+            let url_client = auth.url_client_code().map(str::to_string).unwrap_or_else(|| client_code.to_string());
+            let served = self.defs.store().served_client_code(Some(&auth.ca), app_code, client_code).await;
+            self.resolve_rules(&mut s, app_code, &url_client, &served, context::is_draft()).await;
         }
+        Ok(Some(s))
+    }
+
+    /// Rust only (LZT-2828): the app's privacy rules as `client` resolves them on the surface,
+    /// cached until a configuration of the app is saved.
+    pub async fn privacy_rules(&self, app_code: &str, url_client: &str, client: &str, draft: bool) -> anyhow::Result<Arc<PrivacyRules>> {
+        let key = if draft { format!("{client}:draft") } else { client.to_string() };
+        let (store, app, url, c) = (self.defs.store().clone(), app_code.to_string(), url_client.to_string(), client.to_string());
+        let v = self
+            .rules
+            .get_or_load(&crate::configuration::rules_cache_name(app_code), key, || async move {
+                Ok::<_, anyhow::Error>(Some(Arc::new(crate::configuration::privacy_rules(&store, &app, &url, &c, draft).await?)))
+            })
+            .await?;
+        Ok(v.unwrap_or_default())
+    }
+
+    /// The storage's privacy fields with their named rules applied; rules that cannot be read
+    /// mask those fields fully (fail closed).
+    async fn resolve_rules(&self, s: &mut Storage, app_code: &str, url_client: &str, client: &str, draft: bool) {
+        let rules = match self.privacy_rules(app_code, url_client, client, draft).await {
+            Ok(r) => Some(r),
+            Err(e) => {
+                tracing::warn!(app = app_code, client, storage = s.name.as_str(), error = %e, "privacy rules could not be read: fields naming a rule are masked fully");
+                None
+            }
+        };
+        let name = s.name.clone();
+        if let Some(p) = s.privacy_fields.as_mut() {
+            crate::configuration::apply_privacy_rules(p, rules.as_deref(), app_code, &name);
+        }
+    }
+
+    /// Rust only (LZT-2828): `CoreServices.Configuration.Get`'s read: the configuration as the
+    /// client resolves it, on the request's surface.
+    pub async fn configuration(&self, name: &str, app_code: &str, client_code: &str) -> Result<Option<JMap>, CoreError> {
+        self.read(&crate::docs::ConfigurationDoc, name, app_code, client_code).await
     }
 
     /// `StorageService.readForTenant`: `readInternal(name, appCode, clientCode)`, the client
@@ -169,10 +216,12 @@ impl StorageDefs {
     pub async fn storage_for_tenant(&self, name: &str, app_code: &str, client_code: &str, draft: bool)
         -> Result<Option<Storage>, CoreError> {
         let r = self.defs.store().read(&StorageDoc, name, app_code, client_code, client_code, draft).await?;
-        match r {
-            Some(r) => Ok(Some(storage_of(&r.entity)?)),
-            None => Ok(None),
+        let Some(r) = r else { return Ok(None) };
+        let mut s = storage_of(&r.entity)?;
+        if s.privacy_fields.as_ref().is_some_and(crate::configuration::names_rules) {
+            self.resolve_rules(&mut s, app_code, client_code, client_code, draft).await;
         }
+        Ok(Some(s))
     }
 
     /// `ConnectionService.read(name, appCode, clientCode, type)`: of that type, the client's
@@ -434,7 +483,7 @@ mod tests {
         let deps: Arc<LocalCaches<String, Arc<Vec<String>>>> = cache.family();
         deps.insert("appDepList", "app".to_string(), Arc::new(Vec::new())).await;
         let definitions = Arc::new(Definitions::new(store, security, deps, std::time::Duration::from_secs(5)));
-        let defs = Arc::new(StorageDefs::new(definitions, crate::state::Builtins::core_schemas(), cache.family()));
+        let defs = Arc::new(StorageDefs::new(definitions, crate::state::Builtins::core_schemas(), cache.family(), cache.family()));
 
         let schema = |props: serde_json::Value| -> JMap {
             let v = serde_json::json!({"name": "App.Thing", "appCode": "app", "clientCode": "SYSTEM", "version": 1,
@@ -466,6 +515,80 @@ mod tests {
         // A request on the live surface still builds a draft table from the draft.
         let on_draft = crate::context::with_surface(false, hooks.resolved_schema_on(&storage, true)).await;
         assert_eq!(keys(on_draft), ["a", "b"]);
+    }
+
+    /// Rust only (LZT-2828): a privacy field's named rule is resolved at read time from the
+    /// app's privacyRules configurations as the reading client resolves them (its company's
+    /// override winning, the field's own settings over the rule's); a rule that is gone masks
+    /// the field fully; the resolved rules are cached until a configuration save evicts them.
+    #[tokio::test]
+    async fn privacy_rules_resolve_per_client_and_fail_closed() {
+        use appdata::model::MaskKind;
+        use overridable::backend::{FakeDirectory, MemBackend};
+        use overridable::write::persist::to_document;
+
+        let mem = Arc::new(MemBackend::new());
+        let dir = Arc::new(FakeDirectory::new());
+        dir.set(|a| {
+            a.chains.insert("SYSTEM".into(), vec!["SYSTEM".into()]);
+            a.chains.insert("FIN2".into(), vec!["SYSTEM".into(), "FIN2".into()]);
+        });
+        let cache = platform::cache::CacheService::new("cmn", "evictionChannel", None).unwrap();
+        let store = overridable::Store::with_parts(mem.clone(), dir, &cache).unwrap();
+        let security = platform::security::SecurityClient::new(platform::upstream::Upstream::fixed(&["http://127.0.0.1:1"]), 0).unwrap();
+        let deps: Arc<LocalCaches<String, Arc<Vec<String>>>> = cache.family();
+        let definitions = Arc::new(Definitions::new(store, security, deps, std::time::Duration::from_secs(5)));
+        let defs = StorageDefs::new(definitions, crate::state::Builtins::core_schemas(), cache.family(), cache.family());
+
+        let j = |v: serde_json::Value| -> JMap {
+            match overridable::json::parse(v.to_string().as_bytes()).unwrap() {
+                JValue::Object(m) => m,
+                _ => unreachable!(),
+            }
+        };
+        let put = |collection: &str, pojo: &overridable::pojo::Pojo, v: serde_json::Value| {
+            let id = mem.put_raw(collection, to_document(pojo, &j(v), None, &[]));
+            overridable::bson_conv::to_java_string(&id).java_to_string()
+        };
+        put("configuration", &crate::docs::CONFIGURATION, serde_json::json!({"name": "phoneRules", "appCode": "app", "clientCode": "SYSTEM", "version": 1,
+            "type": "privacyRules", "value": {"rules": {"customerPhone": {"mask": "middle", "chars": 6, "unmaskAuth": "Authorities.ROLE_Phone", "unmaskFunction": "App.unmask"}}}}));
+        put("configuration", &crate::docs::CONFIGURATION, serde_json::json!({"name": "phoneRules", "appCode": "app", "clientCode": "FIN2", "baseClientCode": "SYSTEM", "version": 1,
+            "value": {"rules": {"customerPhone": {"mask": "full", "chars": null}}}}));
+        put("storage", &crate::docs::STORAGE, serde_json::json!({"name": "deals", "appCode": "app", "clientCode": "SYSTEM", "version": 1, "uniqueName": "app_system_deals",
+            "privacyFields": {"fields": [{"field": "phone", "rule": "customerPhone"}, {"field": "alt", "rule": "customerPhone", "mask": "last"},
+                                         {"field": "fax", "rule": "customerFax", "unmaskAuth": "Authorities.ROLE_Fax"}, {"field": "own", "mask": "first"}]}}));
+
+        let fields = |s: Storage| s.privacy_fields.unwrap().fields;
+        let system = fields(defs.storage_for_tenant("deals", "app", "SYSTEM", false).await.unwrap().unwrap());
+        assert_eq!((system[0].mask, system[0].chars, system[0].unmask_auth.as_deref(), system[0].unmask_function.as_deref()), (Some(MaskKind::Middle), Some(6), Some("Authorities.ROLE_Phone"), Some("App.unmask")));
+        assert_eq!((system[1].mask, system[1].chars), (Some(MaskKind::Last), Some(6)), "the field's own mask wins");
+        assert_eq!((system[2].mask, system[2].unmask_auth.as_deref(), system[2].unmask_function.as_deref()), (Some(MaskKind::Full), None, None), "a rule that is gone masks fully");
+        assert_eq!(system[3].mask, Some(MaskKind::First));
+        assert_eq!(crate::storage::privacy::masked_form(&Value::from("+919800012345"), &system[2]), Value::from("*************"));
+
+        // The company's override wins for its own reads only.
+        let fin2 = fields(defs.storage_for_tenant("deals", "app", "FIN2", false).await.unwrap().unwrap());
+        assert_eq!((fin2[0].mask, fin2[0].chars, fin2[0].unmask_auth.as_deref()), (Some(MaskKind::Full), None, Some("Authorities.ROLE_Phone")));
+        // The request path reads the same way.
+        let via_read = fields(defs.storage("deals", "app", "SYSTEM").await.unwrap().unwrap());
+        assert_eq!(via_read[0].mask, Some(MaskKind::Middle));
+
+        // Cached: a change is seen once a configuration save evicts the app's rules.
+        mem.put_raw("configuration", to_document(&crate::docs::CONFIGURATION, &j(serde_json::json!({"name": "faxRules", "appCode": "app", "clientCode": "SYSTEM", "version": 1,
+            "type": "privacyRules", "value": {"rules": {"customerFax": {"mask": "last", "chars": 4}}}})), None, &[]));
+        let still = fields(defs.storage_for_tenant("deals", "app", "SYSTEM", false).await.unwrap().unwrap());
+        assert_eq!(still[2].mask, Some(MaskKind::Full));
+        cache.evict_all_everywhere(&crate::configuration::rules_cache_name("app")).await;
+        let now = fields(defs.storage_for_tenant("deals", "app", "SYSTEM", false).await.unwrap().unwrap());
+        assert_eq!((now[2].mask, now[2].chars, now[2].unmask_auth.as_deref()), (Some(MaskKind::Last), Some(4), Some("Authorities.ROLE_Fax")));
+
+        // `CoreServices.Configuration.Get`'s read: the merged value for the client.
+        let got = defs.configuration("phoneRules", "app", "FIN2").await.unwrap().unwrap();
+        assert_eq!(got.get("type"), Some(&JValue::Str("privacyRules".into())));
+        let phone = got["value"].as_object().unwrap()["rules"].as_object().unwrap()["customerPhone"].as_object().unwrap().clone();
+        assert_eq!(phone.get("mask"), Some(&JValue::Str("full".into())));
+        assert!(phone.get("chars").is_none());
+        assert!(defs.configuration("nope", "app", "FIN2").await.unwrap().is_none());
     }
 
     #[test]

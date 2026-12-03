@@ -275,10 +275,11 @@ impl Directory {
     /// `ProfileService.getProfileAuthorities(appCode, clientId, userId)`.
     pub async fn profile_authorities(&self, app_code: Option<&str>, client_id: u64, user_id: u64) -> AuthResult<Vec<String>> {
         let mut ids = self.store.profile_ids(app_code, user_id).await?;
-        if ids.is_empty() {
-            ids = self.store.default_profile_ids(app_code).await?;
-        }
         let h = self.hierarchy(client_id).await?;
+        if ids.is_empty() {
+            // PLAT-298: only the owner's defaults and the ones of the user's own chain.
+            ids = self.store.default_profile_ids(app_code, &h.client_ids()).await?;
+        }
         let mut lists = Vec::new();
         for pid in hash_set_order_u64(ids) {
             lists.push((*self.profile_authorities_of(pid, h.clone()).await?).clone());

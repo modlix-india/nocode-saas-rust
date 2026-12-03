@@ -514,16 +514,28 @@ pub struct Masker<'a> {
     pub answers: &'a UnmaskAnswers,
     pub app: &'a str,
     pub client: &'a str,
+    /// A signed-in caller reading another client's ungated storage (the storage service's
+    /// `Reach::OpenRead`): masked as a visitor is (rule 5), whatever it holds in its own client.
+    pub as_visitor: bool,
 }
 
 impl Masker<'_> {
+    /// The request's caller as the rules see it for this read.
+    fn caller(&self, p: &PrivacyFields) -> Caller {
+        let mut c = Caller::now(p);
+        if self.as_visitor {
+            c.signed_in = false;
+        }
+        c
+    }
+
     /// `rows` of `storage` as the caller may see them.
     pub async fn mask_rows(&self, storage: &Storage, rows: &mut [Document], view: RowView) {
         let Some(p) = storage.privacy() else { return };
         if rows.is_empty() {
             return;
         }
-        let caller = Caller::now(p);
+        let caller = self.caller(p);
         if caller.event_run {
             return;
         }
@@ -656,7 +668,7 @@ impl Masker<'_> {
         let mut add = |storage: &Storage, path: &str, at: Vec<String>| {
             let Some(p) = storage.privacy() else { return };
             let Some(f) = p.fields.iter().find(|f| plain_path(&f.field) == path) else { return };
-            let s = match sight(f, &Caller::now(p)) {
+            let s = match sight(f, &self.caller(p)) {
                 Sight::Ask(_) => Sight::Masked,
                 other => other,
             };

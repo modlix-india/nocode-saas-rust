@@ -8,7 +8,8 @@
 //! | `GET appRegIntegration`, `POST appRegIntegration/query`, `GET appRegIntegration/{id}` | `Integration_READ` |
 //!
 //! `intgSecret` is write only: every reply masks it. Writes and the read by id are limited to the
-//! caller's own and managed clients (XCLIENT-AUDIT X12, X12b).
+//! caller's own and managed clients (XCLIENT-AUDIT X12, X12b). It is neither searchable nor
+//! sortable either, so a page filter cannot rebuild it (PLAT-246).
 //! | `DELETE appRegIntegration/{id}` | `Integration_DELETE` |
 //! | `GET transports/makeTransport`, `POST transports/createAndApply` | signed in: always empty |
 
@@ -153,10 +154,40 @@ pub async fn delete(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<u64
     Ok(n)
 }
 
-/// `readPageFilter`: the client-check restriction, then the page.
+/// The columns a page filter may name: [`INTEGRATION`]'s filter columns without `INTG_SECRET`
+/// (PLAT-246). A filter on `intgSecret` (also inside a `fieldExpr`) is then ignored, like a filter
+/// on any unknown field, so prefix searches cannot rebuild the masked secret. `INTEGRATION.filter`
+/// keeps the column: it is also the SELECT list, and social sign-in reads the secret through it.
+static SEARCH: Table = Table {
+    name: "security_app_reg_integration",
+    columns: &[
+        ("ID", ColType::Num),
+        ("APP_ID", ColType::Num),
+        ("CLIENT_ID", ColType::Num),
+        ("PLATFORM", ColType::Enum),
+        ("INTG_ID", ColType::Str),
+        ("LOGIN_URI", ColType::Str),
+        ("SIGNUP_URI", ColType::Str),
+        ("CREATED_BY", ColType::Num),
+        ("CREATED_AT", ColType::Ts),
+        ("UPDATED_BY", ColType::Num),
+        ("UPDATED_AT", ColType::Ts),
+    ],
+};
+
+/// The page request with every sort the search may not use dropped: ordering by `intgSecret`
+/// against rows of known secrets leaks it as well as a filter does (PLAT-246).
+fn searchable(pageable: &Pageable) -> Pageable {
+    let mut p = pageable.clone();
+    p.sort.retain(|o| SEARCH.column(&o.property).is_some());
+    p
+}
+
+/// `readPageFilter`: the client-check restriction, then the page. The secret is neither
+/// searchable nor sortable (PLAT-246) and every row comes back masked (X12).
 pub async fn page(s: &AdminState, ca: &ContextAuth, pageable: &Pageable, cond: Option<&crate::condition::Cond>) -> AuthResult<Value> {
-    let sql = cond.map(|c| crate::condition::to_sql(c, &INTEGRATION.filter)).transpose()?.flatten();
-    let (rows, count) = entity::page(&s.db, &INTEGRATION, crate::data::crud::client_check(ca), sql, pageable).await?;
+    let sql = cond.map(|c| crate::condition::to_sql(c, &SEARCH)).transpose()?.flatten();
+    let (rows, count) = entity::page(&s.db, &INTEGRATION, crate::data::crud::client_check(ca), sql, &searchable(pageable)).await?;
     Ok(page_of(rows.iter().map(masked_json).collect(), pageable, count))
 }
 
@@ -234,5 +265,31 @@ mod tests {
         assert_eq!(v["intgId"], "id");
         let empty = INTEGRATION.from_body(&serde_json::json!({"platform": "META"}), Row::new()).unwrap();
         assert!(masked_json(&empty).get("intgSecret").is_none_or(|x| x != SECRET_MASK));
+    }
+
+    #[test]
+    fn secret_is_not_searchable_or_sortable() {
+        use crate::condition::{order_by, parse, to_sql};
+        use serde_json::json;
+        // SEARCH is the filter table without the secret, nothing more and nothing less.
+        let want: Vec<_> = INTEGRATION.filter.columns.iter().filter(|(c, _)| *c != "INTG_SECRET").copied().collect();
+        assert_eq!(SEARCH.columns, &want[..]);
+        assert!(INTEGRATION.filter.column("intgSecret").is_some(), "sign-in still reads the secret");
+
+        let sql = |v: serde_json::Value| to_sql(&parse(&v).unwrap().unwrap(), &SEARCH).unwrap();
+        assert!(sql(json!({"field": "intgSecret", "operator": "LIKE", "value": "GOCSPX-a%"})).is_none());
+        assert!(sql(json!({"field": "intgSecret", "operator": "STRING_LOOSE_EQUAL", "value": "a"})).is_none());
+        assert!(sql(json!({"fieldExpr": {"function": "UPPER", "fields": ["intgSecret"]}, "operator": "LIKE", "value": "A%"})).is_none());
+        assert!(sql(json!({"fieldExpr": {"function": "CONCAT", "fields": ["intgId", "intgSecret"]}, "operator": "LIKE", "value": "A%"})).is_none());
+        // The secret drops out of a compound condition; the rest still filters.
+        let both = sql(json!({"operator": "AND", "conditions": [
+            {"field": "intgSecret", "operator": "LIKE", "value": "a%"},
+            {"field": "platform", "value": "GOOGLE"}]}));
+        assert!(both.is_some());
+        assert!(sql(json!({"field": "intgId", "operator": "LIKE", "value": "a%"})).is_some());
+
+        let p = Pageable::of(0, 20, vec![crate::spring::Order::new("intgSecret", true), crate::spring::Order::new("id", false)]);
+        let s = searchable(&p);
+        assert_eq!(order_by(&s.sort, &INTEGRATION.filter), " ORDER BY security_app_reg_integration.ID DESC");
     }
 }
