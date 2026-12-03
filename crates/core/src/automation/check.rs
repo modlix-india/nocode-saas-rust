@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use overridable::pojo::{map_field, str_field};
 use overridable::{JMap, JValue};
 
-use super::{period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, NODE_TYPES, SPLIT, WAIT};
+use super::{period_is_zero, period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, NODE_TYPES, SPLIT, WAIT};
 
 /// One thing wrong, or worth a second look.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,8 +207,13 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
             match set.as_slice() {
                 [] => r.error("WAIT_EMPTY", Some(key), format!("Say how long \"{title}\" waits.")),
                 [one] => {
-                    if *one == "for" && str_field(n, "for").and_then(period_seconds).is_none() {
-                        r.error("WAIT_PERIOD", Some(key), format!("The waiting time of \"{title}\" is not a length of time."));
+                    if *one == "for" {
+                        let period = str_field(n, "for");
+                        if period.is_some_and(period_is_zero) {
+                            r.error("WAIT_ZERO", Some(key), format!("\"{title}\" waits no time. Wait at least 1 minute, or remove the step."));
+                        } else if period.and_then(period_seconds).is_none() {
+                            r.error("WAIT_PERIOD", Some(key), format!("The waiting time of \"{title}\" is not a length of time."));
+                        }
                     }
                     if *one == "untilEvent" {
                         if !filled(map_field(n, "untilEvent").and_then(|e| e.get("key"))) {
@@ -221,6 +226,11 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
                                 format!("\"{title}\" has no time limit. If what it waits for never happens, it waits for ever."),
                             ),
                             Some(JValue::Str(t)) if period_seconds(t).is_some() => {}
+                            Some(JValue::Str(t)) if period_is_zero(t) => r.error(
+                                "WAIT_LIMIT_ZERO",
+                                Some(key),
+                                format!("The time limit of \"{title}\" is no time. Set at least 1 minute."),
+                            ),
                             Some(_) => r.error("WAIT_LIMIT", Some(key), format!("The time limit of \"{title}\" is not a length of time.")),
                         }
                     }
@@ -421,9 +431,12 @@ mod tests {
         assert_eq!(w(r#""until":"{{deal.visitAt}}""#), (vec![], vec![]));
         assert_eq!(w(r#""title":"x""#), (vec!["WAIT_EMPTY"], vec![]));
         assert_eq!(w(r#""for":"two days""#), (vec!["WAIT_PERIOD"], vec![]));
+        assert_eq!(w(r#""for":"P0D""#), (vec!["WAIT_ZERO"], vec![]));
+        assert_eq!(w(r#""for":"PT0M""#), (vec!["WAIT_ZERO"], vec![]));
         assert_eq!(w(r#""for":"P1D","until":"x""#), (vec!["WAIT_AMBIGUOUS"], vec![]));
         assert_eq!(w(r#""untilEvent":{"key":"E"}"#), (vec![], vec!["WAIT_NO_LIMIT"]));
         assert_eq!(w(r#""untilEvent":{"key":"E"},"timeout":"soon""#), (vec!["WAIT_LIMIT"], vec![]));
+        assert_eq!(w(r#""untilEvent":{"key":"E"},"timeout":"P0D""#), (vec!["WAIT_LIMIT_ZERO"], vec![]));
         assert_eq!(w(r#""untilEvent":{"filter":{"a":1}},"timeout":"PT1H""#), (vec!["WAIT_EVENT"], vec![]));
     }
 
