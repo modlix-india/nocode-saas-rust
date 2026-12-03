@@ -417,7 +417,10 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   entry times differ by zip implementation. Read: shared strings, inline strings, booleans,
   date-formatted numbers as `yyyy-MM-dd` and other numbers in POI's "General" form are read as
   the streaming reader shows them; a cell with a custom number format reads as its plain
-  number (POI's `DataFormatter` would apply the format).
+  number (POI's `DataFormatter` would apply the format). Since 2026-12-03 (LZT-2886) the XLS and
+  XLSX writers escape `&`, `<` and `>` in cell text and drop the control characters XML does not
+  allow; Java wrote them raw, so one such value made the sheet malformed and Excel kept only the
+  rows before it.
 - **D22 relation ids of a row just created on Mongo.** The engine hands a created row's
   relation ObjectIds over as Jackson writes them (`{timestamp, date}`), which no longer holds
   the hex id Java collects with `toString()`; for an eager create the ids the row was written
