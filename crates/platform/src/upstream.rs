@@ -170,6 +170,17 @@ impl Upstream {
         }
     }
 
+    /// Whether a request could be sent now: a non-empty fixed list, or a `lighthouse:` source
+    /// with at least one UP instance. A retired service keeps its `lighthouse:` name in the
+    /// configuration but never registers again, which [`Self::has_addresses`] cannot tell. A
+    /// lighthouse that cannot be asked counts as having no instance.
+    pub async fn has_instances(&self) -> bool {
+        match &self.inner.kind {
+            Kind::Static(members) => !members.is_empty(),
+            Kind::Registry { registry, app } => registry.instances(app).await.is_ok_and(|urls| !urls.is_empty()),
+        }
+    }
+
     /// A base URL to send the next request to, without a trailing `/`.
     pub async fn base(&self) -> Result<String> {
         match &self.inner.kind {
@@ -365,6 +376,44 @@ mod tests {
         assert!(Upstream::fixed(&[]).base().await.is_err());
         assert!(!Upstream::fixed(&[]).has_addresses());
         assert!(Upstream::fixed(&["http://127.0.0.1:1"]).has_addresses());
+        assert!(!Upstream::fixed(&[]).has_instances().await);
+        assert!(Upstream::fixed(&["http://127.0.0.1:1"]).has_instances().await);
+    }
+
+    /// A `lighthouse:` source has addresses by name, but instances only while one is UP there.
+    #[tokio::test]
+    async fn registry_instances_follow_lighthouse() {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route(
+                "/eureka/apps/LIVE",
+                get(|| async {
+                    axum::Json(serde_json::json!({"application": {"instance": [{
+                        "status": "UP", "ipAddr": "127.0.0.1", "port": {"$": 9, "@enabled": "true"}
+                    }]}}))
+                }),
+            )
+            .route("/eureka/apps/GONE", get(|| async { axum::http::StatusCode::NOT_FOUND }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zone = format!("http://{}/eureka/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let registry =
+            crate::registry::Registry::new(&crate::config::RegistryConfig { zones: vec![zone], ..Default::default() }, 0).unwrap();
+        let up = |name: &str| Upstream::from_config(&UpstreamConfig::One(format!("lighthouse:{name}")), Some(&registry)).unwrap();
+
+        assert!(up("live").has_addresses() && up("live").has_instances().await);
+        let gone = up("gone");
+        assert!(gone.has_addresses(), "named, so it has an address");
+        assert!(!gone.has_instances().await, "never registered: no instance");
+        assert!(gone.base().await.is_err());
+
+        let dead = crate::registry::Registry::new(
+            &crate::config::RegistryConfig { zones: vec!["http://127.0.0.1:1/eureka/".into()], ..Default::default() },
+            0,
+        )
+        .unwrap();
+        let unreachable = Upstream::from_config(&UpstreamConfig::One("lighthouse:X".into()), Some(&dead)).unwrap();
+        assert!(!unreachable.has_instances().await, "lighthouse unreachable");
     }
 
     #[tokio::test]
