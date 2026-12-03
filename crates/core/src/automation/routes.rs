@@ -19,6 +19,7 @@
 //! built-in notification is kept to the tester. It answers once the run first stops or parks, so
 //! the editor can draw how far it got.
 
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
 use axum::body::Bytes;
@@ -252,14 +253,18 @@ async fn test(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> Response
         let auto = Value::Object(automation.clone());
         let auto_for_labels = auto.clone();
         let trigger_for_explain = trigger.clone();
+        let (app_for_words, client_for_words) = (app.clone(), client.clone());
         let user = ctx.auth.user_id();
         let run = context::with_request(runner, async move { engine.start_test(&app, &client, draft, &auto, &trigger, user).await }).await?;
         Ok(match run {
             Some(run) => json_response(&run_json(&run)),
             None => {
                 let message = "The trigger's filter does not hold for this record, so the automation would not start.";
-                let labels = |field: &str| trigger_field_label(&auto_for_labels, field);
-                let why = super::expr::explain_filter(auto_for_labels.get("trigger").and_then(|t| t.get("filter")), &json!({ "trigger": trigger_for_explain }), &labels);
+                let filter = auto_for_labels.get("trigger").and_then(|t| t.get("filter"));
+                let words = trigger_words(&st, &ctx, &app_for_words, &client_for_words, draft, &auto_for_labels).await;
+                let label = |field: &str| words.label(field);
+                let name = |field: &str, value: &str| words.name(field, value);
+                let why = super::expr::explain_filter_in(filter, &json!({ "trigger": trigger_for_explain }), &super::expr::Words { label: &label, name: &name });
                 let mut body = json!({ "message": message });
                 if let (Some(Value::Object(w)), Value::Object(m)) = (why, &mut body) {
                     m.extend(w);
@@ -274,17 +279,146 @@ async fn test(State(st): State<AppState>, h: HeaderMap, body: Bytes) -> Response
     finish(r, R)
 }
 
-/// The label the automation's trigger gives `field` (`trigger.stage` or `stage`), when it lists its fields.
-fn trigger_field_label(automation: &Value, field: &str) -> Option<String> {
-    let key = field.strip_prefix("trigger.").unwrap_or(field);
-    automation
-        .get("trigger")?
-        .get("fields")?
-        .as_array()?
-        .iter()
-        .find(|f| f.get("name").and_then(Value::as_str).is_some_and(|n| n == key || n == field))
-        .and_then(|f| f.get("label").and_then(Value::as_str))
-        .map(str::to_string)
+/// What a test's explanation calls the trigger's fields and their values (LZT-2903): each field's
+/// label, and, for a field with an options function, the name of each of its values (a stage's
+/// name for its id). Keys are field names without `trigger.`.
+#[derive(Debug, Default)]
+struct TriggerWords {
+    labels: HashMap<String, String>,
+    names: HashMap<String, HashMap<String, String>>,
+}
+
+fn field_key(field: &str) -> &str {
+    field.strip_prefix("trigger.").unwrap_or(field)
+}
+
+impl TriggerWords {
+    fn label(&self, field: &str) -> Option<String> {
+        self.labels.get(field_key(field)).cloned()
+    }
+
+    fn name(&self, field: &str, value: &str) -> Option<String> {
+        self.names.get(field_key(field))?.get(value).cloned()
+    }
+}
+
+/// The trigger's fields: the app's catalog entry for its key (the EventDefinition's
+/// `automation` block, the one the editor and the test form draw), then the ones the
+/// automation itself lists, for a field the catalog does not have.
+fn trigger_fields(catalog_trigger: Option<&Value>, automation: &Value) -> Vec<Value> {
+    let list = |v: Option<&Value>| v.and_then(|t| t.get("fields")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut fields = list(catalog_trigger);
+    for f in list(automation.get("trigger")) {
+        let name = f.get("name").and_then(Value::as_str);
+        if !fields.iter().any(|g| g.get("name").and_then(Value::as_str) == name) {
+            fields.push(f);
+        }
+    }
+    fields
+}
+
+/// Every field a condition reads, without `trigger.`.
+fn filter_fields(condition: &Value, out: &mut BTreeSet<String>) {
+    match condition.get("conditions") {
+        Some(Value::Array(parts)) => parts.iter().for_each(|p| filter_fields(p, out)),
+        Some(_) => {}
+        None => {
+            if let Some(f) = condition.get("field").and_then(Value::as_str).filter(|f| !f.trim().is_empty()) {
+                out.insert(field_key(f.trim()).to_string());
+            }
+        }
+    }
+}
+
+/// An options function's `options` (`[{label, value}]`) as value to label.
+fn option_names(options: &Value) -> HashMap<String, String> {
+    let Some(list) = options.as_array() else { return HashMap::new() };
+    list.iter()
+        .filter_map(|o| {
+            let value = o.get("value").map(super::expr::text_of)?.trim().to_string();
+            let label = o.get("label").map(super::expr::text_of)?.trim().to_string();
+            (!value.is_empty() && !label.is_empty()).then_some((value, label))
+        })
+        .collect()
+}
+
+/// The `options` an options function answers, run as the person testing: the same call, with the
+/// same rights, the test form makes to fill its pickers. Nothing when it fails (the explanation
+/// then shows the values as they are).
+async fn options_of(st: &AppState, as_caller: &Arc<RequestContext>, app: &str, client: &str, namespace: &str, name: &str) -> HashMap<String, String> {
+    let ran = context::with_request(as_caller.clone(), crate::exec::run(st, Some(namespace), name, app, client, crate::exec::Arguments::Body(kirun::Map::new()))).await;
+    let mut out = match ran {
+        Ok(Some(out)) => out,
+        Ok(None) => return HashMap::new(),
+        Err(e) => {
+            tracing::warn!("Options {namespace}.{name} for an automation test in {app} for {client} could not be read: {}", e.text());
+            return HashMap::new();
+        }
+    };
+    while let Some(er) = out.next() {
+        if er.get_name() == "output" {
+            return er.get_result().get("options").map(option_names).unwrap_or_default();
+        }
+    }
+    HashMap::new()
+}
+
+/// The [`TriggerWords`] of the automation's trigger, for the fields its filter reads. Each
+/// options function runs once, however many fields use it. A part that cannot be read is left
+/// out: the explanation then falls back to the field's key or the raw value.
+async fn trigger_words(st: &AppState, ctx: &Arc<RequestContext>, app: &str, client: &str, draft: bool, automation: &Value) -> TriggerWords {
+    let mut words = TriggerWords::default();
+    let mut used = BTreeSet::new();
+    if let Some(f) = automation.get("trigger").and_then(|t| t.get("filter")) {
+        filter_fields(f, &mut used);
+    }
+    if used.is_empty() {
+        return words;
+    }
+    let key = automation.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty());
+    let catalog_trigger = match key {
+        Some(key) => match st.inner().definitions.store().read(&crate::docs::EventDefinitionDoc, key, app, client, client, draft).await {
+            Ok(Some(r)) => super::catalog::trigger(&r.entity).and_then(|t| serde_json::to_value(t).ok()),
+            Ok(None) => None,
+            Err(e) => {
+                tracing::warn!("Trigger {key} of {app} for an automation test could not be read: {e}");
+                None
+            }
+        },
+        None => None,
+    };
+    // The options functions run as the caller, on the surface the test runs on.
+    let as_caller = Arc::new(RequestContext {
+        auth: ctx.auth.clone(),
+        app_code: Some(app.to_string()),
+        client_code: ctx.client_code.clone(),
+        forwarded_host: ctx.forwarded_host.clone(),
+        forwarded_port: ctx.forwarded_port.clone(),
+        draft,
+        ..Default::default()
+    });
+    let mut ran: HashMap<(String, String), HashMap<String, String>> = HashMap::new();
+    for f in trigger_fields(catalog_trigger.as_ref(), automation) {
+        let Some(name) = f.get("name").and_then(Value::as_str).map(field_key).filter(|n| used.contains(*n)) else { continue };
+        if let Some(label) = f.get("label").and_then(Value::as_str).map(str::trim).filter(|l| !l.is_empty()) {
+            words.labels.insert(name.to_string(), label.to_string());
+        }
+        let options = f.get("options");
+        let text = |k: &str| options.and_then(|o| o.get(k)).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string);
+        let (Some(ns), Some(func)) = (text("namespace"), text("name")) else { continue };
+        let names = match ran.get(&(ns.clone(), func.clone())) {
+            Some(n) => n.clone(),
+            None => {
+                let n = options_of(st, &as_caller, app, client, &ns, &func).await;
+                ran.insert((ns, func), n.clone());
+                n
+            }
+        };
+        if !names.is_empty() {
+            words.names.insert(name.to_string(), names);
+        }
+    }
+    words
 }
 
 /// The client's event runner on the surface a test runs on: what a test run's actions run as.
@@ -299,4 +433,43 @@ async fn event_runner(s: &Services, app: &str, client: &str, draft: bool) -> Res
         draft,
         ..Default::default()
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_fields_a_filter_reads() {
+        let f = json!({"operator": "AND", "conditions": [
+            {"field": "trigger.stage", "operator": "EQUALS", "value": "1"},
+            {"operator": "OR", "conditions": [{"field": "status", "operator": "IS_EMPTY"}, {"field": " ", "operator": "IS_EMPTY"}]}
+        ]});
+        let mut used = BTreeSet::new();
+        filter_fields(&f, &mut used);
+        assert_eq!(used.into_iter().collect::<Vec<_>>(), vec!["stage".to_string(), "status".to_string()]);
+    }
+
+    #[test]
+    fn the_catalog_fields_come_first() {
+        let catalog = json!({"fields": [{"name": "stage", "label": "Stage", "options": {"namespace": "N", "name": "stages"}}]});
+        let automation = json!({"trigger": {"fields": [{"name": "stage", "label": "old"}, {"name": "extra", "label": "Extra"}]}});
+        let fields = trigger_fields(Some(&catalog), &automation);
+        assert_eq!(fields.len(), 2);
+        assert_eq!(fields[0]["label"], "Stage");
+        assert_eq!(fields[1]["name"], "extra");
+        assert_eq!(trigger_fields(None, &json!({})).len(), 0);
+    }
+
+    #[test]
+    fn options_as_names() {
+        let names = option_names(&json!([{"label": "Fresh", "value": "3154"}, {"label": "Visit", "value": 3168}, {"label": "", "value": "1"}, {"value": "2"}]));
+        assert_eq!(names.len(), 2);
+        assert_eq!(names["3168"], "Visit");
+        let words = TriggerWords { labels: HashMap::from([("stage".into(), "Stage".into())]), names: HashMap::from([("stage".into(), names)]) };
+        assert_eq!(words.label("trigger.stage").as_deref(), Some("Stage"));
+        assert_eq!(words.name("trigger.stage", "3154").as_deref(), Some("Fresh"));
+        assert_eq!(words.name("trigger.status", "3154"), None);
+        assert!(option_names(&json!("nope")).is_empty());
+    }
 }
