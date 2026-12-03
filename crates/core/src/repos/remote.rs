@@ -63,11 +63,13 @@ impl RemoteRepositories {
             .unwrap_or_default())
     }
 
-    /// `getRemoteRepositories(appCode, clientCode)`. With entity-processor unconfigured (retired
-    /// 2026-10-18) an app's `PROCESSOR` rows are ignored: its functions and schemas are the
-    /// local ones, and a missing one is "not found" rather than a failed remote call.
+    /// `getRemoteRepositories(appCode, clientCode)`. With entity-processor unavailable (retired
+    /// 2026-10-18: unconfigured, or a `lighthouse:` name with no UP instance) an app's
+    /// `PROCESSOR` rows are ignored: its functions and schemas are the local ones, and a missing
+    /// one is "not found" rather than a failed remote call.
     pub async fn repositories(&self, app_code: &str, client_code: &str) -> Result<Option<Remote>, CoreError> {
-        if !self.ep.configured() || self.names(app_code).await?.is_empty() {
+        // The registry keeps each watched app's instances in memory, so this is cheap after the first call.
+        if !self.ep.available().await || self.names(app_code).await?.is_empty() {
             return Ok(None);
         }
         Ok(Some(Remote {
@@ -233,6 +235,33 @@ mod tests {
         let pool = sqlx::mysql::MySqlPoolOptions::new().connect_lazy("mysql://root@127.0.0.1:1/core").unwrap();
         let cache = platform::cache::CacheService::new("cmn", "evictionChannel", None).unwrap();
         let ep = Arc::new(EntityProcessor::new(Upstream::fixed(&[])).unwrap());
+        let remote = RemoteRepositories::new(pool, cache.family(), ep);
+        assert!(remote.repositories("leadzump", "SYSTEM").await.unwrap().is_none());
+    }
+
+    /// PLAT-502: the default `lighthouse:ENTITY-PROCESSOR` names the service, but nothing is
+    /// registered under it any more. Its apps' lookups fall back to the local repositories
+    /// instead of failing at the registry with a 500.
+    #[tokio::test]
+    async fn a_lighthouse_name_without_instances_is_no_remote_repository() {
+        use axum::routing::get;
+        let app = axum::Router::new()
+            .route("/eureka/apps/ENTITY-PROCESSOR", get(|| async { StatusCode::NOT_FOUND }));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let zone = format!("http://{}/eureka/", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+        let registry = platform::registry::Registry::new(
+            &platform::config::RegistryConfig { zones: vec![zone], ..Default::default() },
+            0,
+        )
+        .unwrap();
+        let cfg = crate::config::EntityProcessorConfig::default();
+        let ep = Arc::new(EntityProcessor::new(Upstream::from_config(&cfg.upstream, Some(&registry)).unwrap()).unwrap());
+        assert!(!ep.available().await);
+
+        // No database is reached: the check comes first.
+        let pool = sqlx::mysql::MySqlPoolOptions::new().connect_lazy("mysql://root@127.0.0.1:1/core").unwrap();
+        let cache = platform::cache::CacheService::new("cmn", "evictionChannel", None).unwrap();
         let remote = RemoteRepositories::new(pool, cache.family(), ep);
         assert!(remote.repositories("leadzump", "SYSTEM").await.unwrap().is_none());
     }
