@@ -874,14 +874,14 @@ async fn privacy_fields_are_kept_and_checked_on_save() {
     assert_eq!(r.obj().get("privacyFields"), Some(&section));
 
     // Refused: a field the schema does not have, listed twice, a bad mask, chars below 1, a
-    // function name without a namespace, a named rule.
+    // function name without a namespace, a rule the app's configurations do not define.
     for (bad, says) in [
         (r#"{"fields":[{"field":"nope"}]}"#, "nope: no such field in this storage"),
         (r#"{"fields":[{"field":"title"},{"field":"title"}]}"#, "title is listed twice"),
         (r#"{"fields":[{"field":"title","mask":"half"}]}"#, "title: mask must be full, first, last or middle"),
         (r#"{"fields":[{"field":"title","chars":0}]}"#, "title: chars must be a whole number, 1 or more"),
         (r#"{"fields":[{"field":"title","unmaskFunction":"unmask"}]}"#, "title: unmaskFunction must be Namespace.name"),
-        (r#"{"fields":[{"field":"title","rule":"customerPhone"}]}"#, "named privacy rules are not available yet"),
+        (r#"{"fields":[{"field":"title","rule":"customerPhone"}]}"#, "title: no privacy rule named customerPhone in the app's privacyRules configurations"),
         (r#"{"realValueFunctions":["send"]}"#, "realValueFunctions: send is not Namespace.name"),
     ] {
         let mut body = r.obj();
@@ -1379,11 +1379,11 @@ async fn every_draftable_core_kind_is_published_and_the_lists_are_javas() {
     let names = |l: Vec<Arc<dyn overridable::write::AnyService>>| l.iter().map(|s| s.object_name().to_string()).collect::<Vec<_>>();
     assert_eq!(
         names(e.st.publish_services()),
-        vec!["Storage", "Connection", "Template", "Notification", "EventDefinition", "EventAction", "Action", "Workflow", "Function", "Schema", "Filler", "Automation"]
+        vec!["Configuration", "Storage", "Connection", "Template", "Notification", "EventDefinition", "EventAction", "Action", "Workflow", "Function", "Schema", "Filler", "Automation"]
     );
     assert_eq!(
         names(e.st.deletion_services()),
-        vec!["Action", "Template", "Storage", "Function", "Schema", "EventAction", "EventDefinition", "Filler", "Connection", "Transport", "Workflow", "Automation"]
+        vec!["Action", "Template", "Storage", "Function", "Schema", "EventAction", "EventDefinition", "Filler", "Connection", "Transport", "Workflow", "Automation", "Configuration"]
     );
 }
 
@@ -1393,7 +1393,7 @@ async fn every_draftable_core_kind_is_published_and_the_lists_are_javas() {
 async fn transport_versions_and_the_app_wipe() {
     let e = env();
     let types = e.call("GET", "/api/core/transports/transportTypes", "").await;
-    assert_eq!(types.json(), JValue::Array(["Schema", "Storage", "Function", "Template", "EventDefinition", "EventAction", "Automation", "Filler"].iter().map(|t| s(t)).collect()));
+    assert_eq!(types.json(), JValue::Array(["Schema", "Configuration", "Storage", "Function", "Template", "EventDefinition", "EventAction", "Automation", "Filler"].iter().map(|t| s(t)).collect()));
     let f = e.call("POST", "/api/core/functions", r#"{"appCode":"testapp","clientCode":"SYSTEM","definition":{"namespace":"Ns","name":"f"}}"#).await;
     let v = e.call("POST", &format!("/api/core/versions/{}/query", f.id()), "{}").await;
     assert_eq!(v.obj()["content"].clone().as_object().is_none(), true);
@@ -1423,7 +1423,7 @@ async fn the_index_lists_every_type_in_order() {
     let idx = e.call("GET", "/api/core/index?appCode=testapp", "").await.obj();
     assert_eq!(
         idx.keys().cloned().collect::<Vec<_>>(),
-        vec!["appCode", "clientCode", "storages", "schemas", "functions", "templates", "connections", "eventDefinitions", "eventActions", "notifications", "workflows", "actions", "automations"]
+        vec!["appCode", "clientCode", "storages", "schemas", "functions", "templates", "connections", "eventDefinitions", "eventActions", "notifications", "workflows", "actions", "automations", "configurations"]
     );
     assert_eq!(idx["clientCode"], s(SYSTEM));
     let row = match &idx["functions"] {
@@ -1499,6 +1499,14 @@ async fn template_previews_cache_and_billing() {
     assert_eq!(p.status, StatusCode::OK, "{}", p.text());
     assert_eq!(p.obj().get("subject"), Some(&s("Hi Ann")));
     assert_eq!(p.obj().get("body"), Some(&s("<p></p>")));
+    // PLAT-652: the escaping built-ins the docs tell authors to use render (they used to come out blank).
+    let p = e
+        .send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"template":{"templateParts":{"en":{"subject":"Hi ${name?html}","link":"?q=${q?url}","nick":"[${nick!?html}]"}},"sampleData":{"name":"Tom & <b>","q":"a b/é"}}}"#)
+        .await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text());
+    assert_eq!(p.obj().get("subject"), Some(&s("Hi Tom &amp; &lt;b&gt;")));
+    assert_eq!(p.obj().get("link"), Some(&s("?q=a%20b%2F%C3%A9")));
+    assert_eq!(p.obj().get("nick"), Some(&s("[]")));
     assert_eq!(e.send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"template":3}"#).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(e.send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"language":[]}"#).await.status, StatusCode::BAD_REQUEST);
     assert_eq!(e.send("POST", "/api/core/templates/preview", Some(SYSTEM), &[], r#"{"data":"x"}"#).await.status, StatusCode::BAD_REQUEST);
@@ -2042,3 +2050,265 @@ async fn a_test_automation_runs_only_offered_functions() {
     assert!(check(builder, "Ns.internal").await.is_ok());
 }
 
+
+// ── Configurations (Rust only, LZT-2828) ────────────────────────────
+
+const PHONE_RULES: &str = r#"{"rules":{"customerPhone":{"mask":"middle","chars":6,"unmaskAuth":"Authorities.ROLE_Phone","unmaskFunction":"Ns.unmask"},"customerEmail":{"mask":"first"}}}"#;
+
+fn configuration_body(name: &str, client: &str, type_: &str, value: &str) -> String {
+    format!(r#"{{"name":"{name}","appCode":"testapp","clientCode":"{client}","description":"Who sees phone numbers","type":"{type_}","value":{value}}}"#)
+}
+
+fn auths(list: &[&str]) -> String {
+    list.iter().map(|a| format!("Authorities.{a}")).chain(["Authorities.Logged_IN".to_string()]).collect::<Vec<_>>().join(",")
+}
+
+#[tokio::test]
+async fn a_configuration_is_checked_by_its_type() {
+    let e = env();
+    let made = e.call("POST", "/api/core/configurations", &configuration_body("phoneRules", SYSTEM, "privacyRules", PHONE_RULES)).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    assert_eq!(made.obj().get("type"), Some(&s("privacyRules")));
+    assert_eq!(path(&made.obj(), &["value", "rules", "customerPhone", "chars"]), Some(&JValue::Int(6)));
+    assert_eq!(made.obj().get("description"), Some(&s("Who sees phone numbers")));
+
+    // Refused on create: a type not in the list, none, a value the type does not accept, a name
+    // that is not one.
+    for (body, says) in [
+        (configuration_body("c1", SYSTEM, "colours", "{}"), "colours is not a configuration type"),
+        (r#"{"name":"c2","appCode":"testapp","clientCode":"SYSTEM","value":{}}"#.to_string(), "type is missing"),
+        (configuration_body("c3", SYSTEM, "privacyRules", r#"{"rules":{"r":{"mask":"half"}}}"#), "r: mask must be full, first, last or middle"),
+        (configuration_body("c4", SYSTEM, "privacyRules", r#"{"rules":{"r":{"mask":"full","unmaskFunction":"nope"}}}"#), "r: unmaskFunction must be Namespace.name"),
+        (configuration_body("c5", SYSTEM, "privacyRules", r#"{"rules":{"customerPhone":{"mask":"full"}}}"#), "rule customerPhone is already defined in configuration phoneRules"),
+        (configuration_body("a b", SYSTEM, "privacyRules", "{}"), "letters, digits"),
+    ] {
+        let r = e.call("POST", "/api/core/configurations", &body).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{body}: {}", r.text());
+        assert!(r.message().contains(says), "{body}: {}", r.message());
+    }
+
+    // An update changes the value; the type stays (a body without one keeps it, another is refused).
+    let mut body = made.obj();
+    body.insert("value".into(), overridable::json::parse(br#"{"rules":{"customerPhone":{"mask":"last","chars":4}}}"#).unwrap());
+    body.shift_remove("type");
+    let r = e.call("PUT", &format!("/api/core/configurations/{}", made.id()), &to_body(&body)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.obj().get("type"), Some(&s("privacyRules")));
+    assert_eq!(path(&r.obj(), &["value", "rules", "customerPhone", "mask"]), Some(&s("last")));
+    assert!(path(&r.obj(), &["value", "rules", "customerEmail"]).is_none());
+    let mut retyped = r.obj();
+    retyped.insert("type".into(), s("other"));
+    let refused = e.call("PUT", &format!("/api/core/configurations/{}", made.id()), &to_body(&retyped)).await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST, "{}", refused.text());
+    assert!(refused.message().contains("does not change"), "{}", refused.message());
+    let mut bad = r.obj();
+    bad.insert("value".into(), overridable::json::parse(br#"{"rules":{"x":{}}}"#).unwrap());
+    assert_eq!(e.call("PUT", &format!("/api/core/configurations/{}", made.id()), &to_body(&bad)).await.status, StatusCode::BAD_REQUEST);
+
+    // Read, listed, versioned, drafted and published, deleted, like every core object.
+    assert_eq!(e.call("GET", &format!("/api/core/configurations/{}", made.id()), "").await.status, StatusCode::OK);
+    let list = e.call("GET", "/api/core/configurations?appCode=testapp", "").await;
+    assert!(list.text().contains("phoneRules"), "{}", list.text());
+    let v = e.call("POST", &format!("/api/core/versions/{}/query", made.id()), "{}").await;
+    assert!(v.text().contains("\"objectType\" : \"CONFIGURATION\""), "{}", v.text());
+    let mut draft = r.obj();
+    draft.insert("description".into(), s("Drafted"));
+    let d = e.call("PUT", &format!("/api/core/configurations/{}?draft=true", made.id()), &to_body(&draft)).await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.text());
+    assert_eq!(e.call("GET", &format!("/api/core/configurations/{}", made.id()), "").await.obj().get("description"), Some(&s("Who sees phone numbers")));
+    let p = e.call("POST", &format!("/api/core/configurations/{}/publish", made.id()), "").await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text());
+    assert_eq!(p.obj().get("description"), Some(&s("Drafted")));
+    let idx = e.call("GET", "/api/core/index?appCode=testapp", "").await;
+    assert!(idx.text().contains("phoneRules"), "{}", idx.text());
+    assert_eq!(e.call("DELETE", &format!("/api/core/configurations/{}", made.id()), "").await.text(), "true");
+}
+
+#[tokio::test]
+async fn the_apps_own_configuration_needs_write_access_and_the_application_authorities() {
+    let e = env();
+    let body = configuration_body("phoneRules", SYSTEM, "privacyRules", PHONE_RULES);
+    let as_ = |list: &[&str]| [("x-test-auth", auths(list))];
+
+    // No Configuration_* authorities: Application_CREATE it is.
+    let own = auths(&["Configuration_CREATE", "Configuration_READ", "Application_READ", "Application_UPDATE"]);
+    let no = e.send("POST", "/api/core/configurations", Some(SYSTEM), &[("x-test-auth", own.as_str())], &body).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    // Application_CREATE without write access to the app.
+    e.dir.set(|a| {
+        a.write_by.insert((APP.into(), SYSTEM.into()), false);
+    });
+    let h = as_(&["Application_CREATE", "Application_READ"]);
+    let no = e.send("POST", "/api/core/configurations", Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], &body).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    e.dir.set(|a| {
+        a.write_by.clear();
+    });
+    let made = e.send("POST", "/api/core/configurations", Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], &body).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let id = made.id();
+
+    // Reads: Application_READ.
+    let h = as_(&["Application_CREATE"]);
+    assert_eq!(e.send("GET", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], "").await.status, StatusCode::NOT_FOUND);
+    let h = as_(&["Application_READ"]);
+    assert_eq!(e.send("GET", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], "").await.status, StatusCode::OK);
+
+    // Updates: Application_UPDATE and write access.
+    let mut next = made.obj();
+    next.insert("description".into(), s("Changed"));
+    let h = as_(&["Application_READ", "Application_CREATE", "Application_DELETE"]);
+    let no = e.send("PUT", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], &to_body(&next)).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    let h = as_(&["Application_READ", "Application_UPDATE"]);
+    e.dir.set(|a| {
+        a.write_by.insert((APP.into(), SYSTEM.into()), false);
+    });
+    let no = e.send("PUT", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], &to_body(&next)).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    e.dir.set(|a| {
+        a.write_by.clear();
+    });
+    let ok = e.send("PUT", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], &to_body(&next)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+
+    // Deletes: Application_DELETE and write access.
+    let h = as_(&["Application_READ", "Application_UPDATE"]);
+    let no = e.send("DELETE", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], "").await;
+    assert_eq!(no.status, StatusCode::NOT_FOUND, "{}", no.text());
+    let h = as_(&["Application_READ", "Application_DELETE"]);
+    e.dir.set(|a| {
+        a.write_by.insert((APP.into(), SYSTEM.into()), false);
+    });
+    assert_eq!(e.send("DELETE", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], "").await.status, StatusCode::NOT_FOUND);
+    e.dir.set(|a| {
+        a.write_by.clear();
+    });
+    assert_eq!(e.send("DELETE", &format!("/api/core/configurations/{id}"), Some(SYSTEM), &[(h[0].0, h[0].1.as_str())], "").await.text(), "true");
+}
+
+#[tokio::test]
+async fn a_company_overrides_only_the_value_with_access_and_application_update() {
+    let e = env();
+    // ACME's chain stands on SYSTEM, the app's owner; ACME may not write the app.
+    e.dir.set(|a| {
+        a.chains.insert("ACME".into(), vec![SYSTEM.into(), "ACME".into()]);
+        a.write_by.insert((APP.into(), "ACME".into()), false);
+    });
+    let made = e.call("POST", "/api/core/configurations", &configuration_body("phoneRules", SYSTEM, "privacyRules", PHONE_RULES)).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+
+    let mut copy = made.obj();
+    for f in ["id", "version", "createdAt", "createdBy", "updatedAt", "updatedBy"] {
+        copy.shift_remove(f);
+    }
+    copy.insert("clientCode".into(), s("ACME"));
+    copy.insert("baseClientCode".into(), s(SYSTEM));
+    let mut value = path(&made.obj(), &["value"]).unwrap().as_object().unwrap().clone();
+    let mut rules = value["rules"].as_object().unwrap().clone();
+    rules.insert("customerPhone".into(), overridable::json::parse(br#"{"mask":"full"}"#).unwrap());
+    value.insert("rules".into(), JValue::Object(rules));
+    copy.insert("value".into(), JValue::Object(value));
+
+    let update_only = auths(&["Application_UPDATE", "Application_READ"]);
+    let h = [("x-test-auth", update_only.as_str())];
+    // Refused: without Application_UPDATE; for a company without access to the app.
+    let no_update = auths(&["Application_CREATE", "Application_READ"]);
+    let no = e.send("POST", "/api/core/configurations", Some("ACME"), &[("x-test-auth", no_update.as_str())], &to_body(&copy)).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    e.dir.set(|a| {
+        a.read_by.insert((APP.into(), "ACME".into()), false);
+    });
+    let no = e.send("POST", "/api/core/configurations", Some("ACME"), &h, &to_body(&copy)).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    e.dir.set(|a| {
+        a.read_by.clear();
+    });
+    // Refused: a configuration of its own, another type, a value the type does not take.
+    let own = configuration_body("acmeOwn", "ACME", "privacyRules", r#"{"rules":{}}"#);
+    let no = e.send("POST", "/api/core/configurations", Some("ACME"), &h, &own).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    assert!(no.message().contains("only change the value"), "{}", no.message());
+    let mut retyped = copy.clone();
+    retyped.insert("type".into(), s("other"));
+    let no = e.send("POST", "/api/core/configurations", Some("ACME"), &h, &to_body(&retyped)).await;
+    assert_eq!(no.status, StatusCode::BAD_REQUEST, "{}", no.text());
+    let mut bad = copy.clone();
+    bad.insert("value".into(), overridable::json::parse(br#"{"rules":{"customerPhone":{"mask":"half"}}}"#).unwrap());
+    let no = e.send("POST", "/api/core/configurations", Some("ACME"), &h, &to_body(&bad)).await;
+    assert_eq!(no.status, StatusCode::BAD_REQUEST, "{}", no.text());
+
+    // Application_UPDATE and access: the company's value, merged onto the app's.
+    let o = e.send("POST", "/api/core/configurations", Some("ACME"), &h, &to_body(&copy)).await;
+    assert_eq!(o.status, StatusCode::OK, "{}", o.text());
+    assert_eq!(path(&o.obj(), &["value", "rules", "customerPhone", "mask"]), Some(&s("full")));
+    assert_eq!(path(&o.obj(), &["value", "rules", "customerEmail", "mask"]), Some(&s("first")));
+    assert_eq!(o.obj().get("type"), Some(&s("privacyRules")));
+    let stored = e.mem.all("configuration").into_iter().find(|d| d.get_str("clientCode") == Ok("ACME")).unwrap();
+    assert!(stored.get("type").is_none_or(|t| t.as_null().is_some()), "the copy stores no type of its own: {stored:?}");
+    assert!(stored.get_document("value").unwrap().get_document("rules").unwrap().get_document("customerEmail").is_err(), "only the difference: {stored:?}");
+    // The app's copy is untouched.
+    let app_copy = e.call("GET", &format!("/api/core/configurations/{}", made.id()), "").await;
+    assert_eq!(path(&app_copy.obj(), &["value", "rules", "customerPhone", "mask"]), Some(&s("middle")));
+
+    // The company changes and takes back its value with Application_UPDATE alone.
+    let mut next = o.obj();
+    next.insert("description".into(), s("ACME's"));
+    let u = e.send("PUT", &format!("/api/core/configurations/{}", o.id()), Some("ACME"), &h, &to_body(&next)).await;
+    assert_eq!(u.status, StatusCode::OK, "{}", u.text());
+    let no_update = auths(&["Application_READ", "Application_DELETE"]);
+    let no = e.send("PUT", &format!("/api/core/configurations/{}", o.id()), Some("ACME"), &[("x-test-auth", no_update.as_str())], &to_body(&u.obj())).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    // Another company that does not manage ACME may not touch it.
+    e.dir.set(|a| a.manages_all = false);
+    let no = e.send("PUT", &format!("/api/core/configurations/{}", o.id()), Some("OTHER"), &h, &to_body(&u.obj())).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "{}", no.text());
+    e.dir.set(|a| a.manages_all = true);
+    assert_eq!(e.send("DELETE", &format!("/api/core/configurations/{}", o.id()), Some("ACME"), &h, "").await.text(), "true");
+}
+
+#[tokio::test]
+async fn a_storage_field_may_name_a_rule_the_apps_configurations_define() {
+    let e = env();
+    let field = |rule: &str| format!(r#","privacyFields":{{"fields":[{{"field":"title","rule":"{rule}","chars":2}}]}}"#);
+    let no = e.call("POST", "/api/core/storages", &storage_body("private", &field("customerPhone"))).await;
+    assert_eq!(no.status, StatusCode::BAD_REQUEST, "{}", no.text());
+    assert!(no.message().contains("no privacy rule named customerPhone"), "{}", no.message());
+
+    let c = e.call("POST", "/api/core/configurations", &configuration_body("phoneRules", SYSTEM, "privacyRules", PHONE_RULES)).await;
+    assert_eq!(c.status, StatusCode::OK, "{}", c.text());
+    let made = e.call("POST", "/api/core/storages", &storage_body("private", &field("customerPhone"))).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    assert_eq!(path(&made.obj(), &["privacyFields"]).and_then(|p| p.as_object()).and_then(|p| p.get("fields")).map(|f| f.java_to_string().contains("customerPhone")), Some(true));
+    let mut body = made.obj();
+    body.insert("privacyFields".into(), overridable::json::parse(br#"{"fields":[{"field":"title","rule":"customerFax"}]}"#).unwrap());
+    let no = e.call("PUT", &format!("/api/core/storages/{}", made.id()), &to_body(&body)).await;
+    assert_eq!(no.status, StatusCode::BAD_REQUEST, "{}", no.text());
+
+    // A rule only in a draft of a configuration is accepted too (it masks fully until published).
+    let mut drafted = c.obj();
+    drafted.insert("value".into(), overridable::json::parse(br#"{"rules":{"customerPhone":{"mask":"full"},"customerFax":{"mask":"last"}}}"#).unwrap());
+    assert_eq!(e.call("PUT", &format!("/api/core/configurations/{}?draft=true", c.id()), &to_body(&drafted)).await.status, StatusCode::OK);
+    let ok = e.call("PUT", &format!("/api/core/storages/{}", made.id()), &to_body(&body)).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.text());
+}
+
+#[tokio::test]
+async fn a_configuration_save_evicts_the_apps_resolved_rules() {
+    let e = env();
+    let name = crate::configuration::rules_cache_name(APP);
+    e.warm(&name).await;
+    let c = e.call("POST", "/api/core/configurations", &configuration_body("phoneRules", SYSTEM, "privacyRules", PHONE_RULES)).await;
+    assert!(!e.is_warm(&name).await, "a create evicts");
+    e.warm(&name).await;
+    let mut next = c.obj();
+    next.insert("description".into(), s("x"));
+    assert_eq!(e.call("PUT", &format!("/api/core/configurations/{}", c.id()), &to_body(&next)).await.status, StatusCode::OK);
+    assert!(!e.is_warm(&name).await, "an update evicts");
+    e.warm(&name).await;
+    assert_eq!(e.call("PUT", &format!("/api/core/configurations/{}?draft=true", c.id()), &to_body(&next)).await.status, StatusCode::OK);
+    assert!(!e.is_warm(&name).await, "a draft evicts");
+    e.warm(&name).await;
+    assert_eq!(e.call("DELETE", &format!("/api/core/configurations/{}", c.id()), "").await.text(), "true");
+    assert!(!e.is_warm(&name).await, "a delete evicts");
+}

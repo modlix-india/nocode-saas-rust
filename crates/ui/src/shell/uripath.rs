@@ -281,8 +281,18 @@ fn path_variables(path_string: &str, path: &str) -> Option<JMap> {
     Some(java_map::by_puts(m))
 }
 
+/// Headers that carry the caller's credentials. An unmapped GET route does not copy them into
+/// its arguments: those become the internal core URL's query string, which proxy and access
+/// logs, traces and the 500 debug text all record (PLAT-823). The token reaches core as the
+/// `Authorization` header anyway; a route that needs one in its arguments maps it by name.
+const CREDENTIAL_HEADERS: [&str; 3] = ["authorization", "cookie", "proxy-authorization"];
+
+fn is_credential_header(name: &str) -> bool {
+    CREDENTIAL_HEADERS.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
 /// `getParamsFromHeadersPathRequest`: the GET arguments. Without a mapping every query
-/// parameter (and every header) is passed under its own name.
+/// parameter (and every header but the credential ones) is passed under its own name.
 pub fn get_params(req: &RouteRequest, path_string: Option<&str>, def: &JMap) -> MultiValue {
     let mut params = MultiValue::default();
     let qm = string_map(def, "queryParamMapping");
@@ -311,7 +321,7 @@ pub fn get_params(req: &RouteRequest, path_string: Option<&str>, def: &JMap) -> 
     }
     let hm = string_map(def, "headersMapping");
     if hm.is_empty() {
-        for (k, v) in &req.headers {
+        for (k, v) in req.headers.iter().filter(|(k, _)| !is_credential_header(k)) {
             params.add(k, Some(v.clone()));
         }
     } else {
@@ -1026,6 +1036,34 @@ mod tests {
         mv.set("k", Some("3".into()));
         assert_eq!(query_string(&mv).unwrap(), "k=3");
         assert_eq!(get_params(&path, Some(" "), &def).0.len(), 2);
+    }
+
+    /// PLAT-823: an unmapped GET route never puts the caller's credentials in the core URL.
+    #[test]
+    fn unmapped_get_leaves_credential_headers_out() {
+        let r = req(
+            "GET",
+            "/api/open/x?q=1",
+            &[
+                ("Authorization", "Bearer secret-token"),
+                ("cookie", "SESSION=abc"),
+                ("Proxy-Authorization", "Basic xyz"),
+                ("appCode", "appbuilder"),
+                ("X-Forwarded-Host", "h"),
+            ],
+        );
+        let params = get_params(&r, None, &JMap::new());
+        let q = query_string(&params).unwrap();
+        assert_eq!(q, "q=1&appCode=appbuilder&X-Forwarded-Host=h");
+        for secret in ["secret-token", "SESSION", "xyz", "Authorization", "authorization", "cookie"] {
+            assert!(!q.contains(secret), "{secret} must not reach the query string: {q}");
+        }
+        // A route that maps the header by name still gets it: the author asked for it.
+        let mapped = get_params(&r, None, &m(serde_json::json!({"headersMapping": {"authorization": "token"}})));
+        assert_eq!(mapped.0, vec![
+            ("q".to_string(), vec![Some("1".to_string())]),
+            ("token".to_string(), vec![Some("Bearer secret-token".to_string())]),
+        ]);
     }
 
     #[test]

@@ -300,5 +300,7 @@ async fn reads_definitions_and_remote_repositories() {
     assert_eq!(remote.names("leadzump").await.unwrap().as_slice(), ["PROCESSOR"]);
     assert!(remote.names("appbuilder").await.unwrap().is_empty());
     assert!(remote.repositories("appbuilder", "SYSTEM").await.unwrap().is_none());
-    assert!(remote.repositories("leadzump", "SYSTEM").await.unwrap().is_some());
+    // entity-processor is retired: nothing registers as ENTITY-PROCESSOR, so leadzump's
+    // PROCESSOR row is ignored (PLAT-502).
+    assert!(remote.repositories("leadzump", "SYSTEM").await.unwrap().is_none());
 }

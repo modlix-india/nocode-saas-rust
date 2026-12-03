@@ -31,6 +31,9 @@
 //! or switched off), `NOT_ACTIVE` (no such SMS template, or not active, or no DLT id for +91, or
 //! changed after registration), `LIMIT`, `SEND_FAILED` (the provider refused or could not be
 //! reached), with `message` in plain words. Outside a server function the call fails.
+//!
+//! A sent message is recorded against the company's `messages.sms` meter, one unit per SMS
+//! part (PLAT-1646); nothing is recorded for a refusal.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
@@ -58,6 +61,9 @@ pub const COMPANY_PER_HOUR: usize = 300;
 pub const PHONE_PER_HOUR: usize = 10;
 const HOUR: Duration = Duration::from_secs(3600);
 const REPLY_TEXT_MAX: usize = 200;
+/// The platform meter a sent text message is recorded against (security's
+/// `platform_meter::SMS`); a company whose app has no such meter is not charged.
+pub const SMS_METER: &str = "messages.sms";
 
 pub fn all(integrations: &Arc<Integrations>) -> Vec<Arc<dyn kirun::function::Function>> {
     vec![Arc::new(Core(SendSms::new(integrations.clone())))]
@@ -467,9 +473,33 @@ impl CoreFunction for SendSms {
             let r = short_reply(reply.as_ref());
             return refused(&base, "SEND_FAILED", if r.is_empty() { "The text message provider refused the message.".into() } else { format!("The text message provider refused the message: {r}") });
         }
+        self.record_sent(&app, &client, parts, characters).await;
         let mut ok = base.clone();
         ok.insert("reason".into(), Value::from(""));
         ok.insert("message".into(), Value::from(format!("Text message sent to {phone}.")));
         Ok(out(true, &ok))
+    }
+}
+
+/// The body of the `messages.sms` use of one sent message: one unit per SMS part, as the
+/// operator charges it.
+pub fn sms_usage(app: &str, client: &str, parts: usize, characters: usize) -> Value {
+    serde_json::json!({
+        "clientCode": client,
+        "appCode": app,
+        "meterKey": SMS_METER,
+        "quantity": parts,
+        "figures": {"parts": parts, "characters": characters},
+    })
+}
+
+impl SendSms {
+    /// Records a sent message against the company's `messages.sms` meter. The message is out
+    /// already, so a failed record is logged and the send still answers `sent`.
+    async fn record_sent(&self, app: &str, client: &str, parts: usize, characters: usize) {
+        let body = sms_usage(app, client, parts, characters);
+        if let Err(e) = self.integrations.checks.security.billing_record(&body).await {
+            tracing::error!(app, client, parts, error = %e.text(), "SMS sent but its usage was not recorded");
+        }
     }
 }

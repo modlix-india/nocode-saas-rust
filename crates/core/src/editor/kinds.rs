@@ -15,14 +15,14 @@ use async_trait::async_trait;
 use axum::http::StatusCode;
 use overridable::pojo::{map_field, str_field, Pojo};
 use overridable::write::filler::Filler;
-use overridable::write::kind::Kind;
+use overridable::write::kind::{Kind, Method};
 use overridable::write::messages::{self as msg, Messages};
 use overridable::write::Commons;
 use overridable::{DocType, JMap, JValue};
 use platform::error::{AppError, AppResult};
 use platform::security::ContextAuthentication;
 
-use crate::docs::{AutomationDoc, ConnectionDoc, EventActionDoc, EventDefinitionDoc, FunctionDoc, SchemaDoc, StorageDoc, TemplateDoc};
+use crate::docs::{AutomationDoc, ConfigurationDoc, ConnectionDoc, EventActionDoc, EventDefinitionDoc, FunctionDoc, SchemaDoc, StorageDoc, TemplateDoc};
 use crate::editor::beans::{self, T};
 use crate::editor::docs::{self as edocs, ActionDoc, NotificationDoc, WorkflowDoc};
 use crate::editor::secrets;
@@ -39,6 +39,10 @@ pub const WORKFLOW_TRIGGER_MISSING: &str = "workflow_trigger_missing";
 pub const CONNECTION_REFUSED_TARGET: &str = "connection_refused_target";
 /// Rust only (LZT-2828): a storage's `privacyFields` do not hold.
 pub const INVALID_PRIVACY_FIELDS: &str = "invalid_privacy_fields";
+/// Rust only (LZT-2828): a configuration's type or value does not hold.
+pub const INVALID_CONFIGURATION: &str = "invalid_configuration";
+/// Rust only (LZT-2828): a company tried to make a configuration of its own.
+pub const CONFIGURATION_OVERRIDE_ONLY: &str = "configuration_override_only";
 
 /// core's `messages_en.properties`: the commons ones and the ones these services raise.
 pub fn core_messages() -> Messages {
@@ -51,6 +55,8 @@ pub fn core_messages() -> Messages {
         (STORAGE_SCHEMA_ALWAYS_OBJECT, "Storage schema should always be of type Object"),
         (INVALID_COLUMN_DEFINITION, "Invalid column definition. $"),
         (INVALID_PRIVACY_FIELDS, "Invalid privacy fields. $"),
+        (INVALID_CONFIGURATION, "Invalid configuration. $"),
+        (CONFIGURATION_OVERRIDE_ONLY, "A company can only change the value of a configuration the app has; the app's own configurations are made by its builders."),
         (STORAGE_SCHEMA_FIELD_ALREADY_EXISTS, "Storage schema field $ already exists"),
         (NO_STORAGE_FOUND_WITH_NAME, "No storage found with name $"),
         (WORKFLOW_TRIGGER_MISSING, "Workflow trigger is missing"),
@@ -61,13 +67,15 @@ pub fn core_messages() -> Messages {
     m
 }
 
-/// core's `VersionService.mapAuthName`, and the three core object types it has none for: the
-/// filler (guarded by the application's authorities), notifications and workflows. Java checks
-/// version reads by these names in `GET /versions/{id}` only; with every version read checked
-/// (see `DIFFERENCES.md`), leaving them out would hide their history from everyone.
+/// core's `VersionService.mapAuthName`, and the core object types it has none for: the filler
+/// and the configurations (Rust only; both guarded by the application's authorities),
+/// notifications and workflows. Java checks version reads by these names in
+/// `GET /versions/{id}` only; with every version read checked (see `DIFFERENCES.md`), leaving
+/// them out would hide their history from everyone.
 pub const EDITOR_AUTH_NAMES: &[(&str, &str)] = &[
     ("ACTION", "Action"),
     ("AUTOMATION", "Automation"),
+    ("CONFIGURATION", "Application"),
     ("CONNECTION", "Connection"),
     ("FUNCTION", "Function"),
     ("SCHEMA", "Schema"),
@@ -95,6 +103,8 @@ pub enum CoreObject {
     Action,
     /// Rust only: [`crate::automation`].
     Automation,
+    /// Rust only: [`crate::configuration`].
+    Configuration,
 }
 
 impl CoreObject {
@@ -111,6 +121,7 @@ impl CoreObject {
             CoreObject::Workflow => &WorkflowDoc,
             CoreObject::Action => &ActionDoc,
             CoreObject::Automation => &AutomationDoc,
+            CoreObject::Configuration => &ConfigurationDoc,
         }
     }
 
@@ -125,7 +136,7 @@ impl CoreObject {
             CoreObject::Notification => edocs::notification(this, base),
             CoreObject::EventDefinition => edocs::event_definition(this, base),
             CoreObject::EventAction => edocs::event_action(this, base),
-            CoreObject::Workflow | CoreObject::Action | CoreObject::Automation => self.doc().extract_difference(this, base),
+            CoreObject::Workflow | CoreObject::Action | CoreObject::Automation | CoreObject::Configuration => self.doc().extract_difference(this, base),
         }
     }
 
@@ -181,6 +192,7 @@ impl CoreObject {
             CoreObject::EventDefinition => &["schema", "schedule", "automation"],
             CoreObject::EventAction => &["tasks"],
             CoreObject::Action => &["functionName", "functionNamespace", "properties"],
+            CoreObject::Configuration => &["type", "value"],
             CoreObject::Automation => &["isTemplate", "category", "paused", "trigger", "entry", "exitWhen", "start", "nodes", "transitions"],
             CoreObject::Connection => &["connectionSubType", "connectionDetails", "isAppLevel", "onlyThruKIRun", "consentAuth"],
             _ => &[],
@@ -333,8 +345,20 @@ async fn outbound_check(e: &JMap, block_private_targets: bool) -> AppResult<()> 
 
 #[async_trait]
 impl Kind for CoreKind {
+    /// A configuration is part of the app: the `Application` authorities guard it.
     fn access_check_name(&self) -> &'static str {
-        self.object_name()
+        match self.object {
+            CoreObject::Configuration => "Application",
+            _ => self.object_name(),
+        }
+    }
+
+    /// A company's override of a configuration's value ([`crate::editor::configuration`]).
+    async fn access_for(&self, cx: &Commons, ca: &ContextAuthentication, method: Method, app: &str, client: &str, _write: bool) -> AppResult<Option<bool>> {
+        match self.object {
+            CoreObject::Configuration => crate::editor::configuration::access_for(cx, ca, method, app, client).await,
+            _ => Ok(None),
+        }
     }
 
     /// Storage, Schema and Workflow start their delete with `this.read(id)`.
@@ -353,6 +377,7 @@ impl Kind for CoreKind {
             },
             CoreObject::Storage => self.storage.before_create(cx, ca, e).await?,
             CoreObject::Connection => outbound_check(e, self.block_private_targets).await?,
+            CoreObject::Configuration => crate::editor::configuration::before_create(cx, self, ca, e).await?,
             CoreObject::Automation => {
                 crate::automation::guard::check_steps(self.storage.functions.get(), ca, e).await?;
                 crate::automation::storage_trigger::ensure(self.storage.storages.get(), self.storage.event_definitions.get(), ca, e).await?
@@ -382,6 +407,9 @@ impl Kind for CoreKind {
         if self.object == CoreObject::Automation {
             crate::automation::guard::check_steps(self.storage.functions.get(), ca, e).await?;
             crate::automation::storage_trigger::ensure(self.storage.storages.get(), self.storage.event_definitions.get(), ca, e).await?;
+        }
+        if self.object == CoreObject::Configuration {
+            crate::editor::configuration::before_update(cx, self, e).await?;
         }
         Ok(())
     }
@@ -460,8 +488,19 @@ impl Kind for CoreKind {
                 self.storage.reconcile_for_schema_change(cx, app, name).await;
                 Ok(result)
             }
+            CoreObject::Configuration => {
+                crate::editor::configuration::evict(cx, str_field(deleted, "appCode").unwrap_or("null")).await;
+                Ok(result)
+            }
             _ => Ok(result),
         }
+    }
+
+    async fn after_delete_everything(&self, cx: &Commons, app: &str, _client: &str) -> AppResult<()> {
+        if self.object == CoreObject::Configuration {
+            crate::editor::configuration::evict(cx, app).await;
+        }
+        Ok(())
     }
 
     async fn after_evict_recursively(&self, cx: &Commons, app: &str, client: &str, name: &str) -> AppResult<()> {
@@ -550,6 +589,7 @@ impl CoreKind {
                 self.storage.ensure_client_overrides(cx, ca.as_ref(), app, client, name).await;
                 self.storage.reconcile_for_schema_change(cx, app, name).await;
             }
+            CoreObject::Configuration => crate::editor::configuration::evict(cx, app).await,
             _ => {}
         }
     }
@@ -627,6 +667,7 @@ mod tests {
             CoreObject::Workflow,
             CoreObject::Action,
             CoreObject::Automation,
+            CoreObject::Configuration,
         ] {
             assert!(!o.doc().object_name().is_empty());
             let _ = o.typed_fields();

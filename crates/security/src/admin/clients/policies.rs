@@ -80,8 +80,9 @@ static PASSWORD_COLS: [Col; 21] = [
     prim("atleastOneSpecialChar", "ATLEAST_ONE_SPECIAL_CHAR", Kind::Bool),
     prim("spacesAllowed", "SPACES_ALLOWED", Kind::Bool),
     col("regex", "REGEX", Kind::Str, false),
-    // No column is named PERCENTAGE_NAME (it is PERCENTAGE_NAME_MATCH): never stored or read.
-    entity::extra("percentageName", Kind::I64),
+    // Java mapped this to a PERCENTAGE_NAME column that does not exist, so it was never stored or
+    // read; the column is PERCENTAGE_NAME_MATCH (PLAT-129, see DIFFERENCES.md).
+    col("percentageName", "PERCENTAGE_NAME_MATCH", Kind::I64, false),
     write_only("passExpiryInDays", "PASS_EXPIRY_IN_DAYS", Kind::I64, false),
     write_only("passExpiryWarnInDays", "PASS_EXPIRY_WARN_IN_DAYS", Kind::I64, false),
     col("passMinLength", "PASS_MIN_LENGTH", Kind::I64, false),
@@ -287,7 +288,57 @@ impl PolicyType {
         self.entity().to_json(r, getters)
     }
 
-    /// `updatableEntity`: the stored row with the request's values copied over.
+    /// The `WRITE_ONLY` properties the signed-in admin routes return anyway, as `(JSON key,
+    /// property)`. Java left them out of every answer, so a settings form could never show them
+    /// and saved them back empty (PLAT-129). The OTP `constantValue` is a secret and stays out;
+    /// [`Self::to_admin_json`] says only whether one is set.
+    fn admin_fields(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Otp => &[
+                ("userLockTime", "userLockTime"),
+                ("constant", "isConstant"),
+                ("resendSameOtp", "resendSameOtp"),
+                ("noResendAttempts", "noResendAttempts"),
+            ],
+            Self::Password => &[
+                ("userLockTime", "userLockTime"),
+                ("passExpiryInDays", "passExpiryInDays"),
+                ("passExpiryWarnInDays", "passExpiryWarnInDays"),
+                ("passHistoryCount", "passHistoryCount"),
+            ],
+            Self::Pin => &[
+                ("userLockTime", "userLockTime"),
+                ("reLoginAfterInterval", "reLoginAfterInterval"),
+                ("expiryInDays", "expiryInDays"),
+                ("expiryWarnInDays", "expiryWarnInDays"),
+                ("pinHistoryCount", "pinHistoryCount"),
+            ],
+        }
+    }
+
+    /// The policy as the signed-in admin routes answer it: [`Self::to_json`] plus the settings
+    /// Java wrote `WRITE_ONLY`, and for OTP `hasConstantValue` in place of the constant code. The
+    /// anonymous `codes/policy` keeps [`Self::to_json`].
+    pub fn to_admin_json(self, r: &Row) -> Value {
+        let mut v = self.to_json(r);
+        let Value::Object(o) = &mut v else { return v };
+        for (key, prop) in self.admin_fields() {
+            if let Some(x) = r.get(*prop).filter(|x| !x.is_null()) {
+                o.insert((*key).to_string(), x.clone());
+            }
+        }
+        if self == Self::Otp {
+            let set = r.get("constantValue").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            o.insert("hasConstantValue".into(), Value::Bool(set));
+        }
+        v
+    }
+
+    /// `updatableEntity`: the stored row with the request's values copied over. Only the
+    /// properties the request carries are copied, so a form that leaves a field out keeps its
+    /// stored value (Java wrote it null, PLAT-129); an empty OTP `constantValue` keeps the stored
+    /// code, since the admin routes never send it out. `entity` is the body read over nothing
+    /// (see `put`), so a missing key is really missing.
     pub fn copy_updatable(self, existing: &mut Row, entity: &Row) {
         let fields: &[&str] = match self {
             Self::Otp => &[
@@ -302,11 +353,21 @@ impl PolicyType {
             Self::Pin => &["length", "reLoginAfterInterval", "expiryInDays", "expiryWarnInDays", "pinHistoryCount"],
         };
         for f in fields {
-            existing.insert((*f).to_string(), entity.get(*f).cloned().unwrap_or(Value::Null));
+            let Some(v) = entity.get(*f) else { continue };
+            if *f == "constantValue" && v.as_str().is_none_or(str::is_empty) {
+                continue;
+            }
+            existing.insert((*f).to_string(), v.clone());
         }
-        let or = |k: &str, d: i64| entity.get(k).filter(|v| !v.is_null()).cloned().unwrap_or(Value::from(d));
-        existing.insert("noFailedAttempts".into(), or("noFailedAttempts", 3));
-        existing.insert("userLockTime".into(), or("userLockTime", 15));
+        // Java's fallback for a null; a key the request leaves out keeps the stored value.
+        for (k, d) in [("noFailedAttempts", 3), ("userLockTime", 15)] {
+            match entity.get(k) {
+                Some(v) if !v.is_null() => existing.insert(k.into(), v.clone()),
+                Some(_) => existing.insert(k.into(), Value::from(d)),
+                None if existing.get(k).is_none_or(Value::is_null) => existing.insert(k.into(), Value::from(d)),
+                None => None,
+            };
+        }
     }
 
     fn base(self) -> &'static str {
@@ -511,7 +572,7 @@ pub async fn page(s: &AdminState, ca: &ContextAuth, t: PolicyType, pageable: &Pa
     let e = t.entity();
     let sql = cond.map(|c| crate::condition::to_sql(c, &e.filter)).transpose()?.flatten();
     let (rows, count) = entity::page(&s.db, e, crate::data::crud::client_check(ca), sql, pageable).await?;
-    Ok(crate::web::page_of(rows.iter().map(|r| t.to_json(r)).collect(), pageable, count))
+    Ok(crate::web::page_of(rows.iter().map(|r| t.to_admin_json(r)).collect(), pageable, count))
 }
 
 // ---- routes ----
@@ -598,7 +659,7 @@ async fn create_route(t: PolicyType, State(s): State<AdminState>, req: Request) 
         let body = super::common::object_body(&r.body)?;
         let entity = t.entity().from_body(&body, t.initial())?;
         pre_authorize(&ca, "Authorities.Application_CREATE")?;
-        Ok(json_resp(&t.to_json(&create(&s, &ca, t, entity).await?)))
+        Ok(json_resp(&t.to_admin_json(&create(&s, &ca, t, entity).await?)))
     }.await)
 }
 
@@ -607,7 +668,7 @@ async fn read(t: PolicyType, State(s): State<AdminState>, Path(id): Path<String>
         let (_, ca) = start(&s, req, true).await?;
         let id = to_u64(&id)?;
         pre_authorize(&ca, "Authorities.Application_READ")?;
-        Ok(json_resp(&t.to_json(&read_visible(&s, &ca, t, id).await?)))
+        Ok(json_resp(&t.to_admin_json(&read_visible(&s, &ca, t, id).await?)))
     }.await)
 }
 
@@ -616,10 +677,11 @@ async fn put(t: PolicyType, State(s): State<AdminState>, Path(id): Path<String>,
         let (r, ca) = start(&s, req, true).await?;
         let id = to_u64(&id)?;
         let body = super::common::object_body(&r.body)?;
-        let mut entity = t.entity().from_body(&body, t.initial())?;
+        // Over nothing, not the DTO's initializers: `copy_updatable` copies only what the body carries.
+        let mut entity = t.entity().from_body(&body, Row::new())?;
         entity.insert("id".into(), Value::from(id));
         pre_authorize(&ca, "Authorities.Application_UPDATE")?;
-        Ok(json_resp(&t.to_json(&update(&s, &ca, t, &entity).await?)))
+        Ok(json_resp(&t.to_admin_json(&update(&s, &ca, t, &entity).await?)))
     }.await)
 }
 
@@ -630,7 +692,7 @@ async fn patch_route(t: PolicyType, State(s): State<AdminState>, Path(id): Path<
         let body = super::common::object_body(&r.body)?;
         pre_authorize(&ca, "Authorities.Application_UPDATE")?;
         let fields = body.as_object().cloned().unwrap_or_default();
-        Ok(json_resp(&t.to_json(&patch(&s, &ca, t, id, &fields).await?)))
+        Ok(json_resp(&t.to_admin_json(&patch(&s, &ca, t, id, &fields).await?)))
     }.await)
 }
 
@@ -685,7 +747,8 @@ mod tests {
         let mut pin = PolicyType::Pin.default_policy();
         PolicyType::Pin.copy_updatable(&mut pin, &row(json!({"length": 6})));
         assert_eq!(pin["length"], 6);
-        assert_eq!(pin["reLoginAfterInterval"], Value::Null);
+        // Left out of the body: kept (Java wrote null, PLAT-129).
+        assert_eq!(pin["reLoginAfterInterval"], 120);
         let mut pwd = PolicyType::Password.default_policy();
         PolicyType::Password.copy_updatable(&mut pwd, &row(json!({"regex": "x"})));
         assert_eq!(pwd["regex"], "x");
@@ -698,5 +761,76 @@ mod tests {
         }
         assert_eq!(fmt_id(Some(&json!(4))), "4");
         assert_eq!(fmt_id(None), "null");
+    }
+
+    fn stored_otp() -> Row {
+        row(json!({"id": 10, "clientId": 1, "appId": 2, "noFailedAttempts": 5, "userLockTime": 30, "targetType": "EMAIL",
+            "isConstant": true, "constantValue": "4321", "isNumeric": true, "isAlphanumeric": false, "length": 4,
+            "resendSameOtp": true, "noResendAttempts": 2, "expireInterval": 5}))
+    }
+
+    #[test]
+    fn admin_routes_show_the_write_only_settings_but_never_the_code() {
+        let otp = PolicyType::Otp.to_admin_json(&stored_otp());
+        assert_eq!(
+            (otp["userLockTime"].clone(), otp["constant"].clone(), otp["resendSameOtp"].clone(), otp["noResendAttempts"].clone()),
+            (json!(30), json!(true), json!(true), json!(2))
+        );
+        assert_eq!((otp["numeric"].clone(), otp["alphanumeric"].clone(), otp["hasConstantValue"].clone()), (json!(true), json!(false), json!(true)));
+        assert!(otp.get("constantValue").is_none() && otp.get("isConstant").is_none() && otp.get("clientId").is_none());
+        let mut no_code = stored_otp();
+        no_code.insert("constantValue".into(), Value::Null);
+        assert_eq!(PolicyType::Otp.to_admin_json(&no_code)["hasConstantValue"], false);
+        // The anonymous codes/policy answer is unchanged.
+        assert!(PolicyType::Otp.to_json(&stored_otp()).get("userLockTime").is_none());
+
+        let pin = PolicyType::Pin.to_admin_json(&PolicyType::Pin.default_policy());
+        assert_eq!(
+            (pin["userLockTime"].clone(), pin["reLoginAfterInterval"].clone(), pin["expiryInDays"].clone(), pin["expiryWarnInDays"].clone(), pin["pinHistoryCount"].clone()),
+            (json!(15), json!(120), json!(30), json!(25), json!(3))
+        );
+        let mut stored = PolicyType::Password.default_policy();
+        stored.insert("percentageName".into(), json!(50));
+        let pwd = PolicyType::Password.to_admin_json(&stored);
+        assert_eq!(
+            (pwd["passExpiryInDays"].clone(), pwd["passExpiryWarnInDays"].clone(), pwd["passHistoryCount"].clone(), pwd["userLockTime"].clone(), pwd["percentageName"].clone()),
+            (json!(10), json!(8), json!(5), json!(15), json!(50))
+        );
+        assert!(pwd.get("clientId").is_none() && pwd.get("appId").is_none());
+    }
+
+    #[test]
+    fn a_put_keeps_what_the_body_leaves_out_and_the_stored_code() {
+        let t = PolicyType::Otp;
+        // What the settings form sends back: the admin answer with one field changed, no code.
+        let mut body = t.to_admin_json(&stored_otp());
+        body["length"] = json!("6");
+        let e = t.entity().from_body(&body, Row::new()).unwrap();
+        let mut existing = stored_otp();
+        t.copy_updatable(&mut existing, &e);
+        assert_eq!(existing, {
+            let mut want = stored_otp();
+            want.insert("length".into(), json!(6));
+            want
+        });
+        // An empty code keeps the stored one; a new code replaces it; a null lock time is Java's 15.
+        let e = t.entity().from_body(&json!({"constantValue": "", "userLockTime": null, "constant": false}), Row::new()).unwrap();
+        let mut existing = stored_otp();
+        t.copy_updatable(&mut existing, &e);
+        assert_eq!((existing["constantValue"].clone(), existing["userLockTime"].clone(), existing["isConstant"].clone()), (json!("4321"), json!(15), json!(false)));
+        assert_eq!(existing["noFailedAttempts"], 5);
+        let e = t.entity().from_body(&json!({"constantValue": "9999"}), Row::new()).unwrap();
+        t.copy_updatable(&mut existing, &e);
+        assert_eq!(existing["constantValue"], "9999");
+    }
+
+    #[test]
+    fn percentage_name_is_stored_in_its_column() {
+        let c = PASSWORD.col("percentageName").unwrap();
+        assert_eq!((c.col, c.out, c.input), ("PERCENTAGE_NAME_MATCH", true, true));
+        assert!(PASSWORD.select_list().contains("security_client_password_policy.PERCENTAGE_NAME_MATCH"));
+        let mut pwd = PolicyType::Password.default_policy();
+        PolicyType::Password.copy_updatable(&mut pwd, &PASSWORD.from_body(&json!({"percentageName": "40"}), Row::new()).unwrap());
+        assert_eq!(pwd["percentageName"], 40);
     }
 }

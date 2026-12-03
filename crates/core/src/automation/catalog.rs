@@ -132,6 +132,7 @@ pub fn built_in(notifications: &[JMap]) -> Vec<JValue> {
                 param("everyone", "Or everyone in the business", "BOOLEAN", false),
                 param("onlyWith", "Only those who hold (authority)", "AUTHORITY", false),
                 param("data", "Values for the message", "OBJECT", false),
+                param("connectionName", "Send with (empty: the app's notification connection)", "CONNECTION", false),
             ],
             vec![
                 obj(&[("name", s("sent")), ("label", s("Sent")), ("type", s("BOOLEAN"))]),

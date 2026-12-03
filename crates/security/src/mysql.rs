@@ -466,14 +466,18 @@ impl Store for MySqlStore {
         rows.iter().map(|r| Ok(r.try_get::<u64, _>(0)?)).collect()
     }
 
-    async fn default_profile_ids(&self, app_code: Option<&str>) -> AuthResult<Vec<u64>> {
-        let rows = sqlx::query(
+    /// PLAT-298 (2026-12-02): only the defaults made by the app owner's client or by a client in
+    /// the user's own chain (`client_ids`: the user's client and its managers). Java took every
+    /// client's, so one tenant's default reached the users of every other client.
+    async fn default_profile_ids(&self, app_code: Option<&str>, client_ids: &[u64]) -> AuthResult<Vec<u64>> {
+        let mut qb: QueryBuilder<sqlx::MySql> = QueryBuilder::new(
             "SELECT p.ID FROM security_profile p LEFT JOIN security_app a ON p.APP_ID = a.ID \
-             WHERE p.DEFAULT_PROFILE = 1 AND a.APP_CODE = ?",
-        )
-        .bind(app_code)
-        .fetch_all(&self.pool)
-        .await?;
+             WHERE p.DEFAULT_PROFILE = 1 AND a.APP_CODE = ",
+        );
+        qb.push_bind(app_code.map(str::to_string)).push(" AND (p.CLIENT_ID = a.CLIENT_ID OR ");
+        push_in(&mut qb, "p.CLIENT_ID", client_ids);
+        qb.push(")");
+        let rows = qb.build().fetch_all(&self.pool).await?;
         rows.iter().map(|r| Ok(r.try_get::<u64, _>(0)?)).collect()
     }
 
@@ -543,11 +547,18 @@ impl Store for MySqlStore {
         if row.try_get::<i64, _>(0)? > 0 {
             return Ok(true);
         }
+        // PLAT-298: a default counts only when made by the app owner's client or by a client in the
+        // user's own chain (the user's client and the clients managing it), as in
+        // `default_profile_ids`.
         let row = sqlx::query(
             "SELECT COUNT(*) FROM security_profile p LEFT JOIN security_app a ON a.ID = p.APP_ID \
-             WHERE a.APP_CODE = ? AND p.DEFAULT_PROFILE = 1",
+             WHERE a.APP_CODE = ? AND p.DEFAULT_PROFILE = 1 AND (p.CLIENT_ID = a.CLIENT_ID OR EXISTS ( \
+             SELECT 1 FROM security_user u JOIN security_client_hierarchy h ON h.CLIENT_ID = u.CLIENT_ID \
+             WHERE u.ID = ? AND p.CLIENT_ID IN (h.CLIENT_ID, h.MANAGE_CLIENT_LEVEL_0, h.MANAGE_CLIENT_LEVEL_1, \
+             h.MANAGE_CLIENT_LEVEL_2, h.MANAGE_CLIENT_LEVEL_3)))",
         )
         .bind(app_code)
+        .bind(user_id)
         .fetch_one(&self.pool)
         .await?;
         Ok(row.try_get::<i64, _>(0)? > 0)
