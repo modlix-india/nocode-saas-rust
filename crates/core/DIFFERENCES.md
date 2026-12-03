@@ -568,6 +568,15 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   (`deploy/pdf-render/docx_html.py`: CSS inlined, flex and columns as tables, `@page` as the page,
   the running header and footer as Word headers and footers, "Page x of y" as fields). Close to the
   PDF, not identical: no text fallback, so a sidecar that is down or cannot convert is an error.
+- **D61 Remote repositories need a live entity-processor** (2026-12-02, Rust only, PLAT-502). An
+  app listed in `core_remote_repositories` gets entity-processor's functions and schemas only while
+  that upstream has somewhere to send to: a fixed address, or a `lighthouse:` name with an UP
+  instance. entity-processor retired on 2026-10-18 but the default upstream is still
+  `lighthouse:ENTITY-PROCESSOR`, so every lookup that reached the remote source (a function or
+  schema not found locally, and every `repositoryFilter`) answered 500 "no UP instance of
+  ENTITY-PROCESSOR in lighthouse". Now those rows are ignored: a missing name is not found (404)
+  and the lists hold the local definitions only. Java called the service and failed the same way
+  when it was down.
 
 ### Step 4: core-scheduler and core-events (the Java `worker` retired)
 
