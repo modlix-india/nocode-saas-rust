@@ -2,7 +2,7 @@
 //! not core-exec's (function execution, the repositories, the data and connection routes),
 //! core-scheduler's or core-events': CRUD, drafts, fork and publish of functions, schemas,
 //! storages, connections, templates, notifications, event definitions and actions,
-//! workflows, actions and fillers, their version history, publish-all, transport, an app's
+//! workflows, actions, automations, configurations and fillers, their version history, publish-all, transport, an app's
 //! wipe, and the controllers' own routes (schedules, template previews, the index, the
 //! caches, billing). The write path is the `overridable` crate's; this module plugs in the
 //! core document kinds.
@@ -11,6 +11,7 @@ pub mod beans;
 pub mod billing;
 pub mod cache;
 pub mod caller;
+pub mod configuration;
 pub mod docs;
 pub mod index;
 pub mod kinds;
@@ -101,8 +102,9 @@ pub fn state(store: Store, cache: CacheService, callers: Arc<dyn CallerSource>, 
     let workflows = svc(CoreObject::Workflow);
     let actions = svc(CoreObject::Action);
     let automations = svc(CoreObject::Automation);
+    let configurations = svc(CoreObject::Configuration);
     let fillers = OverridableService::new(core_filler(&cache), cx.clone());
-    let transport_list = CoreEditor::transport_services(&schemas, &storages, &functions, &templates, &event_definitions, &event_actions, &automations, &fillers);
+    let transport_list = CoreEditor::transport_services(&schemas, &configurations, &storages, &functions, &templates, &event_definitions, &event_actions, &automations, &fillers);
     let transports = Arc::new(TransportService::new(cx.clone(), transport_list, "core", "cmodl"));
     let schedules = (parts.schedules)(event_definitions.clone(), cx.clone());
     Arc::new(CoreEditor {
@@ -119,6 +121,7 @@ pub fn state(store: Store, cache: CacheService, callers: Arc<dyn CallerSource>, 
         workflows,
         actions,
         automations,
+        configurations,
         fillers,
         transports,
         storage: ops,
@@ -249,6 +252,27 @@ impl DataStores for LiveData {
             total += appdata::engine::AppDataEngine::database_rows(self.mysql.as_ref(), sql_conn, &db).await.unwrap_or(0);
         }
         total
+    }
+
+    /// The storage as the client resolves it, on the engine its app's APP_DATA connection
+    /// selects, live surface: the page's total with a one-row page. Read as the platform (no
+    /// caller): a scheduled count for billing, not a user's read.
+    async fn storage_count(&self, app: &str, client: &str, name: &str, filter: Option<&serde_json::Value>) -> Result<i64, String> {
+        if app.trim().is_empty() || client.trim().is_empty() || name.trim().is_empty() {
+            return Ok(0);
+        }
+        let Some(storage) = self.catalog.storage(name, app, client).await.map_err(|e| e.text())? else {
+            return Err(format!("no storage {name} in {app} for {client}"));
+        };
+        let condition = match filter {
+            Some(f) => appdata::model::Condition::from_value(&appdata::Value::from_json(f))?,
+            None => None,
+        };
+        let query = appdata::model::Query { condition, size: 1, page: 0, count: Some(true), ..Default::default() };
+        let cx = appdata::engine::Ctx { url_client_code: Some(client.to_string()), user_id: None, authorities: Vec::new(), draft: false };
+        let conn = self.conn(app, client).await?;
+        let page = self.engine(conn.as_ref())?.read_page(&cx, client, conn.as_ref(), &storage, &query).await.map_err(|e| e.to_string())?;
+        Ok(page.total)
     }
 
     async fn tenant_databases(&self) -> (Vec<purge::TenantDb>, Vec<String>) {

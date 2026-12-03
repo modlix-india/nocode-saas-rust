@@ -120,6 +120,20 @@ fn require_signed_in_outside_definition(full: &str) -> Result<(), CoreError> {
 /// Java let any caller name any client here, and the connection's stored credentials went out
 /// for it.
 pub(crate) async fn check_connection_client(security: &SecurityCalls, full: &str, app_arg: &str, client_arg: &str) -> Result<(), CoreError> {
+    check_acting_client(security, full, app_arg, client_arg, "CORE.CONNECTION_CLIENT_FORBIDDEN", "use the connections of").await
+}
+
+/// [`check_connection_client`]'s rule, refusing with `code` and "<full> may not <doing> client
+/// <client> in app <app>: <why>". Shared by every function that acts as another client of an
+/// app: the connection functions and `CoreServices.Event.CreateEvent` (PLAT-556).
+async fn check_acting_client(
+    security: &SecurityCalls,
+    full: &str,
+    app_arg: &str,
+    client_arg: &str,
+    code: &'static str,
+    doing: &str,
+) -> Result<(), CoreError> {
     let Some(r) = context::request() else { return Ok(()) };
     let auth = &r.auth;
     let blank = |s: &str| s.trim().is_empty();
@@ -133,10 +147,7 @@ pub(crate) async fn check_connection_client(security: &SecurityCalls, full: &str
     let in_definition = context::in_kirun();
     let acting = if in_definition { context::owner_client_code().unwrap_or_else(|| own.clone()) } else { own.clone() };
     let refuse = |why: &str| {
-        super::support::forbidden(
-            "CORE.CONNECTION_CLIENT_FORBIDDEN",
-            format!("{full} may not use the connections of client {client} in app {app}: {why}"),
-        )
+        super::support::forbidden(code, format!("{full} may not {doing} client {client} in app {app}: {why}"))
         .param("function", full.to_string())
         .param("client", client.clone())
         .param("app", app.clone())
@@ -477,6 +488,14 @@ impl JavaFunction for CreateEvent {
         "CoreServices.Event.CreateEvent"
     }
 
+    /// PLAT-556: core-events runs the named client's EventAction for the event (its mail
+    /// connection, its server functions, with the data given here), so the app and client go
+    /// through the same acting-client rule as a connection: the definition's owner (else the
+    /// token's client) must be the client or manage it, and may use the app. Java let any
+    /// server function raise any app's event for any client.
+    ///
+    /// A blank `appCode` / `clientCode` is the caller's app / client, for the definition lookup
+    /// and in the event published (Java published them blank, so core-events found no action).
     async fn run(&self, args: &KMap<Value>) -> Result<FunctionOutput, CoreError> {
         let app_code = arg_string(args, "appCode")?;
         let client_code = arg_string(args, "clientCode")?;
@@ -488,8 +507,17 @@ impl JavaFunction for CreateEvent {
         if !c.present {
             return not_sent();
         }
-        let in_app = if app_code.trim().is_empty() { c.url_app_code.clone() } else { Some(app_code.clone()) };
-        let in_client = if client_code.trim().is_empty() { c.client_code.clone() } else { Some(client_code.clone()) };
+        check_acting_client(
+            &self.integrations.checks.security,
+            self.full_name(),
+            &app_code,
+            &client_code,
+            "CORE.EVENT_CLIENT_FORBIDDEN",
+            "raise events for",
+        )
+        .await?;
+        let in_app = if app_code.trim().is_empty() { c.url_app_code.clone() } else { Some(app_code) };
+        let in_client = if client_code.trim().is_empty() { c.client_code.clone() } else { Some(client_code) };
         let definition = self
             .defs
             .event_definition(&event_name, in_app.as_deref().unwrap_or(""), in_client.as_deref().unwrap_or(""))
@@ -499,8 +527,8 @@ impl JavaFunction for CreateEvent {
         }
         let event = EventMessage {
             event_name: Some(event_name),
-            client_code: Some(client_code),
-            app_code: Some(app_code),
+            client_code: in_client,
+            app_code: in_app,
             data: Some(data),
             authentication: Some(jackson_authentication(&c)),
             ..Default::default()

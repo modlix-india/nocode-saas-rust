@@ -141,6 +141,11 @@ fn app_code_of(d: &Data, app_id: Option<u64>) -> Option<String> {
     app_id.and_then(|a| d.apps.iter().find(|x| x.id == a)).map(|a| a.app_code.clone())
 }
 
+/// The profile is made by its app's owner client.
+fn owner_made(d: &Data, p: &FakeProfile) -> bool {
+    d.apps.iter().any(|a| a.id == p.app_id && a.client_id == p.client_id)
+}
+
 fn hierarchy_has(d: &Data, user_client: u64, client: u64) -> bool {
     d.hierarchies
         .iter()
@@ -397,11 +402,12 @@ impl Store for FakeStore {
             .collect())
     }
 
-    async fn default_profile_ids(&self, app_code: Option<&str>) -> AuthResult<Vec<u64>> {
+    async fn default_profile_ids(&self, app_code: Option<&str>, client_ids: &[u64]) -> AuthResult<Vec<u64>> {
         let d = self.enter("default_profile_ids")?;
         Ok(d.profiles
             .iter()
             .filter(|p| p.default && app_code_of(&d, Some(p.app_id)).as_deref() == app_code)
+            .filter(|p| owner_made(&d, p) || client_ids.contains(&p.client_id))
             .map(|p| p.id)
             .collect())
     }
@@ -464,7 +470,14 @@ impl Store for FakeStore {
             .iter()
             .filter(|(_, u)| *u == user_id)
             .any(|(p, _)| d.profiles.iter().any(|x| x.id == *p && of_app(x)));
-        Ok(assigned || d.profiles.iter().any(|p| p.default && of_app(p)))
+        let chain = d
+            .users
+            .iter()
+            .find(|u| u.id == user_id)
+            .and_then(|u| d.hierarchies.iter().find(|h| h.client_id == u.client_id))
+            .map(|h| h.client_ids())
+            .unwrap_or_default();
+        Ok(assigned || d.profiles.iter().any(|p| p.default && of_app(p) && (owner_made(&d, p) || chain.contains(&p.client_id))))
     }
 
     async fn has_assigned_profile(&self, user_id: u64, app_id: u64) -> AuthResult<bool> {

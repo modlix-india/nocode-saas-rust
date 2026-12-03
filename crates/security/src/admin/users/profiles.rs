@@ -24,6 +24,8 @@ use crate::spring::Pageable;
 use crate::web::{nothing, to_u64, unreadable};
 
 const PROFILE: &str = "Profile";
+/// `ProfileService`'s profile cache (named as the class), keyed by profile id.
+pub(crate) const PROFILE_CACHE: &str = PROFILE;
 /// `ProfileService.CACHE_AUTHORITIES_BY_ID`.
 const AUTHORITIES_CACHE: &str = "profileAuthsById";
 
@@ -191,15 +193,40 @@ impl Internal {
             .collect())
     }
 
-    /// `fillProfileArrangements`.
+    /// `fillProfileArrangements`. PLAT-294: a line naming a role that no longer exists is left
+    /// out (Java failed the whole read with a 500 on `role` being null), so a profile whose role
+    /// was deleted before role deletes cleaned arrangements still reads, and saves healed.
     async fn fill_profile_arrangements(&self, p: &mut Profile) -> AuthResult<()> {
         let Some(arr) = p.arrangement.as_mut() else { return Ok(()) };
-        let index = arrangement::fill_prepare(arr)?;
+        let mut index = arrangement::fill_prepare(arr)?;
         if index.is_empty() {
             return Ok(());
         }
         let facts = self.role_facts(&index).await?;
+        let gone: HashMap<u64, Option<String>> = index.iter().filter(|(id, _)| !facts.contains_key(id)).map(|(id, _)| (*id, None)).collect();
+        if !gone.is_empty() {
+            arrangement::drop_roles(arr, &gone)?;
+            index = arrangement::fill_prepare(arr)?;
+        }
         arrangement::fill_apply(arr, &index, |id| facts.get(&id).cloned())
+    }
+
+    /// PLAT-294: takes out the lines naming a role that no longer exists, before a save checks,
+    /// cleans and records the arrangement's roles.
+    async fn drop_missing_roles(&self, arr: Option<&mut JMap>) -> AuthResult<()> {
+        let Some(arr) = arr else { return Ok(()) };
+        let mut ids = arrangement::named_role_ids(arr)?;
+        if ids.is_empty() {
+            return Ok(());
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        let found: HashSet<u64> = self.db.roles_by_ids(&ids).await?.iter().map(|r| r.id).collect();
+        let gone: HashMap<u64, Option<String>> = ids.into_iter().filter(|id| !found.contains(id)).map(|id| (id, None)).collect();
+        if !gone.is_empty() {
+            arrangement::drop_roles(arr, &gone)?;
+        }
+        Ok(())
     }
 
     /// `cleanProfileArrangement`.
@@ -500,7 +527,8 @@ impl Internal {
                 self.db.replace_profile_roles(id, &Self::distinct_role_ids(arrangements.as_ref())?, &[]).await?;
                 return self.profile_dao_read(id, h).await;
             };
-            let root = self.read_root_profile(root_id, h, false).await?;
+            let mut root = self.read_root_profile(root_id, h, false).await?;
+            self.drop_missing_roles(root.arrangement.as_mut()).await?;
             Self::null_fields_matching(&mut p, &root);
             p.arrangement = Some(extract_map(p.arrangement.as_ref(), root.arrangement.as_ref()));
             let id = self.db.insert_profile(&p.write()).await.map_err(|e| write_error(e, name.as_deref()))?;
@@ -514,7 +542,8 @@ impl Internal {
             self.db.replace_profile_roles(id, &Self::distinct_role_ids(arrangements.as_ref())?, &[]).await?;
             return self.profile_dao_read(id, h).await;
         };
-        let root = self.read_root_profile(root_id, h, false).await?;
+        let mut root = self.read_root_profile(root_id, h, false).await?;
+        self.drop_missing_roles(root.arrangement.as_mut()).await?;
         Self::null_fields_matching(&mut p, &root);
         p.arrangement = Some(extract_map(p.arrangement.as_ref(), root.arrangement.as_ref()));
         self.db.update_profile(id, &p.write(), true).await.map_err(|e| write_error(e, name.as_deref()))?;
@@ -545,8 +574,16 @@ impl Internal {
         }
         let body_client = p.client_id.unwrap_or_default();
         self.settle_profile_target(&mut p, body_client, app_id).await?;
-        let h = self.dir().hierarchy(p.client_id.unwrap_or_default()).await?;
+        if p.default_profile && !self.may_save_default_profile(ca, &p, app_id).await? {
+            return Err(AuthError::literal(
+                StatusCode::FORBIDDEN,
+                "SEC.DEFAULT_PROFILE_FORBIDDEN",
+                "Only SYSTEM or the app owner may save a default profile",
+            ));
+        }
+        let h =self.dir().hierarchy(p.client_id.unwrap_or_default()).await?;
         self.check_profile_name(&mut p, &h).await?;
+        self.drop_missing_roles(p.arrangement.as_mut()).await?;
         if !self.has_access_to_roles(app_id, &h, &Self::distinct_role_ids(p.arrangement.as_ref())?).await? {
             return Err(refuse(StatusCode::BAD_REQUEST, "forbidden_role_access", &[]));
         }
@@ -559,6 +596,18 @@ impl Internal {
         self.fill_profile_arrangements(&mut saved).await?;
         self.evict_profile(&saved).await?;
         Ok(saved)
+    }
+
+    /// PLAT-298 (2026-12-02, Kiran: "Owner and SYSTEM"): a default profile reaches every user of the
+    /// app without a profile in it, so only SYSTEM or the app owner's client may save one. Another
+    /// client may still save its override of a root that is already a default: the flag only
+    /// mirrors the root's, and the copy reaches no one outside that client's own chain.
+    async fn may_save_default_profile(&self, ca: &ContextAuth, p: &Profile, app_id: u64) -> AuthResult<bool> {
+        if ca.is_system_client() || self.dir().app_by_id(app_id).await?.client_id == ca.user.client_id() {
+            return Ok(true);
+        }
+        let Some(root_id) = p.root_profile_id else { return Ok(false) };
+        Ok(self.db.profile(root_id).await?.is_some_and(|r| r.root_profile_id.is_none() && r.default_profile))
     }
 
     /// `evictAuthoritiesAndProfileCache`.
@@ -577,7 +626,7 @@ impl Internal {
                 }
             }
         }
-        service.evict_everywhere(PROFILE, &id.to_string()).await;
+        service.evict_everywhere(PROFILE_CACHE, &id.to_string()).await;
         Ok(())
     }
 
@@ -901,6 +950,99 @@ mod live {
         assert!(s.profile_read(&on_m, private).await.unwrap().is_some());
         assert!(s.profile_read(&on_c, private).await.unwrap().is_some(), "a client below's, read by its manager");
         assert!(s.profile_read(&on_i, parent).await.unwrap().is_some(), "handed down");
+        fx.finish().await;
+    }
+
+    /// PLAT-297: a Profile_DELETE holder deletes only a profile its own client (or a client it
+    /// manages) owns. A profile handed down from above with no overrides used to be deleted
+    /// outright by any client below that could see it (prod 2026-11-27, SYSTEM's profiles).
+    #[tokio::test]
+    async fn delete_only_what_the_caller_owns() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let run = fx.run.clone();
+        let del = &["Authorities.Profile_DELETE"];
+        let (e, x) = (fx.user(m, "de").await, fx.user(i, "dx").await);
+        let on_m = fx.as_user(&e, "ZZRUM", del);
+        let on_i = fx.as_user(&x, "ZZRUI", del);
+        let exists = |id: u64| async move { s.db.profile(id).await.unwrap().is_some() };
+        let refused = |r: AuthResult<bool>| r.unwrap_err().status() == StatusCode::FORBIDDEN;
+
+        // ZZRUL's profile, handed down to both clients below, with no overrides.
+        let parent = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz dp {run}")}))).await.unwrap().id.unwrap();
+        assert!(refused(s.profile_delete(&on_m, parent).await), "a client below cannot delete its manager's profile");
+        assert!(refused(s.profile_delete(&on_i, parent).await), "nor can an individual's client below");
+        assert!(exists(parent).await);
+
+        // With an override, the client below deletes only its own copy; once that is gone the
+        // id resolves to the parent again, and the delete is refused.
+        let copy = s.profile_create(&sys, body(json!({"rootProfileId": parent, "appId": 2, "clientId": m, "name": "", "title": "Mine"}))).await.unwrap().id.unwrap();
+        assert!(s.profile_delete(&on_m, parent).await.unwrap(), "its own override");
+        assert!(!exists(copy).await && exists(parent).await);
+        assert!(refused(s.profile_delete(&on_m, parent).await), "the parent, now without overrides");
+        assert!(exists(parent).await);
+
+        // A client deletes its own profile; a sibling cannot reach it.
+        let private = s.profile_create(&sys, body(json!({"appId": 2, "clientId": m, "name": format!("zz dm {run}")}))).await.unwrap().id.unwrap();
+        assert!(s.profile_delete(&on_i, private).await.is_err(), "a sibling's profile");
+        assert!(exists(private).await);
+        assert!(s.profile_delete(&on_m, private).await.unwrap(), "its own");
+        assert!(!exists(private).await);
+
+        // SYSTEM, which manages ZZRUL, still deletes it.
+        assert!(s.profile_delete(&sys, parent).await.unwrap());
+        assert!(!exists(parent).await);
+        fx.finish().await;
+    }
+
+    /// PLAT-298: a default profile reaches only the users of its own client chain (or every user,
+    /// when the app owner made it), and only SYSTEM or the app owner may save one.
+    #[tokio::test]
+    async fn default_profiles_stay_in_their_chain() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m, i) = (&fx.s, fx.c, fx.m, fx.i);
+        let sys = sys();
+        let run = fx.run.clone();
+        let store = s.dir().store.clone();
+        let app = s.dir().app_by_id(2).await.unwrap();
+        let code = app.app_code.clone();
+        let edit = &["Authorities.Profile_CREATE", "Authorities.Profile_UPDATE", "Authorities.Profile_READ", "Authorities.Client_UPDATE"];
+        let refused = |r: AuthResult<Profile>| r.unwrap_err().code() == "SEC.DEFAULT_PROFILE_FORBIDDEN";
+        let chain_m = s.dir().hierarchy(m).await.unwrap().client_ids();
+        let chain_i = s.dir().hierarchy(i).await.unwrap().client_ids();
+        let before_i = store.default_profile_ids(Some(&code), &chain_i).await.unwrap();
+
+        // SYSTEM makes a default for ZZRUM: ZZRUM's users get it, its sibling ZZRUI's do not.
+        let on_m = s.profile_create(&sys, body(json!({"appId": 2, "clientId": m, "name": format!("zz dfm {run}"), "defaultProfile": true}))).await.unwrap().id.unwrap();
+        assert!(store.default_profile_ids(Some(&code), &chain_m).await.unwrap().contains(&on_m));
+        assert!(!store.default_profile_ids(Some(&code), &chain_i).await.unwrap().contains(&on_m), "a sibling's default");
+        assert!(!store.default_profile_ids(Some(&code), &[NONE]).await.unwrap().contains(&on_m), "another tree");
+        let (um, ui) = (fx.user(m, "dfm").await, fx.user(i, "dfi").await);
+        assert!(store.user_has_any_profile(um.id, &code).await.unwrap(), "its own chain's default opens the app");
+        if before_i.is_empty() {
+            assert!(!store.user_has_any_profile(ui.id, &code).await.unwrap(), "a sibling's default opens nothing");
+        }
+
+        // ZZRUL is neither SYSTEM nor the app owner: it may not save a default profile...
+        assert_ne!(app.client_id, c);
+        let (a, e) = (fx.user(c, "dfa").await, fx.user(m, "dfe").await);
+        let mut as_c = fx.as_user(&a, "ZZRUL", edit);
+        as_c.user.string_authorities.as_mut().unwrap().push("Authorities.ROLE_Owner".into());
+        let as_m = fx.as_user(&e, "ZZRUM", edit);
+        assert!(refused(s.profile_create(&as_c, body(json!({"appId": 2, "clientId": m, "name": format!("zz dfx {run}"), "defaultProfile": true}))).await));
+        assert!(refused(s.profile_create(&as_c, body(json!({"id": on_m, "appId": 2, "clientId": m, "name": format!("zz dfm {run}"), "defaultProfile": true}))).await));
+        // ...but saves the same profile as an ordinary one.
+        let plain = s.profile_create(&as_c, body(json!({"appId": 2, "clientId": m, "name": format!("zz dfp {run}"), "defaultProfile": false}))).await.unwrap();
+        assert!(!plain.default_profile);
+        // An override of a non-default root may not turn the flag on.
+        let over_plain = body(json!({"rootProfileId": plain.id.unwrap(), "appId": 2, "clientId": m, "name": "", "title": "T", "defaultProfile": true}));
+        assert!(refused(s.profile_create(&as_m, over_plain).await));
+        // Its own copy of a root that is already a default keeps the root's flag.
+        let root_c = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz dfc {run}"), "defaultProfile": true}))).await.unwrap().id.unwrap();
+        let copy = body(json!({"id": root_c, "appId": 2, "clientId": m, "name": "", "title": "Mine", "defaultProfile": true}));
+        let copy = s.profile_create(&as_m, copy).await.unwrap();
+        assert_eq!((copy.root_profile_id, copy.client_id), (Some(root_c), Some(m)));
         fx.finish().await;
     }
 }

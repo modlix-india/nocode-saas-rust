@@ -15,6 +15,9 @@ use crate::mysql::ts;
 
 use ColType::{Num, Str, Ts};
 
+/// A profile's id, its root (for an override) and its arrangement's JSON text.
+pub type ArrangementRow = (u64, Option<u64>, Option<String>);
+
 pub const ROLE: Entity = Entity {
     table: Table {
         name: "security_v2_role",
@@ -318,8 +321,43 @@ impl Db {
         Ok(n != 0)
     }
 
-    /// `AbstractDAO.delete` for a role; the database's refusal is kept apart.
-    pub async fn delete_role(&self, id: u64) -> Result<u64, sqlx::Error> {
-        Ok(sqlx::query("DELETE FROM security_v2_role WHERE ID = ?").bind(id).execute(&self.pool).await?.rows_affected())
+    /// `AbstractDAO.delete` for a role; the database's refusal is kept apart. PLAT-294: in the
+    /// same transaction, the profiles whose arrangement names the role, and the overrides of
+    /// those that are roots, are handed to `rewrite`, and the arrangements it returns are written.
+    /// The foreign keys drop the role's `security_profile_role` rows but cannot reach the JSON,
+    /// and a line naming a missing role made the profile fail every read and save. Returns the
+    /// rows deleted and the profiles rewritten.
+    pub async fn delete_role(&self, id: u64, rewrite: impl FnOnce(Vec<ArrangementRow>) -> Vec<(u64, String)>) -> Result<(u64, Vec<u64>), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        // `$**.roleId` is every line's role id, a number or (in some old rows) a string.
+        let mut rows: Vec<ArrangementRow> = sqlx::query_as(
+            "SELECT ID, ROOT_PROFILE_ID, CAST(ARRANGEMENT AS CHAR) FROM security_profile \
+             WHERE JSON_CONTAINS(JSON_EXTRACT(ARRANGEMENT, '$**.roleId'), CAST(? AS JSON)) \
+             OR JSON_CONTAINS(JSON_EXTRACT(ARRANGEMENT, '$**.roleId'), JSON_QUOTE(?)) ORDER BY ID FOR UPDATE",
+        )
+        .bind(id.to_string())
+        .bind(id.to_string())
+        .fetch_all(&mut *tx)
+        .await?;
+        let roots: Vec<u64> = rows.iter().filter(|r| r.1.is_none()).map(|r| r.0).collect();
+        if !roots.is_empty() {
+            let mut qb: QueryBuilder<MySql> =
+                QueryBuilder::new("SELECT ID, ROOT_PROFILE_ID, CAST(ARRANGEMENT AS CHAR) FROM security_profile WHERE ROOT_PROFILE_ID IN (");
+            in_list(&mut qb, &roots);
+            qb.push(") ORDER BY ID FOR UPDATE");
+            for r in qb.build_query_as::<ArrangementRow>().fetch_all(&mut *tx).await? {
+                if !rows.iter().any(|h| h.0 == r.0) {
+                    rows.push(r);
+                }
+            }
+        }
+        let mut rewritten = Vec::new();
+        for (profile_id, text) in rewrite(rows) {
+            sqlx::query("UPDATE security_profile SET ARRANGEMENT = ? WHERE ID = ?").bind(text).bind(profile_id).execute(&mut *tx).await?;
+            rewritten.push(profile_id);
+        }
+        let n = sqlx::query("DELETE FROM security_v2_role WHERE ID = ?").bind(id).execute(&mut *tx).await?.rows_affected();
+        tx.commit().await?;
+        Ok((n, rewritten))
     }
 }

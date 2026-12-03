@@ -789,15 +789,17 @@ async fn create_event() {
     assert_eq!(run(f.as_ref(), json!({"eventName": "Deal.Won"}), fin(), false, true).await.unwrap_err().status(), StatusCode::INTERNAL_SERVER_ERROR);
     let r = run(f.as_ref(), json!({"eventName": "Deal.Won", "eventData": {"deal": 9}}), fin(), true, true).await.unwrap();
     assert_eq!(r["created"], json!(true));
-    // The definition is read for the caller's app and client; the event carries the arguments as given.
+    // Blank app and client are the caller's, for the definition and in the event (PLAT-556: Java
+    // published them blank, so core-events found no action).
     assert_eq!(catalog.lookups.lock().last().unwrap(), "leadzumptwo/FIN/Deal.Won");
     let (_, _, body, _) = s.published.sent.lock()[0].clone();
     assert_eq!((body["eventName"].clone(), body["data"]["deal"].clone()), (json!("Deal.Won"), json!(9)));
-    assert!(body.get("appCode").is_none());
+    assert_eq!((body["appCode"].clone(), body["clientCode"].clone()), (json!("leadzumptwo"), json!("FIN")));
     assert_eq!(body["authentication"]["user"]["id"], 110);
-    let r = run(f.as_ref(), json!({"eventName": "Deal.Won", "appCode": "x", "clientCode": "Y"}), fin(), true, true).await.unwrap();
+    // Its own client, named.
+    let r = run(f.as_ref(), json!({"eventName": "Deal.Won", "appCode": "leadzumptwo", "clientCode": "FIN"}), fin(), true, true).await.unwrap();
     assert_eq!(r["created"], json!(true));
-    assert_eq!(catalog.lookups.lock().last().unwrap(), "x/Y/Deal.Won");
+    assert_eq!(s.published.sent.lock().len(), 2);
     // No definition: not sent.
     let r = run(f.as_ref(), json!({"eventName": "Nope"}), fin(), true, true).await.unwrap();
     assert_eq!(r["created"], json!(false));
@@ -818,6 +820,44 @@ async fn create_event() {
     .next()
     .unwrap();
     assert_eq!(out.get_result()["created"], json!(false));
+}
+
+/// PLAT-556: `CreateEvent` raises an event for a client (whose EventAction then runs: its mail
+/// connection, its functions, with the data given) only when the acting client (the
+/// definition's owner, else the token's client) is that client or manages it, and may use the
+/// app; as a connection step (XCLIENT-AUDIT F1).
+#[tokio::test]
+async fn create_event_only_for_clients_the_acting_client_may_act_for() {
+    let s = setup().await;
+    let catalog = crate::testing::MemoryCatalog::with(Vec::new());
+    catalog.events.lock().insert("Deal.Won".into(), jmap(json!({"name": "Deal.Won"})));
+    let fns = all(&s.integrations, catalog.clone());
+    let f = find(&fns, "CreateEvent");
+    s.world.set_manages_code(|m, c| m == "FIN" && c == "BP1");
+    let args = |app: &str, client: &str| json!({"eventName": "Deal.Won", "appCode": app, "clientCode": client, "eventData": {"x": 1}});
+    let refused = |r: Result<serde_json::Map<String, Value>, CoreError>| {
+        let e = r.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
+        assert_eq!(e.code().map(|c| c.code.to_string()).as_deref(), Some("CORE.EVENT_CLIENT_FORBIDDEN"));
+    };
+    // The item's exploit: a FIN user's function raises another client's event, in its app or another.
+    refused(run(f.as_ref(), args("leadzumptwo", "OTHER"), fin(), true, true).await);
+    refused(run(f.as_ref(), args("x", "Y"), fin(), true, true).await);
+    refused(as_definition("finapp", "FIN", run(f.as_ref(), args("leadzumptwo", "OTHER"), fin(), false, true)).await);
+    // Its own client, in an app its client cannot use.
+    refused(run(f.as_ref(), args("otherapp", "FIN"), fin(), true, true).await);
+    // A definition BP1 owns never acts for its manager.
+    let bp_user = user(120, 90, "BP1", &[]);
+    refused(as_definition("leadzumptwo", "BP1", run(f.as_ref(), args("leadzumptwo", "FIN"), bp_user.clone(), false, true)).await);
+    assert!(s.published.sent.lock().is_empty(), "nothing refused is published");
+
+    // Legit: a managed client (partner), and an app's server function owned by SYSTEM acting for
+    // a tenant whoever runs it (leadzumptwo's autoDealEvent, waReceive; adzumptwo's synRaise).
+    assert_eq!(run(f.as_ref(), args("leadzumptwo", "BP1"), fin(), true, true).await.unwrap()["created"], json!(true));
+    assert_eq!(as_definition("leadzumptwo", "SYSTEM", run(f.as_ref(), args("leadzumptwo", "FIN"), bp_user.clone(), false, true)).await.unwrap()["created"], json!(true));
+    assert_eq!(as_definition("leadzumptwo", "FIN", run(f.as_ref(), args("leadzumptwo", "BP1"), bp_user, false, true)).await.unwrap()["created"], json!(true));
+    let sent: Vec<(Value, Value)> = s.published.sent.lock().iter().map(|(_, _, b, _)| (b["appCode"].clone(), b["clientCode"].clone())).collect();
+    assert_eq!(sent, [(json!("leadzumptwo"), json!("BP1")), (json!("leadzumptwo"), json!("FIN")), (json!("leadzumptwo"), json!("BP1"))]);
 }
 
 // --- the routes --------------------------------------------------------------------------------

@@ -160,7 +160,9 @@ pub trait Store: Send + Sync {
     async fn user_roles(&self, user_id: u64) -> AuthResult<Vec<NamedRow>>;
     async fn role_permissions(&self, role_ids: &[u64]) -> AuthResult<Vec<PermissionRow>>;
     async fn profile_ids(&self, app_code: Option<&str>, user_id: u64) -> AuthResult<Vec<u64>>;
-    async fn default_profile_ids(&self, app_code: Option<&str>) -> AuthResult<Vec<u64>>;
+    /// The app's default profiles made by the app owner's client or by one of `client_ids` (the
+    /// user's client and its managers).
+    async fn default_profile_ids(&self, app_code: Option<&str>, client_ids: &[u64]) -> AuthResult<Vec<u64>>;
     async fn profile_rows(&self, profile_id: u64, client_ids: &[u64]) -> AuthResult<Vec<NamedRow>>;
     async fn profile_role_rows(&self, profile_ids: &[u64]) -> AuthResult<Vec<RoleRecord>>;
     async fn sub_role_rows(&self, role_ids: &[u64]) -> AuthResult<Vec<NamedRow>>;
