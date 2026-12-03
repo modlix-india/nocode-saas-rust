@@ -93,13 +93,6 @@ org is. The client (and every client nested in it: owners' client, managing clie
 security sends none. LeadZumpV2 reads it to pick the deal duplicate check default for orgs
 created from 2026-11-12 (IST). Every other field is unchanged.
 
-## `CoreServices.Crypto.SignatureValidator` declares `isValid` (2026-12-02, PLAT-554)
-
-Java's signature listed the output as `result` (string) while the run answered `isValid` (boolean),
-so `repositoryFind`, the editors and the docs offered a parameter that is never set, and a flow
-gating on `Steps.<step>.output.result` denied every call. The signature now declares `isValid`
-(boolean), what the run has always answered; the run itself is unchanged. `Signer` keeps `result`.
-
 ## Field encryption: `CoreServices.Crypto.EncryptField` / `DecryptField` (2026-11-19, Rust only, CXZ-1961)
 
 Java has no way to keep a value in app data encrypted. Two functions (`crate::field_crypto`,
@@ -115,6 +108,13 @@ Java has no way to keep a value in app data encrypted. Two functions (`crate::fi
   been encrypted with it (`MODLIX__CRYPTO__FIELD_KEY` in the environment works too). A key that is not
   base64 or not 32 bytes stops the start; an empty one only turns the two functions off (503).
 - Never logged: no plaintext, ciphertext or key in a log line or an error. `CryptoConfig`'s `Debug` hides the key.
+
+## `CoreServices.Crypto.SignatureValidator` declares `isValid` (2026-12-02, PLAT-554)
+
+Java's signature listed the output as `result` (string) while the run answered `isValid` (boolean),
+so `repositoryFind`, the editors and the docs offered a parameter that is never set, and a flow
+gating on `Steps.<step>.output.result` denied every call. The signature now declares `isValid`
+(boolean), what the run has always answered; the run itself is unchanged. `Signer` keeps `result`.
 
 ## Privacy fields on a storage (2026-12-01, Rust only, LZT-2828)
 
