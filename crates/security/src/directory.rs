@@ -11,7 +11,8 @@ use crate::caches::{self, Caches, RoleMap};
 use crate::errors::{AuthError, AuthResult, INACTIVE_CLIENT, OBJECT_NOT_FOUND};
 use crate::javamap::hash_set_order_u64;
 use crate::model::{App, Client, ClientHierarchy, PassType, Policy, UrlPattern, User};
-use crate::store::Store;
+use crate::data::roles::MAX_ROLE_DEPTH;
+use crate::store::{NamedRow, Store};
 
 #[derive(Clone)]
 pub struct Directory {
@@ -241,7 +242,10 @@ impl Directory {
             .caches
             .role_maps
             .get_or_load(caches::USER_ROLES, user_id.to_string(), || async move {
-                let roles = authorities::distinct_rows(store.user_roles(user_id).await?);
+                let mut roles = store.user_roles(user_id).await?;
+                let held: Vec<u64> = roles.iter().filter_map(|r| r.id).collect();
+                roles.extend(deeper_roles(store.as_ref(), &held).await?);
+                let roles = authorities::distinct_rows(roles);
                 let ids: Vec<u64> = roles.iter().filter_map(|r| r.id).collect();
                 let perms = authorities::distinct_rows(store.role_permissions(&ids).await?);
                 Ok::<_, AuthError>(Some(Arc::new(authorities::role_map(&roles, &perms)?)))
@@ -263,7 +267,9 @@ impl Directory {
                 let rows = store.profile_role_rows(&profile_ids).await?;
                 let roles = authorities::select_role_records(&rows, profile_id, &h)?;
                 let role_ids: Vec<u64> = distinct_ids(roles.iter().filter_map(|r| r.role_id));
-                let sub_roles = store.sub_role_rows(&role_ids).await?;
+                let mut sub_roles = store.sub_role_rows(&role_ids).await?;
+                let first: Vec<u64> = role_ids.iter().copied().chain(sub_roles.iter().filter_map(|s| s.id)).collect();
+                sub_roles.extend(deeper_roles(store.as_ref(), &first).await?);
                 let all_ids: Vec<u64> = role_ids.iter().copied().chain(sub_roles.iter().filter_map(|s| s.id)).collect();
                 let permissions = store.permission_rows(&all_ids).await?;
                 Ok::<_, AuthError>(Some(Arc::new(authorities::profile_authority_names(&profiles, &roles, &sub_roles, &permissions)?)))
@@ -293,6 +299,30 @@ impl Directory {
         let profiles = self.profile_authorities(app_code, client_id, user_id).await?;
         Ok(authorities::user_authorities(roles, profiles))
     }
+}
+
+/// The roles under `known` that are not in it, at any depth, level by level (PLAT-292: Java, and
+/// this port until then, granted one level of sub-roles only, so A -> B -> C gave nothing of C).
+/// `known` is the roles already granted with the level just under them, so the walk starts one
+/// level further down; it stops at `MAX_ROLE_DEPTH` levels, so a cycle in old data cannot loop.
+async fn deeper_roles(store: &dyn Store, known: &[u64]) -> AuthResult<Vec<NamedRow>> {
+    let mut seen: std::collections::HashSet<u64> = known.iter().copied().collect();
+    let mut frontier: Vec<u64> = distinct_ids(known.iter().copied());
+    let mut out = Vec::new();
+    for _ in 0..MAX_ROLE_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for row in store.sub_role_rows(&frontier).await? {
+            if let Some(id) = row.id.filter(|id| seen.insert(*id)) {
+                next.push(id);
+                out.push(row);
+            }
+        }
+        frontier = next;
+    }
+    Ok(out)
 }
 
 /// The ids of a `Collectors.toSet()`: the `IN (...)` list does not depend on their order.

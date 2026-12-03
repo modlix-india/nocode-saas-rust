@@ -220,6 +220,15 @@ impl Store for FakeStore {
     async fn owner_user_ids(&self, ids: &[u64]) -> AuthResult<Vec<u64>> {
         let d = self.enter("owner_user_ids")?;
         let owner_roles: HashSet<u64> = d.roles.iter().filter(|r| r.1 == "Owner").map(|r| r.0).collect();
+        // Roles with Owner at or under them, at any depth (PLAT-292).
+        let mut granting = owner_roles.clone();
+        loop {
+            let up: Vec<u64> = d.sub_roles.iter().filter(|(r, s)| granting.contains(s) && !granting.contains(r)).map(|(r, _)| *r).collect();
+            if up.is_empty() {
+                break;
+            }
+            granting.extend(up);
+        }
         let mut out: Vec<u64> = Vec::new();
         for id in ids {
             let by_profile = d
@@ -227,13 +236,8 @@ impl Store for FakeStore {
                 .iter()
                 .filter(|(_, u)| u == id)
                 .any(|(p, _)| d.profile_roles.iter().any(|(pp, r, _)| pp == p && owner_roles.contains(r)));
-            let direct = d.user_roles.iter().any(|(u, r)| u == id && owner_roles.contains(r));
-            let nested = d
-                .user_roles
-                .iter()
-                .filter(|(u, _)| u == id)
-                .any(|(_, r)| d.sub_roles.iter().any(|(rr, s)| rr == r && owner_roles.contains(s)));
-            if by_profile || direct || nested {
+            let by_role = d.user_roles.iter().any(|(u, r)| u == id && granting.contains(r));
+            if by_profile || by_role {
                 out.push(*id);
             }
         }
