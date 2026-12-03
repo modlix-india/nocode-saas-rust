@@ -137,9 +137,10 @@ Everything in those runs is the same except what is listed here.
 
 ## Java behaviour kept as it is (worth a decision, not changed here)
 
-19. **A REST connection URL with a path-parameter template (`/x/{id}`) is refused when
-    `block_private_targets` is on.** `validateResolved` runs on the template, and
-    `java.net.URI` rejects `{`. Java's own output for this case is in the replay fixture.
+19. **A REST connection URL with a path-parameter template (`/x/{id}`) was refused when
+    `block_private_targets` is on** (Java; fixed 2026-12-02, PLAT-607, see 42). Java ran
+    `validateResolved` on the template, and `java.net.URI` rejects `{`. Java's own output for
+    this case is still in the guard replay fixture, which tests the guard alone.
 20. **`application/x-www-form-urlencoded` values are sent plain** (2026-10-22; moved out of the
     Java-parity list now that Java is retired). Java sent each value as its JSON text, quotes
     included (`grant_type=%22client+credentials%22`), so a provider such as Exotel received
@@ -336,6 +337,16 @@ Everything in those runs is the same except what is listed here.
     and the mail still goes. The envelope sender stays the bare address. Without the keys the
     mail is exactly as before. `SendEmail`, the event email action and the notification service
     all read them from the connection. Neither key is a credential, so both show on GET.
+
+42. **The REST guard judges the built URI, not the URL template** (2026-12-02, fixed on purpose,
+    PLAT-607). `basic::call` used to run `guard_target` on the composed URL before
+    `spring_uri::build_request_uri` filled `pathParameters` and `queryParameters`, as Java did,
+    so any URL with a `{name}` placeholder was refused as "not a valid web address" wherever
+    `block_private_targets` is on (dev, stage, prod; local has it off, which hid it). The guard
+    now runs on the URI that is actually sent, after the template is expanded. That is also
+    stricter: a placeholder standing for the host (`https://{host}/x`) is judged by the host
+    it becomes. Two orders change with it: a bad `encodingMode` or a URL the URI builder cannot
+    read now fails with that error before the guard is asked.
 
 ## Error codes (2026-10-17)
 

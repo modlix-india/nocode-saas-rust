@@ -171,14 +171,6 @@ pub async fn call(svc: &Connections, conn: &Connection, request: RestRequest, fi
         return Err(ConnError::msg_as(StatusCode::BAD_REQUEST, messages::CONNECTION_DETAILS_MISSING, "CORE.CONNECTION_INCOMPLETE", &[conn.name()]));
     };
 
-    // The composed URL is the only place the real target is known.
-    if svc.config.block_private_targets {
-        if let Err(e) = outbound::guard_target(&applied.url).await {
-            tracing::warn!("Outbound call refused: {}", e.message());
-            return Err(e);
-        }
-    }
-
     let mut headers = applied.headers;
     if let Some(req_headers) = &request.headers {
         for (k, vs) in req_headers {
@@ -195,6 +187,16 @@ pub async fn call(svc: &Connections, conn: &Connection, request: RestRequest, fi
     // WebClient.builder().baseUrl(url) parses the URL before anything else.
     let query: Vec<(String, String)> = request.query_parameters.clone().unwrap_or_default();
     let uri = spring_uri::build_request_uri(&applied.url, mode, &query, &request.path_parameters)?;
+
+    // The built URI is what is sent, so it is what the guard judges. The URL template can hold
+    // `{name}` placeholders, which `java.net.URI` refuses and which may even stand for the host;
+    // Java guarded the template and so refused every such call (DIFFERENCES.md #19, PLAT-607).
+    if svc.config.block_private_targets {
+        if let Err(e) = outbound::guard_target(&uri).await {
+            tracing::warn!("Outbound call refused: {}", e.message());
+            return Err(e);
+        }
+    }
 
     let method = request.method.clone();
     if sends_no_body(&method, request.payload.as_ref()) {
