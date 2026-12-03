@@ -390,6 +390,21 @@ piece 1's user side of it (`admin/users/registration.rs`). Kept as Java has them
   the local schema, in its own scratch clients `ZZRUL` and `ZZRUM` (brought back each run and swept of
   anything a failed run left).
 
+## Nested roles are granted at any depth (2026-12-02, PLAT-292)
+
+Java (and this port until now) read `security_v2_role_role` once, so a user got a held role and its
+direct sub-roles only: with A -> B -> C, holding A (directly or through a profile) granted nothing of
+C, though the Roles pane and the docs promise nesting. Now every path walks the tree level by level
+down to `MAX_ROLE_DEPTH` (32, the same cap as the loop check), so a cycle in old data cannot loop:
+- `Directory::role_map` (`userRoles`) and `Directory::profile_authorities_of` (`profileAuthsById_*`):
+  `deeper_roles` adds the roles below the first level; their permissions come with them.
+- `Db::roles_reachable_in_profiles` (`hasAccessToRoles`): a role under any role a visible profile
+  holds counts, at any depth.
+- `MySqlStore::owner_user_ids`: a directly held role makes its holder an owner when Owner is at or
+  under it at any depth. The profile half still matches only a profile that holds Owner itself, as before.
+Cached lists change when they are next loaded; a sub-role edit already evicts both caches.
+Tests: `get_authentication_tests::nested_sub_roles_are_granted_at_any_depth`.
+
 
 ## App create and delete evict everything cached against the app code (2026-10-19)
 
@@ -653,18 +668,3 @@ billing config is ACTIVE, so the plan cards and the Users note show Free from th
 first billable action). A client created before the config was switched on (`ACTIVATED_AT`) gets nothing and stays credits only;
 an INACTIVE config or an app with no config does nothing; a failure is logged and the sign up carries on.
 Tests: `internal_billing::a_new_organisation_gets_its_free_wallet_at_sign_up`, `sign_up_makes_no_wallet_for_old_clients_inactive_or_unconfigured_apps`.
-
-## Nested roles are granted at any depth (2026-12-02, PLAT-292)
-
-Java (and this port until now) read `security_v2_role_role` once, so a user got a held role and its
-direct sub-roles only: with A -> B -> C, holding A (directly or through a profile) granted nothing of
-C, though the Roles pane and the docs promise nesting. Now every path walks the tree level by level
-down to `MAX_ROLE_DEPTH` (32, the same cap as the loop check), so a cycle in old data cannot loop:
-- `Directory::role_map` (`userRoles`) and `Directory::profile_authorities_of` (`profileAuthsById_*`):
-  `deeper_roles` adds the roles below the first level; their permissions come with them.
-- `Db::roles_reachable_in_profiles` (`hasAccessToRoles`): a role under any role a visible profile
-  holds counts, at any depth.
-- `MySqlStore::owner_user_ids`: a directly held role makes its holder an owner when Owner is at or
-  under it at any depth. The profile half still matches only a profile that holds Owner itself, as before.
-Cached lists change when they are next loaded; a sub-role edit already evicts both caches.
-Tests: `get_authentication_tests::nested_sub_roles_are_granted_at_any_depth`.
