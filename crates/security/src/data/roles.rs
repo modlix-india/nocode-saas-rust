@@ -86,8 +86,9 @@ fn in_list(qb: &mut QueryBuilder<'_, MySql>, ids: &[u64]) {
     }
 }
 
-/// The depth `RoleV2DAO.expandClosure` stops at.
-const MAX_ROLE_DEPTH: usize = 32;
+/// The depth `RoleV2DAO.expandClosure` stops at. Every walk down or up the sub-role tree stops
+/// here, so a cycle left in old data cannot loop.
+pub const MAX_ROLE_DEPTH: usize = 32;
 
 impl Db {
     /// A role by id, no joins.
@@ -196,9 +197,14 @@ impl Db {
 
     /// `descendantsOf` (downwards) / `ancestorsOf`: every role reached, the start included.
     pub async fn role_closure(&self, start: u64, downwards: bool) -> AuthResult<HashSet<u64>> {
+        self.role_closure_from(&[start], downwards).await
+    }
+
+    /// `role_closure` from several roles at once: every role reached, the starts included.
+    pub async fn role_closure_from(&self, starts: &[u64], downwards: bool) -> AuthResult<HashSet<u64>> {
         let (from, to) = if downwards { ("ROLE_ID", "SUB_ROLE_ID") } else { ("SUB_ROLE_ID", "ROLE_ID") };
-        let mut seen = HashSet::from([start]);
-        let mut frontier = vec![start];
+        let mut seen: HashSet<u64> = starts.iter().copied().collect();
+        let mut frontier: Vec<u64> = seen.iter().copied().collect();
         let mut depth = 0;
         while !frontier.is_empty() && depth < MAX_ROLE_DEPTH {
             let mut qb: QueryBuilder<MySql> = QueryBuilder::new(format!("SELECT {to} FROM security_v2_role_role WHERE {from} IN ("));
