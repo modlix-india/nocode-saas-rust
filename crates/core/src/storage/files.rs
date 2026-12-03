@@ -182,7 +182,12 @@ impl DataFileWriter {
     }
 
     fn write_line(&mut self, line: &[String]) -> Result<(), String> {
-        let joined = |sep: &str, prefix: &str, suffix: &str| format!("{prefix}{}{suffix}", line.join(sep));
+        // XLS and XLSX are XML: each cell's text is escaped, or the first `&` or `<` in a value
+        // makes the sheet malformed and Excel drops every row from there on (LZT-2886, D21).
+        let joined = |sep: &str, prefix: &str, suffix: &str| {
+            let cells: Vec<String> = line.iter().map(|c| xml_cell_text(c)).collect();
+            format!("{prefix}{}{suffix}", cells.join(sep))
+        };
         match self.file_type {
             DataFileType::Csv => {
                 let cols: Vec<String> = line.iter().map(|e| single_column_convert(e, ',')).collect();
@@ -230,6 +235,24 @@ impl DataFileWriter {
         }
         Ok(self.out)
     }
+}
+
+/// A cell's text as XML element content: `&`, `<` and `>` escaped, and characters XML 1.0
+/// does not allow (control characters other than tab, line feed and carriage return, lone
+/// surrogates cannot occur in a Rust string, U+FFFE and U+FFFF) dropped.
+fn xml_cell_text(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '\t' | '\n' | '\r' => out.push(c),
+            c if (c as u32) < 0x20 || c == '\u{FFFE}' || c == '\u{FFFF}' => {}
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// `singleColumnConvert`: quoted (inner quotes doubled) when it holds a quote, the
@@ -502,6 +525,10 @@ pub fn xlsx_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
                 value.push_str(&s);
                 has_value = true;
             }
+            Event::GeneralRef(r) if in_value => {
+                value.push_str(&ref_text(&r)?);
+                has_value = true;
+            }
             Event::End(e) if matches!(e.local_name().as_ref(), b"v" | b"t") => in_value = false,
             Event::End(e) if e.local_name().as_ref() == b"c" => {
                 if let Some((col, t, style)) = cell.take() {
@@ -523,6 +550,18 @@ pub fn xlsx_rows(bytes: &[u8]) -> Result<Vec<Vec<String>>, String> {
         }
     }
     Ok(rows)
+}
+
+/// The text of `&amp;`, `&#38;` and the like. quick-xml hands them as their own events, apart
+/// from the text around them; without this the reader lost every `&`, `<` and `>` in a cell.
+fn ref_text(r: &quick_xml::events::BytesRef) -> Result<String, String> {
+    if let Some(c) = r.resolve_char_ref().map_err(io)? {
+        return Ok(c.to_string());
+    }
+    let name = r.decode().map_err(io)?;
+    quick_xml::escape::resolve_predefined_entity(&name)
+        .map(str::to_string)
+        .ok_or_else(|| format!("unknown entity &{name};"))
 }
 
 fn first_sheet_path(archive: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Option<String> {
@@ -581,6 +620,7 @@ fn shared_strings(xml: &str) -> Vec<String> {
                 let d = t.decode().unwrap_or_default();
                 cur.push_str(&quick_xml::escape::unescape(&d).unwrap_or_default());
             }
+            Ok(Event::GeneralRef(r)) if in_t => cur.push_str(&ref_text(&r).unwrap_or_default()),
             Ok(Event::End(e)) => match e.local_name().as_ref() {
                 b"si" => {
                     in_si = false;
@@ -1045,6 +1085,44 @@ mod tests {
         assert_eq!(String::from_utf8(w.finish().unwrap()).unwrap(), "{\"a\":1}\n{\"a\":2}");
         let mut w = DataFileWriter::new(None, DataFileType::Json, true);
         assert!(w.write(&doc(&[("d", Value::Double(f64::INFINITY))])).is_err());
+    }
+
+    #[test]
+    fn xml_cells_are_escaped() {
+        // LZT-2886: a value with `&` or `<` made the sheet malformed and Excel kept only the
+        // rows before it.
+        let rows = [("R&D <team>", "a\u{1}b"), ("Tom & Jerry", "x > y"), ("plain", "last")];
+        let mut w = DataFileWriter::new(h(&["name", "note"]), DataFileType::Xlsx, true);
+        for (n, c) in rows {
+            w.write(&doc(&[("name", Value::from(n)), ("note", Value::from(c))])).unwrap();
+        }
+        let bytes = w.finish().unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes.as_slice())).unwrap();
+        let sheet = zip_text(&mut archive, "xl/worksheets/sheet1.xml").unwrap();
+        assert!(sheet.contains("<t>R&amp;D &lt;team&gt;</t>"));
+        assert!(!sheet.contains('\u{1}'));
+        let mut reader = quick_xml::Reader::from_str(&sheet);
+        loop {
+            match reader.read_event() {
+                Ok(quick_xml::events::Event::Eof) => break,
+                Ok(_) => {}
+                Err(e) => panic!("sheet1.xml is not well formed: {e}"),
+            }
+        }
+        assert_eq!(
+            xlsx_rows(&bytes).unwrap(),
+            vec![
+                vec!["name", "note"],
+                vec!["R&D <team>", "ab"],
+                vec!["Tom & Jerry", "x > y"],
+                vec!["plain", "last"],
+            ]
+        );
+
+        let mut w = DataFileWriter::new(h(&["a"]), DataFileType::Xls, true);
+        w.write(&doc(&[("a", Value::from("A&B<"))])).unwrap();
+        let s = String::from_utf8(w.finish().unwrap()).unwrap();
+        assert!(s.contains("<Data ss:Type=\"String\">A&amp;B&lt;</Data>"));
     }
 
     #[test]
