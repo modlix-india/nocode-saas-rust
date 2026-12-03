@@ -349,6 +349,17 @@ fn refused(what: &str) -> CoreError {
     CoreError::unknown(what.to_string())
 }
 
+/// The NOTIFICATION connection a "Send a notification" step sends with when it names none:
+/// the one every app's own `SendNotification` calls use.
+pub const DEFAULT_NOTIFICATION_CONNECTION: &str = "notification";
+
+/// The connection a "Send a notification" step sends with: the one it names, else
+/// [`DEFAULT_NOTIFICATION_CONNECTION`]. The notification service looks the connection up by
+/// name and an empty one is never found, so the step must always send a name.
+fn notification_connection(params: &Map<String, Value>) -> String {
+    param_text(params, "connectionName").unwrap_or_else(|| DEFAULT_NOTIFICATION_CONNECTION.to_string())
+}
+
 /// An answer that will not change on asking again (422): the step fails without retries.
 fn final_refusal(what: &str) -> CoreError {
     CoreError::new(StatusCode::UNPROCESSABLE_ENTITY, what.to_string())
@@ -528,19 +539,34 @@ impl CoreActions {
                 payload.entry(k.to_string()).or_insert_with(|| v.clone());
             }
         }
+        let i = &self.state.inner().integrations;
+        // The notification service only logs a connection it cannot find, after the queue has
+        // taken the message, so the step would show done with nothing sent: look first.
+        let connection = notification_connection(&params);
+        let found = connections::connection::read_internal_connection(
+            i.connection_docs.as_ref(),
+            &connection,
+            &run.app_code,
+            &run.client_code,
+            connections::connection::ConnectionType::Notification,
+        )
+        .await
+        .map_err(crate::integrations::core_error)?;
+        if found.is_none() {
+            return Err(final_refusal(&format!("This app has no notification connection named \"{connection}\", so the notification was not sent.")));
+        }
         let request = |target_type: &str, target_id: Option<i128>, target_code: Option<String>, filter: Option<String>| NotificationRequest {
             app_code: Some(run.app_code.clone()),
             client_code: Some(run.client_code.clone()),
-            connection_name: Some(String::new()),
+            connection_name: Some(connection.clone()),
             target_id,
             target_code,
             target_type: target_type.to_string(),
             filter_authorization: filter,
             notification_name: Some(name.clone()),
-            notification_category: Some(String::new()),
+            notification_category: None,
             payload: Some(payload.clone()),
         };
-        let i = &self.state.inner().integrations;
         let caller = crate::integrations::caller();
         let mut count = 0;
         if everyone {
@@ -615,6 +641,30 @@ pub fn cancellable(run: &Run) -> bool {
 mod tests {
     use super::*;
     use crate::automation::engine::Run;
+
+    #[test]
+    fn a_notification_step_always_names_its_connection() {
+        let params = |v: Value| v.as_object().unwrap().clone();
+        assert_eq!(notification_connection(&params(json!({}))), "notification");
+        assert_eq!(notification_connection(&params(json!({"connectionName": ""}))), "notification");
+        assert_eq!(notification_connection(&params(json!({"connectionName": "  "}))), "notification");
+        assert_eq!(notification_connection(&params(json!({"connectionName": null}))), "notification");
+        assert_eq!(notification_connection(&params(json!({"connectionName": "teamAlerts"}))), "teamAlerts");
+    }
+
+    /// A notification written for the app's own calls renders from a step's payload, which
+    /// carries the run's values under `trigger` and `steps`, when it guards its own values
+    /// (leadzumptwo's Deal Assigned, LZT-2612). Missing values fail a render.
+    #[test]
+    fn a_guarded_notification_renders_from_a_step_payload() {
+        let src = "<#if (userName)?has_content>to you by **${userName}**<#else>to you</#if><#if (productName)?has_content> for Product **${productName}**</#if><#if (dealId)?has_content>, deal **${dealId}**<#elseif (trigger.name)?has_content>, deal **${trigger.name}**</#if><#if (code)?has_content>\n##### ${code}<#elseif (trigger.dealCode)?has_content>\n##### ${trigger.dealCode}</#if>";
+        let render = |v: Value| connections::template::process("dealAssigned", Some(src), v.as_object().unwrap()).unwrap();
+        let from_step = json!({"trigger": {"dealId": "77", "dealCode": "DLZ77", "name": "Asha Rao", "assignedUserId": 4637}, "steps": {}});
+        assert_eq!(render(from_step), "to you, deal **Asha Rao**\n##### DLZ77");
+        let from_deal_page = json!({"userName": "Kiran", "productName": "Villa", "dealId": "D000000043", "code": "DLZ43"});
+        assert_eq!(render(from_deal_page), "to you by **Kiran** for Product **Villa**, deal **D000000043**\n##### DLZ43");
+        assert!(connections::template::process("old", Some("to you by **${userName}**"), &Map::new()).is_err());
+    }
 
     #[test]
     fn a_run_survives_the_trip_through_bson() {
