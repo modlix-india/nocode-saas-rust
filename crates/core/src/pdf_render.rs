@@ -19,7 +19,9 @@
 //! [`remux_video`]: a fragmented MP4 (screen and browser recordings, [`is_fragmented_mp4`]) posted to
 //! the sidecar's `/media/remux`, which rewrites it as a plain MP4 with its streams copied (ffmpeg
 //! `-c copy -movflags +faststart`): WhatsApp reads only the `moov` sample tables, and a fragmented
-//! file lists no samples there (Meta 131053 "No video stream found").
+//! file lists no samples there (Meta 131053 "No video stream found"). With `transcode` the sidecar
+//! also re-encodes what Meta accepts but phones cannot play (not H.264 Main/High 8 bit 4:2:0 up to
+//! 1080p, sound not AAC stereo), and hands a file that needs nothing back unchanged.
 
 use std::sync::OnceLock;
 use std::time::Duration;
@@ -259,13 +261,18 @@ pub enum Remuxed {
     NotConfigured,
 }
 
-/// `video` rewritten by the sidecar as a plain MP4, its streams copied (see the module text).
-pub async fn remux_video(video: Vec<u8>) -> Result<Remuxed, String> {
+/// `video` rewritten by the sidecar as a plain MP4, its streams copied; with `transcode`, also made
+/// playable on phones (see the module text).
+pub async fn remux_video(video: Vec<u8>, transcode: bool) -> Result<Remuxed, String> {
     match RENDERER.get() {
-        Some(r) => r.remux_video(video).await,
+        Some(r) => r.remux_video(video, transcode).await,
         None => Ok(Remuxed::NotConfigured),
     }
 }
+
+/// How long one `/media/remux` may take: re-encoding a minute of 1080p video takes far longer than
+/// a render, so it does not share `[pdf] timeout_seconds` (the sidecar gives ffmpeg 120 s per run).
+const REMUX_TIMEOUT: Duration = Duration::from_secs(240);
 
 /// True for a fragmented MP4 (ISO BMFF): a `moof` box at the top level, or an `mvex` box in the
 /// `moov`. Such a file keeps its frames in fragments and lists none in the `moov` sample tables.
@@ -423,12 +430,17 @@ impl PdfRenderer {
         Err(format!("pdf-render could not seal the PDF with the client's certificate: {failure}"))
     }
 
-    /// `/media/remux`: the video as the body; 200 is the plain MP4 with what was done in `X-Result`.
-    pub async fn remux_video(&self, video: Vec<u8>) -> Result<Remuxed, String> {
+    /// `/media/remux` (`?transcode=1` with `transcode`): the video as the body; 200 is the plain MP4
+    /// with what was done in `X-Result` (`"changed": false`: the very bytes sent, nothing to do).
+    pub async fn remux_video(&self, video: Vec<u8>, transcode: bool) -> Result<Remuxed, String> {
         let Some((upstream, http)) = self.sidecar.as_ref() else { return Ok(Remuxed::NotConfigured) };
+        let route = if transcode { "/media/remux?transcode=1" } else { "/media/remux" };
         let sent = upstream
             .send("/media/remux", |base| {
-                http.post(format!("{base}/media/remux")).header(reqwest::header::CONTENT_TYPE, "video/mp4").body(video.clone())
+                http.post(format!("{base}{route}"))
+                    .timeout(REMUX_TIMEOUT)
+                    .header(reqwest::header::CONTENT_TYPE, "video/mp4")
+                    .body(video.clone())
             })
             .await;
         let failure = match sent {
@@ -650,12 +662,11 @@ pub(crate) mod tests {
 
     /// One local run of a real video through a real sidecar's `/media/remux`.
     #[tokio::test]
-    #[ignore = "needs a running pdf-render with ffmpeg: PDF_RENDER_URL, REMUX_IN (a fragmented MP4), REMUX_OUT"]
+    #[ignore = "needs a running pdf-render with ffmpeg: PDF_RENDER_URL, REMUX_IN (an MP4), REMUX_OUT"]
     async fn remuxes_through_a_running_sidecar() {
         let var = |k: &str| std::env::var(k).unwrap_or_else(|_| panic!("{k} is not set"));
         let video = std::fs::read(var("REMUX_IN")).unwrap();
-        assert!(is_fragmented_mp4(&video), "REMUX_IN is not a fragmented MP4");
-        let Remuxed::Yes(plain, result) = renderer(&var("PDF_RENDER_URL"), false).remux_video(video).await.unwrap() else {
+        let Remuxed::Yes(plain, result) = renderer(&var("PDF_RENDER_URL"), false).remux_video(video, true).await.unwrap() else {
             panic!("no sidecar")
         };
         assert!(!is_fragmented_mp4(&plain));
@@ -794,7 +805,7 @@ pub(crate) mod tests {
         let answer = plain.clone();
         let app = Router::new().route(
             "/media/remux",
-            post(move |h: HeaderMap, b: axum::body::Bytes| {
+            post(move |h: HeaderMap, q: axum::extract::RawQuery, b: axum::body::Bytes| {
                 let answer = answer.clone();
                 async move {
                     assert_eq!(h["content-type"], "video/mp4");
@@ -803,7 +814,8 @@ pub(crate) mod tests {
                         b"text" => (StatusCode::BAD_REQUEST, out, b"media: no video stream in the file".to_vec()),
                         b"same" => (StatusCode::OK, out, b.to_vec()),
                         _ => {
-                            out.insert("x-result", r#"{"fragmented":true,"frames":50}"#.parse().unwrap());
+                            let result = serde_json::json!({"fragmented": true, "frames": 50, "query": q.0});
+                            out.insert("x-result", result.to_string().parse().unwrap());
                             (StatusCode::OK, out, answer)
                         }
                     }
@@ -815,13 +827,16 @@ pub(crate) mod tests {
         tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
 
         let r = renderer(&base, false);
-        assert_eq!(r.remux_video(fragmented).await.unwrap(), Remuxed::Yes(plain, serde_json::json!({"fragmented": true, "frames": 50})));
-        let e = r.remux_video(b"text".to_vec()).await.unwrap_err();
+        let done = serde_json::json!({"fragmented": true, "frames": 50, "query": null});
+        assert_eq!(r.remux_video(fragmented.clone(), false).await.unwrap(), Remuxed::Yes(plain.clone(), done));
+        let done = serde_json::json!({"fragmented": true, "frames": 50, "query": "transcode=1"});
+        assert_eq!(r.remux_video(fragmented, true).await.unwrap(), Remuxed::Yes(plain, done), "transcode asks for it");
+        let e = r.remux_video(b"text".to_vec(), true).await.unwrap_err();
         assert!(e.contains("400") && e.contains("no video stream"), "{e}");
-        assert!(r.remux_video(b"same".to_vec()).await.unwrap_err().contains("not a plain MP4"));
+        assert!(r.remux_video(b"same".to_vec(), true).await.unwrap_err().contains("not a plain MP4"));
         let none = PdfRenderer::from_config(&PdfConfig::default(), None).unwrap();
-        assert_eq!(none.remux_video(b"x".to_vec()).await.unwrap(), Remuxed::NotConfigured, "no sidecar");
-        assert_eq!(remux_video(b"x".to_vec()).await.unwrap(), Remuxed::NotConfigured, "nothing installed");
+        assert_eq!(none.remux_video(b"x".to_vec(), true).await.unwrap(), Remuxed::NotConfigured, "no sidecar");
+        assert_eq!(remux_video(b"x".to_vec(), true).await.unwrap(), Remuxed::NotConfigured, "nothing installed");
     }
 
     #[test]

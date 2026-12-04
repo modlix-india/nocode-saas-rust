@@ -148,9 +148,9 @@ ai|ssr <image>`, from nocode-ai's and nocode-ui's workflows).
   function fails at once with 410 `CORE.MESSAGE_SERVICE_RETIRED` (core no longer calls the
   message service at all); the WhatsApp bridges lose their control plane.
 - **entity-processor / entity-collector**: their routes are gone the same way. Core still lists
-  the apps in `core.core_remote_repositories`: for those, `repositoryFilter` and any function or
-  schema name not found locally answer 500 instead of 404. Remove the rows (Kiran's call) or
-  accept it.
+  the apps in `core.core_remote_repositories`, but ignores those rows while nothing is registered
+  as ENTITY-PROCESSOR (PLAT-502, core DIFFERENCES D61): their functions and schemas are the local
+  ones, and a name not found locally is a 404.
 - **worker**: core-scheduler and core-events replace it.
 - **eureka** and **config-server**: gone. ai and ssr start from `/etc/modlix/ai.env` and
   `ssr.env` (`CONFIG_SERVER_ENABLED=false`, ai also `EUREKA_ENABLED=false`); a change to their

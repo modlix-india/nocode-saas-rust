@@ -2,6 +2,8 @@
 //! hierarchy (`ROOT_PROFILE_ID`), their role relations and client restrictions, and who holds
 //! them. The arrangement column is read as MySQL's JSON text (its key order is MySQL's).
 
+use std::collections::HashSet;
+
 use serde_json::Value;
 use sqlx::mysql::MySqlRow;
 use sqlx::{MySql, QueryBuilder, Row};
@@ -136,21 +138,21 @@ impl Db {
         qb.build().fetch_all(&self.pool).await?.iter().map(|r| Ok(r.try_get::<u64, _>(0)?)).collect()
     }
 
-    /// `hasAccessToRoles`' union: the listed roles the profiles hold, and every sub-role of any
-    /// role they hold.
+    /// `hasAccessToRoles`' union: the listed roles the profiles hold, and every role under any
+    /// role they hold, at any depth (PLAT-292: Java looked one level down only).
     pub async fn roles_reachable_in_profiles(&self, profile_ids: &[u64], role_ids: &[u64]) -> AuthResult<Vec<u64>> {
         let mut qb: QueryBuilder<MySql> =
-            QueryBuilder::new("(SELECT DISTINCT security_profile_role.ROLE_ID FROM security_profile_role WHERE ");
+            QueryBuilder::new("SELECT DISTINCT security_profile_role.ROLE_ID FROM security_profile_role WHERE ");
         push_in_u64(&mut qb, "security_profile_role.PROFILE_ID", profile_ids);
-        qb.push(" AND ");
-        push_in_u64(&mut qb, "security_profile_role.ROLE_ID", role_ids);
-        qb.push(
-            ") UNION (SELECT DISTINCT security_v2_role_role.SUB_ROLE_ID FROM security_v2_role_role \
-             LEFT JOIN security_profile_role ON security_profile_role.ROLE_ID = security_v2_role_role.ROLE_ID WHERE ",
-        );
-        push_in_u64(&mut qb, "security_profile_role.PROFILE_ID", profile_ids);
-        qb.push(")");
-        qb.build().fetch_all(&self.pool).await?.iter().map(|r| Ok(r.try_get::<u64, _>(0)?)).collect()
+        let held: Vec<u64> =
+            qb.build().fetch_all(&self.pool).await?.iter().map(|r| r.try_get::<u64, _>(0)).collect::<Result<_, _>>()?;
+        let below = self.role_closure_from(&held, true).await?;
+        let listed: HashSet<u64> = role_ids.iter().copied().collect();
+        // A held role counts when it is listed; a role reached under a held one counts always.
+        let mut out: HashSet<u64> = held.iter().copied().filter(|r| listed.contains(r)).collect();
+        let held: HashSet<u64> = held.into_iter().collect();
+        out.extend(below.into_iter().filter(|r| !held.contains(r)));
+        Ok(out.into_iter().collect())
     }
 
     /// `hasAccessToRoles`' last count: the client's own roles of the app (or of no app).

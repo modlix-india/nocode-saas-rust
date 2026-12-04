@@ -45,7 +45,21 @@ pub const BRANCH_OTHERWISE: &str = "otherwise";
 /// minutes and seconds only: a month or a year has no fixed length, so neither is accepted.
 /// `None` for anything else, for an empty period (`P`, `PT`) and for zero.
 pub fn period_seconds(text: &str) -> Option<u64> {
+    period_total(text).filter(|s| *s > 0)
+}
+
+/// Whether `text` is a well formed period that adds up to nothing (`P0D`, `PT0M`), so the check can
+/// say "waits no time" instead of "is not a length of time" (LZT-2874).
+pub fn period_is_zero(text: &str) -> bool {
+    period_total(text) == Some(0)
+}
+
+/// The seconds of a well formed period, zero included.
+fn period_total(text: &str) -> Option<u64> {
     let rest = text.trim().strip_prefix(['P', 'p'])?;
+    if rest.is_empty() {
+        return None;
+    }
     let (date, time) = match rest.split_once(['T', 't']) {
         Some((d, t)) => (d, Some(t)),
         None => (rest, None),
@@ -75,12 +89,23 @@ pub fn period_seconds(text: &str) -> Option<u64> {
     if let Some(t) = time {
         add(t, &[('H', 3_600), ('M', 60), ('S', 1)])?;
     }
-    (total > 0).then_some(total)
+    Some(total)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::period_seconds;
+    use super::{period_is_zero, period_seconds};
+
+    #[test]
+    fn zero_periods() {
+        for zero in ["P0D", "PT0M", "PT0S", "P0W", "p0dt0h", " P0D "] {
+            assert!(period_is_zero(zero), "{zero}");
+            assert_eq!(period_seconds(zero), None, "{zero}");
+        }
+        for not_zero in ["", "P", "PT", "P0", "P0M", "P1D", "two days", "P0DT"] {
+            assert!(!period_is_zero(not_zero), "{not_zero}");
+        }
+    }
 
     #[test]
     fn periods() {
