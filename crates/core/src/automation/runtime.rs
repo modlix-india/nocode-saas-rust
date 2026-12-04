@@ -302,6 +302,26 @@ impl Automations for StoreAutomations {
         }
         Ok(super::storage_trigger::storage_event(event).map(|_| super::catalog::STORAGE_SUBJECT_PATH.to_string()))
     }
+
+    /// The EventDefinition's `automation.subject`, else `entry` for a storage event, as the
+    /// catalog lists the trigger.
+    async fn subject_kind(&self, app: &str, client: &str, draft: bool, event: &str) -> Result<Option<String>, CoreError> {
+        if let Some(r) = self.store.read(&EventDefinitionDoc, event, app, client, client, draft).await? {
+            let kind = super::catalog::block(&r.entity).and_then(|b| overridable::pojo::str_field(b, "subject")).map(str::trim).filter(|k| !k.is_empty());
+            if let Some(k) = kind {
+                return Ok(Some(k.to_string()));
+            }
+        }
+        Ok(super::storage_trigger::storage_event(event).map(|_| "entry".to_string()))
+    }
+
+    async fn named(&self, app: &str, client: &str, draft: bool, name: &str) -> Result<Option<Value>, CoreError> {
+        let Some(r) = self.store.read(&AutomationDoc, name, app, client, client, draft).await? else { return Ok(None) };
+        let a = serde_json::to_value(JValue::Object(r.entity.clone())).unwrap_or(Value::Null);
+        let own = a.get("clientCode").and_then(Value::as_str) == Some(client);
+        let template = a.get("isTemplate").and_then(Value::as_bool).unwrap_or(false);
+        Ok((own && !template).then_some(a))
+    }
 }
 
 // ---------------------------------------------------------------- wake-ups

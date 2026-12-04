@@ -457,6 +457,14 @@ async fn app_documents(svc: &OverridableService<CoreKind>, ca: &ContextAuthentic
     Ok(out)
 }
 
+/// The client's own stored documents of `svc` in `app` (no inherited copy), in one query.
+async fn own_documents(svc: &OverridableService<CoreKind>, app: &str, client: &str) -> AppResult<Vec<JMap>> {
+    use mongodb::bson::doc;
+    use overridable::backend::Find;
+    let rows = svc.commons().backend().find(svc.collection(), Find::new(doc! { "appCode": app, "clientCode": client })).await.map_err(AppError::Internal)?;
+    Ok(rows.iter().map(overridable::bson_conv::doc_to_j).collect())
+}
+
 /// `GET /api/core/automations/catalog?appCode=&clientCode=&draft=&storages=all&functions=all`: the triggers and the
 /// actions an automation in the app can use ([`crate::automation::catalog`]). Listing the app
 /// needs read access to it, as the index does.
@@ -500,6 +508,13 @@ async fn automation_catalog(State(st): State<St>, RawQuery(q): RawQuery, h: Head
             vec![]
         });
         let mut cat = crate::automation::catalog::catalog(&app, &events, &functions, &storages, &notifications);
+        // The client's own automations, for "Start another automation" (LZT-2908). One query on
+        // the client's own copies; a convenience like the notifications above.
+        let own = own_documents(&st.automations, &app, &client).await.unwrap_or_else(|e| {
+            tracing::warn!("Automations of {app} for {client} for the automation catalog could not be read: {e}");
+            vec![]
+        });
+        crate::automation::catalog::set_automation_choices(&mut cat, crate::automation::catalog::automation_choices(&own, &client));
         // With `functions=all`, a builder's step picker lists every function of the app too: a
         // builder may run any of them in a step (see automation::guard). Asked for, so the AI
         // tools' catalog stays small; ignored for anyone else.

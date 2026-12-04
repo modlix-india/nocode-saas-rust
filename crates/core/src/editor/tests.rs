@@ -1334,7 +1334,7 @@ async fn the_catalog_lists_what_the_app_declares() {
         other => panic!("{other:?}"),
     };
     assert_eq!(keys("triggers"), vec!["DEAL_CREATED"]);
-    assert_eq!(keys("actions"), vec!["core:sendEmail", "core:postWebhook", "core:raiseEvent", "core:sendNotification", "Ns.send"]);
+    assert_eq!(keys("actions"), vec!["core:sendEmail", "core:postWebhook", "core:raiseEvent", "core:sendNotification", "core:startAutomation", "Ns.send"]);
     assert!(c.text().contains("\"name\" : \"to\""), "the function's parameters are its params: {}", c.text());
 
     // Taking the block off a function takes it off the catalog.
