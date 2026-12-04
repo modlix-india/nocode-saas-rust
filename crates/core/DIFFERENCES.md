@@ -478,11 +478,16 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   structure (headings, emphasis, lists, tables side by side, `pre`, breaks, alignment, page
   breaks) in Helvetica / Courier on A4, characters outside WinAnsi as `?`, no images. Everything
   around it (template, language, parts, file name, the files upload, the output) is Java's.
-  Rust only: `FileToBase64` takes `remuxVideo` (false by default); with it, a fragmented MP4
-  (`video/mp4`, or a `.mp4` / `.m4v` path, whose `moov` has an `mvex` or which has a top-level
-  `moof`) is posted to the same sidecar's `/media/remux` (ffmpeg `-c copy -movflags +faststart`) and
-  the plain MP4 comes back in its place; anything else, no sidecar, or a sidecar failure (logged)
-  returns the file as stored. WhatsApp sends use it: Meta fails a fragmented MP4 with 131053.
+  Rust only: `FileToBase64` takes `remuxVideo` (false by default); with it, every MP4
+  (`video/mp4`, or a `.mp4` / `.m4v` path, starting with `ftyp`) is posted to the same sidecar's
+  `/media/remux?transcode=1`, which makes it playable on phones: a fragmented one (a `moov` with an
+  `mvex`, or a top-level `moof`) rewritten as a plain one (ffmpeg `-c copy -movflags +faststart`),
+  a picture that is not H.264 Main/High 8 bit 4:2:0 up to level 4.2 and 1920x1080, or sound that is
+  not AAC stereo up to 48 kHz, re-encoded; a file that needs nothing comes back unchanged. The last
+  eight answers are kept by the SHA-256 of the stored bytes, so a campaign converts its header video
+  once. Anything else, no sidecar, or a sidecar failure (logged) returns the file as stored.
+  WhatsApp sends use it: Meta fails a fragmented MP4 with 131053, and accepts many H.264 files the
+  phone then cannot play ("something is wrong with the video file", LZT-2853).
 - **D32 the definition marker's value.** Java's message, file, e-mail, AI, notification and event
   functions compare `DefinitionFunction.CONTEXT_KEY` with `"true"`; core-exec only knows whether
   a definition is running, so "present but not true" (which core never sets) is unreachable.
