@@ -31,6 +31,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
+use super::catalog::{START_AUTOMATION, START_TARGET};
 use super::expr::{holds, instant, lookup, render, render_map, text_of};
 use super::{period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, SPLIT, WAIT};
 use crate::error::CoreError;
@@ -38,6 +39,12 @@ use crate::error::CoreError;
 /// The one-off event a parked run is woken by. core-events hands it to the engine instead of
 /// looking for an EventAction; it needs no EventDefinition.
 pub const WAKE_EVENT: &str = "_AUTOMATION_WAKE";
+
+/// The trigger value a run started by "Start another automation" carries:
+/// `{ automation, runId, chain }`, `chain` being every automation that led to it, in order.
+pub const STARTED_BY: &str = "startedBy";
+/// How many automations may start one another in a row.
+pub const MAX_START_CHAIN: usize = 5;
 
 /// How many times a failed action is tried again before its `onFail` applies.
 pub const MAX_RETRIES: u32 = 3;
@@ -107,6 +114,21 @@ pub struct Listen {
     /// even when it arrives before the wait is parked (see [`RunStore::inbox_put`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub early: bool,
+    /// Where the event names its record (`dealId`), when the event is about the same kind of
+    /// record as the run: only an event about the run's own record counts (LZT-2908: a reply
+    /// from another deal never stops or moves on this deal's run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_path: Option<String>,
+}
+
+impl Listen {
+    /// Whether the event is about the run's record, when the listen asks for that.
+    fn same_record(&self, subject: Option<&str>, data: &Value) -> bool {
+        match &self.subject_path {
+            None => true,
+            Some(p) => subject.is_some_and(|s| lookup(data, p).map(text_of).is_some_and(|t| t == s)),
+        }
+    }
 }
 
 /// One line of a run's history, as the run view draws it on the cards.
@@ -141,6 +163,10 @@ pub struct Run {
     pub flow: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
+    /// What kind of record the subject is (`deal`), from the trigger's catalog entry. A run
+    /// without it (started before LZT-2908) hears events about any record, as it always did.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_kind: Option<String>,
     /// `<automation>|<subject>` for an automation that runs once per subject: unique.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub once_key: Option<String>,
@@ -267,6 +293,19 @@ pub trait Automations: Send + Sync {
     async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, _event: &str) -> Result<Option<String>, CoreError> {
         Ok(None)
     }
+
+    /// What kind of record `event` is about (`deal`): the catalog's `subject`. A run listens for
+    /// an event about the same kind of record only when it is about its own record.
+    async fn subject_kind(&self, _app: &str, _client: &str, _draft: bool, _event: &str) -> Result<Option<String>, CoreError> {
+        Ok(None)
+    }
+
+    /// The client's own automation `name` as it runs (published, or drafted on the draft
+    /// surface), for "Start another automation". `None` when there is none, or it is a template
+    /// or one the client merely inherits.
+    async fn named(&self, _app: &str, _client: &str, _draft: bool, _name: &str) -> Result<Option<Value>, CoreError> {
+        Ok(None)
+    }
 }
 
 /// `automation_run`.
@@ -363,13 +402,91 @@ impl Engine {
     /// Starts one run of `automation` on `trigger` data. `None` when its trigger filter does
     /// not hold, or it runs once per subject and has run for this one.
     pub async fn start(&self, app: &str, client: &str, draft: bool, automation: &Value, trigger: &Value, test: bool) -> Result<Option<Run>, CoreError> {
-        self.start_as(app, client, draft, automation, trigger, test, None).await
+        self.start_as(app, client, draft, automation, trigger, test, None, true).await
     }
 
     /// A test run started by `user`, on the draft surface.
     /// A test run on the live (`draft` false) or the draft data, waits cut short, kept to the tester.
     pub async fn start_test(&self, app: &str, client: &str, draft: bool, automation: &Value, trigger: &Value, user: u64) -> Result<Option<Run>, CoreError> {
-        self.start_as(app, client, draft, automation, trigger, true, Some(user)).await
+        self.start_as(app, client, draft, automation, trigger, true, Some(user), true).await
+    }
+
+    /// The catalog's `subjectPath` of `event` when it is about the same kind of record as `run`,
+    /// so the run hears it only about its own record. `None` (any record) for a run without a
+    /// subject or a kind, an event of another kind, or a listen that asks for any record.
+    async fn record_path(&self, run: &Run, event: &str, any_record: bool) -> Option<String> {
+        if any_record || run.subject.is_none() {
+            return None;
+        }
+        let kind = run.subject_kind.as_deref()?;
+        let (app, client, draft) = (&run.app_code, &run.client_code, run.draft);
+        match self.automations.subject_kind(app, client, draft, event).await {
+            Ok(Some(k)) if k == kind => {}
+            Ok(_) => return None,
+            Err(e) => {
+                tracing::warn!("Subject of event {event} in {app} for {client} could not be read: {}", e.text());
+                return None;
+            }
+        }
+        match self.automations.subject_path(app, client, draft, event).await {
+            Ok(p) => p.filter(|p| !p.trim().is_empty()),
+            Err(e) => {
+                tracing::warn!("Subject path of event {event} in {app} for {client} could not be read: {}", e.text());
+                None
+            }
+        }
+    }
+
+    /// "Start another automation" (LZT-2908): the client's automation `name`, on this run's
+    /// trigger values, as a run of its own. Its trigger filter is not asked (the step chose to
+    /// start it); once per record still holds. An automation never starts itself, nor one
+    /// already on the chain of starts that led here, and a chain stops at [`MAX_START_CHAIN`].
+    ///
+    /// A boxed `Send` future by its signature: the started run walks its own steps, which may
+    /// start another in turn, and the compiler cannot see through that cycle otherwise.
+    fn start_other<'a>(&'a self, run: &'a Run, params: &'a Map<String, Value>) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Value, CoreError>> + Send + 'a>> {
+        Box::pin(self.start_other_inner(run, params))
+    }
+
+    async fn start_other_inner(&self, run: &Run, params: &Map<String, Value>) -> Result<Value, CoreError> {
+        let refuse = |why: String| CoreError::new(axum::http::StatusCode::UNPROCESSABLE_ENTITY, why);
+        let Some(name) = params.get(START_TARGET).map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
+            return Err(refuse("Choose the automation to start.".into()));
+        };
+        if name == run.automation {
+            return Err(refuse("An automation cannot start itself.".into()));
+        }
+        let trigger = run.context.get("trigger").cloned().unwrap_or_else(|| json!({}));
+        let mut chain: Vec<String> = trigger
+            .get(STARTED_BY)
+            .and_then(|s| s.get("chain"))
+            .and_then(Value::as_array)
+            .map(|c| c.iter().map(text_of).collect())
+            .unwrap_or_default();
+        chain.push(run.automation.clone());
+        if chain.iter().any(|c| *c == name) {
+            return Err(refuse(format!("Starting \"{name}\" here would go round in a loop: it is one of the automations that led to this one.")));
+        }
+        if chain.len() > MAX_START_CHAIN {
+            return Err(refuse(format!("Too many automations started one another ({}); \"{name}\" was not started.", chain.len())));
+        }
+        let Some(target) = self.automations.named(&run.app_code, &run.client_code, run.draft, &name).await? else {
+            return Err(refuse(format!("There is no automation \"{name}\" to start any more.")));
+        };
+        if target.get("paused").and_then(Value::as_bool).unwrap_or(false) {
+            return Ok(json!({ "started": false, "reason": "PAUSED" }));
+        }
+        let mut data = match trigger {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        data.insert(STARTED_BY.into(), json!({ "automation": run.automation, "runId": run.id, "chain": chain }));
+        let data = Value::Object(data);
+        let started = self.start_as(&run.app_code, &run.client_code, run.draft, &target, &data, run.test, run.test_user, false).await?;
+        Ok(match started {
+            Some(r) => json!({ "started": true, "runId": r.id }),
+            None => json!({ "started": false, "reason": "ALREADY_RAN" }),
+        })
     }
 
     /// The catalog's `subjectPath` of the automation's trigger ([`Automations::subject_path`]).
@@ -395,11 +512,12 @@ impl Engine {
         trigger: &Value,
         test: bool,
         test_user: Option<u64>,
+        check_filter: bool,
     ) -> Result<Option<Run>, CoreError> {
         let name = automation.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         let filter = automation.get("trigger").and_then(|t| t.get("filter"));
         let ctx = json!({ "trigger": trigger });
-        if !holds(filter, &ctx) {
+        if check_filter && !holds(filter, &ctx) {
             return Ok(None);
         }
         let entry = automation.get("entry");
@@ -414,15 +532,13 @@ impl Engine {
         for f in ["start", "nodes", "transitions", "exitWhen"] {
             flow.insert(f.into(), automation.get(f).cloned().unwrap_or(Value::Null));
         }
-        let listen = match automation.get("exitWhen") {
-            Some(Value::Array(l)) => l
-                .iter()
-                .filter_map(|x| {
-                    let event = x.get("key").and_then(Value::as_str)?.to_string();
-                    Some(Listen { event, node: None, filter: x.get("filter").cloned(), early: false })
-                })
-                .collect(),
-            _ => vec![],
+        let trigger_key = automation.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str).filter(|k| !k.trim().is_empty());
+        let subject_kind = match (trigger_key, &subject) {
+            (Some(k), Some(_)) => self.automations.subject_kind(app, client, draft, k).await.unwrap_or_else(|e| {
+                tracing::warn!("Subject of trigger {k} in {app} for {client} could not be read: {}", e.text());
+                None
+            }),
+            _ => None,
         };
         let mut run = Run {
             id: new_id(),
@@ -434,9 +550,9 @@ impl Engine {
             flow: Value::Object(flow),
             once_key: (once && !test).then(|| subject.clone().map(|s| format!("{name}|{s}"))).flatten(),
             subject,
+            subject_kind,
             status: RunStatus::Running,
             ready: automation.get("start").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default(),
-            listen,
             context: json!({ "trigger": trigger, "steps": {} }),
             log: vec![LogEntry { node: None, status: "STARTED".into(), at: now, until: None, branch: None, error: None }],
             test,
@@ -446,6 +562,16 @@ impl Engine {
             updated_at: now,
             ..Default::default()
         };
+        // What stops the run: each event, about this run's own record when it is about the same
+        // kind of record (an entry's `anyRecord: true` hears it about any).
+        if let Some(Value::Array(l)) = automation.get("exitWhen") {
+            for x in l {
+                let Some(event) = x.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) else { continue };
+                let any = x.get("anyRecord").and_then(Value::as_bool).unwrap_or(false);
+                let subject_path = self.record_path(&run, event, any).await;
+                run.listen.push(Listen { event: event.to_string(), node: None, filter: x.get("filter").cloned(), early: false, subject_path });
+            }
+        }
         if !self.runs.insert(&run).await? {
             return Ok(None);
         }
@@ -544,7 +670,8 @@ impl Engine {
             };
             let now = self.now();
             let scope = run.scope(Some(data));
-            if run.listen.iter().any(|l| l.event == event && l.node.is_none() && holds(l.filter.as_ref(), &scope)) {
+            let subject = run.subject.clone();
+            if run.listen.iter().any(|l| l.event == event && l.node.is_none() && l.same_record(subject.as_deref(), data) && holds(l.filter.as_ref(), &scope)) {
                 self.stop(&mut run, RunStatus::Cancelled, Some(format!("Stopped: {event} happened.")), now).await;
                 if self.save(&mut run).await? {
                     return Ok(true);
@@ -575,7 +702,9 @@ impl Engine {
     /// Whether `data` is what the parked step `node` waits for.
     fn matches(&self, run: &Run, node: &str, data: &Value) -> bool {
         let scope = run.scope(Some(data));
-        run.listen.iter().any(|l| l.node.as_deref() == Some(node) && !l.early && holds(l.filter.as_ref(), &scope))
+        run.listen
+            .iter()
+            .any(|l| l.node.as_deref() == Some(node) && !l.early && l.same_record(run.subject.as_deref(), data) && holds(l.filter.as_ref(), &scope))
     }
 
     /// The step's event came: its time limit cancelled, the steps after it ready.
@@ -668,7 +797,7 @@ impl Engine {
                     // runs: the action may cause the event, and it may come back at once.
                     for (wait, event) in run.event_waits_after(&node) {
                         if !run.listen.iter().any(|l| l.node.as_deref() == Some(wait.as_str())) {
-                            run.listen.push(Listen { event, node: Some(wait), filter: None, early: true });
+                            run.listen.push(Listen { event, node: Some(wait), filter: None, early: true, subject_path: None });
                         }
                     }
                     // The claim: no other delivery can run this step from the same version.
@@ -749,7 +878,8 @@ impl Engine {
             _ => Map::new(),
         };
         let attempt = run.attempts.get(node).copied().unwrap_or(0);
-        match self.actions.run(&action, node, params, run).await {
+        let ran = if action == START_AUTOMATION { self.start_other(run, &params).await } else { self.actions.run(&action, node, params, run).await };
+        match ran {
             Ok(output) => {
                 run.attempts.remove(node);
                 run.set_output(node, output);
@@ -808,8 +938,10 @@ impl Engine {
             // The filter is read with the run's context now, so `{{steps...}}` in it are the
             // values of this run, and the event's own fields stay `event.*` paths.
             let filter = e.get("filter").map(|f| render_filter(f, &scope));
+            let any = e.get("anyRecord").and_then(Value::as_bool).unwrap_or(false);
+            let subject_path = self.record_path(run, event, any).await;
             run.listen.retain(|l| l.node.as_deref() != Some(node));
-            run.listen.push(Listen { event: event.to_string(), node: Some(node.to_string()), filter, early: false });
+            run.listen.push(Listen { event: event.to_string(), node: Some(node.to_string()), filter, early: false, subject_path });
             let limit = n.get("timeout").and_then(Value::as_str).and_then(period_seconds).map(|s| now + self.wait_ms(run, s as i64));
             self.log(run, node, "WAITING", now, limit, None);
             let parked = match limit {
