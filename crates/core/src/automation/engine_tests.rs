@@ -16,7 +16,18 @@ impl Automations for MemAutomations {
     }
     /// The catalog of these tests: only `DEAL_MOVED` declares a subject path.
     async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
-        Ok((event == "DEAL_MOVED").then(|| "dealId".to_string()))
+        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY").then(|| "dealId".to_string()))
+    }
+    /// `DEAL_MOVED` and `WA_REPLY` are about a deal; `TASK_DONE` about a task (LZT-2908).
+    async fn subject_kind(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
+        Ok(match event {
+            "DEAL_MOVED" | "WA_REPLY" => Some("deal".into()),
+            "TASK_DONE" => Some("task".into()),
+            _ => None,
+        })
+    }
+    async fn named(&self, _app: &str, _client: &str, _draft: bool, name: &str) -> Result<Option<Value>, CoreError> {
+        Ok(self.0.iter().find(|a| a.get("name").and_then(Value::as_str) == Some(name)).cloned())
     }
 }
 
@@ -570,4 +581,149 @@ async fn an_event_that_loses_a_save_looks_again() {
     *w.runs.race_next_save.lock() = true;
     assert!(w.fire_next_timer().await);
     assert_eq!(w.only_run().status, RunStatus::Done);
+}
+
+// ---------------------------------------------------------------- LZT-2908
+
+/// A deal's automation that waits a day for nothing, stopped by a WhatsApp reply.
+fn stop_on_reply(exit: Value) -> Value {
+    json!({
+        "name": "nurture", "trigger": {"key": "DEAL_MOVED"}, "exitWhen": [exit], "start": "w",
+        "nodes": {"w": {"type": "WAIT", "untilEvent": {"key": "NEVER"}, "timeout": "P1D"}, "a": {"type": "ACTION", "action": "Ns.after"}},
+        "transitions": [{"from": "w", "to": "a"}]
+    })
+}
+
+#[tokio::test]
+async fn a_reply_stops_only_its_own_deals_run() {
+    let w = world(vec![stop_on_reply(json!({"key": "WA_REPLY", "filter": {"field": "event.intent", "operator": "EQUALS", "value": "not_interested"}}))]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    let run = w.only_run();
+    assert_eq!(run.subject_kind.as_deref(), Some("deal"));
+    assert_eq!(run.listen[0].subject_path.as_deref(), Some("dealId"));
+
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 2, "intent": "not_interested"})).await.resumed, 0, "another deal's reply");
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 1, "intent": "call_later"})).await.resumed, 0, "another intent");
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 1, "intent": "not_interested"})).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(run.error.as_deref().unwrap().contains("WA_REPLY"));
+    assert!(w.script.called().is_empty());
+}
+
+#[tokio::test]
+async fn any_record_and_other_kinds_hear_every_record() {
+    let w = world(vec![stop_on_reply(json!({"key": "WA_REPLY", "anyRecord": true}))]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    assert_eq!(w.only_run().listen[0].subject_path, None);
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 2})).await.resumed, 1);
+
+    // A task's event is not about the run's deal: its own `dealId` is not compared.
+    let w = world(vec![stop_on_reply(json!({"key": "TASK_DONE"}))]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    assert_eq!(w.only_run().listen[0].subject_path, None);
+    assert_eq!(w.event("TASK_DONE", json!({"dealId": 9})).await.resumed, 1);
+}
+
+#[tokio::test]
+async fn a_wait_for_a_reply_hears_only_its_own_deal() {
+    let w = world(vec![json!({
+        "name": "ask", "trigger": {"key": "DEAL_MOVED"}, "start": "w",
+        "nodes": {"w": {"type": "WAIT", "untilEvent": {"key": "WA_REPLY"}, "timeout": "P1D"}, "a": {"type": "ACTION", "action": "Ns.thank"}},
+        "transitions": [{"from": "w", "to": "a"}]
+    })]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 2, "text": "yes"})).await.resumed, 0);
+    assert_eq!(w.only_run().status, RunStatus::Waiting);
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 1, "text": "yes"})).await.resumed, 1);
+    assert_eq!(w.only_run().status, RunStatus::Done);
+    assert_eq!(w.script.called(), vec!["Ns.thank"]);
+}
+
+fn starter(name: &str, key: &str, target: &str) -> Value {
+    json!({
+        "name": name, "trigger": {"key": key, "filter": {"field": "trigger.never", "operator": "IS_TRUE"}}, "start": "s",
+        "nodes": {"s": {"type": "ACTION", "title": "Start next", "action": START_AUTOMATION, "params": {"automation": target}},
+                  "n": {"type": "ACTION", "action": "Ns.note", "params": {"by": "{{trigger.startedBy.automation}}"}}},
+        "transitions": [{"from": "s", "to": "n"}]
+    })
+}
+
+fn run_of(w: &World, name: &str) -> Run {
+    w.runs.runs.lock().values().find(|r| r.automation == name).cloned().expect("a run of it")
+}
+
+#[tokio::test]
+async fn start_another_automation_runs_it_on_the_same_deal() {
+    let first = json!({
+        "name": "first", "trigger": {"key": "DEAL_MOVED"}, "start": "s",
+        "nodes": {"s": {"type": "ACTION", "action": START_AUTOMATION, "params": {"automation": "second"}}}, "transitions": []
+    });
+    let second = json!({
+        "name": "second", "trigger": {"key": "DEAL_MOVED", "filter": {"field": "trigger.never", "operator": "IS_TRUE"}},
+        "entry": {"oncePerSubject": true}, "start": "n",
+        "nodes": {"n": {"type": "ACTION", "action": "Ns.note", "params": {"by": "{{trigger.startedBy.automation}}", "deal": "{{trigger.dealId}}"}}},
+        "transitions": []
+    });
+    let w = world(vec![first, second]);
+    assert_eq!(w.event("DEAL_MOVED", json!({"dealId": 7})).await.started, 1, "second's own filter holds it back from the event");
+    let a = run_of(&w, "first");
+    let b = run_of(&w, "second");
+    assert_eq!(a.status, RunStatus::Done);
+    assert_eq!(a.context["steps"]["s"]["started"], json!(true));
+    assert_eq!(a.context["steps"]["s"]["runId"], json!(b.id));
+    assert_eq!(b.status, RunStatus::Done, "the started one ignores its trigger filter");
+    assert_eq!(b.subject.as_deref(), Some("7"));
+    assert_eq!(b.context["trigger"]["startedBy"]["chain"], json!(["first"]));
+    assert_eq!(Value::Object(w.script.calls.lock()[0].1.clone()), json!({"by": "first", "deal": 7}));
+
+    // Once per deal still holds for the started one.
+    w.event("DEAL_MOVED", json!({"dealId": 7})).await;
+    let firsts: Vec<Run> = w.runs.runs.lock().values().filter(|r| r.automation == "first").cloned().collect();
+    assert!(firsts.iter().any(|r| r.context["steps"]["s"] == json!({"started": false, "reason": "ALREADY_RAN"})));
+}
+
+#[tokio::test]
+async fn start_another_automation_never_loops() {
+    // Itself.
+    let mut own = starter("me", "DEAL_MOVED", "me");
+    own["trigger"] = json!({"key": "DEAL_MOVED"});
+    let w = world(vec![own]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Failed);
+    assert!(run.error.as_deref().unwrap().contains("cannot start itself"));
+
+    // a starts b, b starts a: b's step is refused.
+    let mut a = starter("a", "DEAL_MOVED", "b");
+    a["trigger"] = json!({"key": "DEAL_MOVED"});
+    let w = world(vec![a, starter("b", "X", "a")]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    assert_eq!(w.runs.runs.lock().len(), 2);
+    let b = run_of(&w, "b");
+    assert_eq!(b.status, RunStatus::Failed);
+    assert!(b.error.as_deref().unwrap().contains("loop"), "{:?}", b.error);
+
+    // A long chain stops at MAX_START_CHAIN.
+    let names: Vec<String> = (0..=MAX_START_CHAIN + 1).map(|i| format!("c{i}")).collect();
+    let mut chain: Vec<Value> = names.windows(2).map(|p| starter(&p[0], "X", &p[1])).collect();
+    chain[0]["trigger"] = json!({"key": "DEAL_MOVED"});
+    let w = world(chain);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    let runs = w.runs.runs.lock().len();
+    assert_eq!(runs, MAX_START_CHAIN + 1);
+    let last = run_of(&w, &names[MAX_START_CHAIN]);
+    assert!(last.error.as_deref().unwrap().contains("Too many"), "{:?}", last.error);
+
+    // A missing or paused target.
+    let mut gone = starter("g", "DEAL_MOVED", "nowhere");
+    gone["trigger"] = json!({"key": "DEAL_MOVED"});
+    let mut paused = starter("p", "X", "z");
+    paused["paused"] = json!(true);
+    let mut to_paused = starter("t", "DEAL_MOVED", "p");
+    to_paused["trigger"] = json!({"key": "DEAL_MOVED"});
+    let w = world(vec![gone, paused, to_paused]);
+    w.event("DEAL_MOVED", json!({"dealId": 1})).await;
+    assert!(run_of(&w, "g").error.as_deref().unwrap().contains("no automation \"nowhere\""));
+    assert_eq!(run_of(&w, "t").context["steps"]["s"], json!({"started": false, "reason": "PAUSED"}));
 }
