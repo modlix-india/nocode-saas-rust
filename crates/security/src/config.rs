@@ -260,8 +260,8 @@ impl Default for OtpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct SmsConfig {
-    /// `sms.provider.2factor.api.key`. Empty: the SMS is logged and treated as sent, exactly as
-    /// `TwoFactorService` does without a key.
+    /// `sms.provider.2factor.api.key`. Empty: every OTP by SMS fails with `SEC.SMS_OTP_ERROR`
+    /// (Java logged and answered sent; see DIFFERENCES.md).
     pub two_factor_api_key: String,
 }
 

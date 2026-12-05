@@ -84,10 +84,12 @@ Kept so both implementations answer alike while both run; each is a candidate fi
   bundle and read "Internal Server Error (Unknown)".
 - An OTP by SMS without a 2Factor key (`MODLIX__SMS__TWO_FACTOR_API_KEY`) fails with
   `SEC.SMS_OTP_ERROR` (500 `sms_otp_error`), as a refused send does. Java's `TwoFactorService`
-  only logged it and answered sent (so did Rust until LZT-2912): on prod the pages said "OTP has
-  been sent" and no SMS went. The unit warns at start when the key is empty. With OTP target
-  `BOTH` the e-mail alone is still enough, but the SMS failure is now logged at error level.
-  On the local stack (no key) a phone-only OTP therefore fails.
+  only logged it and answered sent (so did Rust until LZT-2912). The unit warns at start when the
+  key is empty. With OTP target `BOTH` the e-mail alone is still enough, but the SMS failure is
+  now logged at error level. On the local stack (no key) a phone-only OTP therefore fails.
+- Every SMS that is not sent logs its reason at error level (unreachable, the HTTP status, or
+  2Factor's own answer, with the phone's last four digits); an accepted one logs 2Factor's
+  `Details` session id at info. Java only turned them into `SEC.SMS_OTP_ERROR`.
 
 ## Not differences, but worth knowing
 
