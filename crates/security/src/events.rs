@@ -122,7 +122,8 @@ pub trait SmsSender: Send + Sync {
     async fn send_otp(&self, phone: &str, purpose_display: &str, otp: &str, expire_minutes: i64) -> AuthResult<bool>;
 }
 
-/// `TwoFactorService`: 2Factor's transactional SMS, or a log line when no API key is set.
+/// `TwoFactorService`: 2Factor's transactional SMS. Without an API key nothing can be sent, and
+/// the send fails (LZT-2912: answering "sent" let pages tell users a code was on its way).
 pub struct TwoFactorSms {
     pub api_key: String,
     pub base_url: String,
@@ -157,12 +158,12 @@ impl TwoFactorSms {
 #[async_trait]
 impl SmsSender for TwoFactorSms {
     async fn send_otp(&self, phone: &str, purpose_display: &str, otp: &str, expire_minutes: i64) -> AuthResult<bool> {
-        if self.api_key.trim().is_empty() {
-            tracing::info!(phone, "SMS not sent: no 2Factor key configured");
-            return Ok(true);
-        }
         // Every failure ends as Java's onErrorResume does: a 500 whose message is the key itself.
         let failed = || AuthError::literal(StatusCode::INTERNAL_SERVER_ERROR, "SEC.SMS_OTP_ERROR", SMS_OTP_ERROR);
+        if self.api_key.trim().is_empty() {
+            tracing::error!(phone, "SMS not sent: no 2Factor key configured (MODLIX__SMS__TWO_FACTOR_API_KEY)");
+            return Err(failed());
+        }
         let resp = self
             .http
             .post(&self.base_url)
@@ -221,8 +222,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sms_without_key_is_logged() {
-        assert!(TwoFactorSms::new("", TWO_FACTOR_API_URL).send_otp("1", "login", "1", 5).await.unwrap());
+    async fn sms_without_key_fails() {
+        for key in ["", "  "] {
+            let e = TwoFactorSms::new(key, TWO_FACTOR_API_URL).send_otp("1", "login", "1", 5).await.unwrap_err();
+            assert_eq!((e.status(), e.message()), (StatusCode::INTERNAL_SERVER_ERROR, SMS_OTP_ERROR.to_string()));
+        }
         assert!(LoggedEvents.publish(&EventMessage::default()).await.unwrap());
     }
 
