@@ -82,15 +82,20 @@ Kept so both implementations answer alike while both run; each is a candidate fi
   process's local wall time, as the JVM's `LocalDateTime.now()` does; token expiry uses UTC.
 - Social sign-in messages `social_login_failed` and `session_expired` are missing from the Java
   bundle and read "Internal Server Error (Unknown)".
+- An OTP by SMS without a 2Factor key (`MODLIX__SMS__TWO_FACTOR_API_KEY`) fails with
+  `SEC.SMS_OTP_ERROR` (500 `sms_otp_error`), as a refused send does. Java's `TwoFactorService`
+  only logged it and answered sent (so did Rust until LZT-2912): on prod the pages said "OTP has
+  been sent" and no SMS went. The unit warns at start when the key is empty. With OTP target
+  `BOTH` the e-mail alone is still enough, but the SMS failure is now logged at error level.
+  On the local stack (no key) a phone-only OTP therefore fails.
 
 ## Not differences, but worth knowing
 
 - 401 on protected paths carries no `WWW-Authenticate`, per `ISecurityConfiguration` since
   nocode-saas aca9929dd (2026-10-15), in both. Java's body is empty; ours is the coded body above
   (the parity script's six 401 cases are EXPECTED by code).
-- OTP delivery on the local stack: `config/security-auth.toml` sets `otp.publish_events = false`
-  and no SMS key is configured, so the `USER_OTP_GENERATE` event and the SMS are logged instead
-  of sent (as Java's `TwoFactorService` does without a key). With `MODLIX__MQ__URI` and
+- OTP delivery on the local stack: `config/security-auth.toml` sets `otp.publish_events = false`,
+  so the `USER_OTP_GENERATE` event is logged instead of sent. With `MODLIX__MQ__URI` and
   `publish_events = true` it publishes the same message to the same exchange and keys as Java.
 - Once `AuthenticationController` traffic goes to security-auth, nothing writes the Redis
   `cmn-tokenCache` for those tokens, so the other Java services' `FeignAuthenticationService`
