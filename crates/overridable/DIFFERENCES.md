@@ -97,6 +97,12 @@ the platform's (`COMMON.*`). The status codes are Java's, unchanged; so is the 4
 
 10. **`sort: null` in a version query** means the default sort. Java throws a
     `NullPointerException` (500).
+    **Version query page size.** A page of rows that carry their `object` (no `fields`, or
+    `fields` that keep `object`) holds at most `FULL_ROWS_PAGE_SIZE` (10) rows; the reply's
+    `pageable`, `totalPages` and `last` use that size, so paging still adds up. Java honours any
+    size. Each row is a whole snapshot (several MB for a large page), and 50 of them OOM-killed
+    ui-editor on dev (2026-12-06). Rows with `object` left out (the editor's list) keep the
+    caller's size.
 11. **Timestamps.** A document re-saved by Rust keeps the stored dates to the millisecond. A date
     that only arrived as epoch seconds in a body is stored at whole seconds, as Jackson read it.
 12. **Spring's own 400s** (an unreadable body, a missing or unconvertible parameter, a missing
