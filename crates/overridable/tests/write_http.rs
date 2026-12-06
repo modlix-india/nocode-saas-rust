@@ -257,6 +257,45 @@ async fn version_and_deletion_routes() {
 }
 
 #[tokio::test]
+async fn version_query_caps_full_rows_but_not_slim_ones() {
+    let a = app();
+    let created = a.call("POST", "/api/ui/pages", Some(SYSTEM), r#"{"name":"big","appCode":"testapp"}"#).await;
+    let id = created.json().as_object().and_then(|m| str_field(m, "id").map(str::to_string)).unwrap();
+    let first = a.e.raw("version").into_iter().next().unwrap();
+    for n in 2..=13 {
+        let mut d = first.clone();
+        d.remove("_id");
+        d.insert("versionNumber", n);
+        a.e.mem.put_raw("version", d);
+    }
+    let content_of = |r: &Answer| match r.json().as_object().unwrap().get("content") {
+        Some(JValue::Array(v)) => v.clone(),
+        _ => Vec::new(),
+    };
+    let rows = |r: &Answer| content_of(r).len();
+    let total = |r: &Answer| r.json().as_object().unwrap()["totalElements"].clone();
+
+    // Rows that carry the whole object: at most FULL_ROWS_PAGE_SIZE, with paging that adds up.
+    let full = a.call("POST", &format!("/api/ui/versions/{id}/query"), Some(SYSTEM), r#"{"size":50}"#).await;
+    assert_eq!(rows(&full), overridable::write::version::FULL_ROWS_PAGE_SIZE as usize);
+    assert_eq!(total(&full), JValue::Int(13));
+    assert_eq!(full.json().as_object().unwrap()["totalPages"], JValue::Int(2));
+    let rest = a.call("POST", &format!("/api/ui/versions/{id}/query"), Some(SYSTEM), r#"{"size":50,"page":1}"#).await;
+    assert_eq!(rows(&rest), 3);
+
+    // The editor's list leaves `object` out, so it keeps its size.
+    let slim = a
+        .call("POST", &format!("/api/ui/versions/{id}/query"), Some(SYSTEM), r#"{"size":50,"excludeFields":true,"fields":["object"]}"#)
+        .await;
+    assert_eq!(rows(&slim), 13);
+    assert!(content_of(&slim).iter().all(|r: &JValue| !r.as_object().unwrap().contains_key("object")));
+    let named = a.call("POST", &format!("/api/ui/versions/{id}/query"), Some(SYSTEM), r#"{"size":50,"fields":["versionNumber"]}"#).await;
+    assert_eq!(rows(&named), 13);
+    let with_object = a.call("POST", &format!("/api/ui/versions/{id}/query"), Some(SYSTEM), r#"{"size":50,"fields":["object.name"]}"#).await;
+    assert_eq!(rows(&with_object), 10);
+}
+
+#[tokio::test]
 async fn transport_routes() {
     let a = app();
     a.e.page(&page_json("home", SYSTEM, "t", "r", ""));
