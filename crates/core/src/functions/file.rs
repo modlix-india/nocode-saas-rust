@@ -8,9 +8,10 @@
 //! for openhtmltopdf (see there for what it draws). Rust only: `fileData.sha256` is the SHA-256
 //! of the PDF bytes written.
 //!
-//! Rust only: `FileToBase64`'s `remuxVideo` (optional, false) hands a fragmented MP4 (screen and
-//! browser recordings) back rewritten as a plain MP4, streams copied, by the pdf-render sidecar
-//! ([`crate::pdf_render::remux_video`]): WhatsApp cannot read the fragmented form (Meta 131053).
+//! Rust only: `FileToBase64`'s `remuxVideo` (optional, false) hands an MP4 back made playable on
+//! phones by the pdf-render sidecar ([`crate::pdf_render::remux_video`] with `transcode`): a
+//! fragmented MP4 (screen and browser recordings) rewritten as a plain one, as WhatsApp cannot read
+//! the fragmented form (Meta 131053), and a picture or sound phones cannot play re-encoded.
 
 use std::sync::Arc;
 
@@ -102,11 +103,42 @@ fn arg_true(args: &Map<Value>, name: &str) -> bool {
 }
 
 /// `FileToBase64`'s answer (`data` base64, or a `data:<type>;name:<name>;base64,` URL) for the file at
-/// `path`, with a fragmented MP4 rewritten as a plain one by the sidecar. Anything else comes back as it
-/// is: not an MP4 (`video/mp4`, else a `.mp4` / `.m4v` path), not fragmented, no sidecar, or the
-/// sidecar failing (logged): the caller then sends the file as it was stored.
+/// `path`, made playable on phones by the sidecar (`transcode`): a fragmented MP4 rewritten as a plain
+/// one, a picture or sound phones cannot play re-encoded to H.264 / AAC. Meta takes such a video when
+/// the message is sent and the phone then says "something is wrong with the video file" (LZT-2853), so
+/// every MP4 is looked at, not only the fragmented ones. Anything else comes back as it is: not an
+/// MP4 (`video/mp4`, else a `.mp4` / `.m4v` path), nothing to change, no sidecar, or the sidecar
+/// failing (logged): the caller then sends the file as it was stored.
 pub(crate) async fn remuxed_mp4(path: &str, data: String) -> String {
+    phone_safe_mp4(path, data, &SENT_VIDEOS, |bytes| crate::pdf_render::remux_video(bytes, true)).await
+}
+
+/// The last videos looked at: the SHA-256 of the stored bytes and what is sent for them (`None`: the
+/// file as stored). A campaign sends one template's header video to every lead, so it is converted
+/// once, not once per message. The lock is held while the sidecar works, so a burst of sends of a
+/// new video waits for the one conversion instead of starting one each.
+pub(crate) struct SentVideos(tokio::sync::Mutex<std::collections::VecDeque<([u8; 32], Option<Arc<String>>)>>);
+
+/// At most this many videos, and this much converted base64, are kept.
+const SENT_VIDEOS_MAX: usize = 8;
+const SENT_VIDEOS_MAX_BYTES: usize = 96 * 1024 * 1024;
+
+static SENT_VIDEOS: SentVideos = SentVideos::new();
+
+impl SentVideos {
+    pub(crate) const fn new() -> Self {
+        Self(tokio::sync::Mutex::const_new(std::collections::VecDeque::new()))
+    }
+}
+
+async fn phone_safe_mp4<F, Fut>(path: &str, data: String, cache: &SentVideos, remux: F) -> String
+where
+    F: FnOnce(Vec<u8>) -> Fut,
+    Fut: std::future::Future<Output = Result<crate::pdf_render::Remuxed, String>>,
+{
     use base64::Engine as _;
+    use crate::pdf_render::Remuxed;
+    use sha2::{Digest, Sha256};
 
     let (head, encoded) = match data.find(";base64,") {
         Some(i) if data.starts_with("data:") => data.split_at(i + ";base64,".len()),
@@ -123,22 +155,44 @@ pub(crate) async fn remuxed_mp4(path: &str, data: String) -> String {
     }
     let b64 = base64::engine::general_purpose::STANDARD;
     let Ok(bytes) = b64.decode(encoded) else { return data };
-    if !crate::pdf_render::is_fragmented_mp4(&bytes) {
+    if bytes.len() < 8 || &bytes[4..8] != b"ftyp" {
         return data;
     }
-    match crate::pdf_render::remux_video(bytes).await {
-        Ok(crate::pdf_render::Remuxed::Yes(plain, result)) => {
-            tracing::info!(file = %path, %result, "a fragmented MP4 remuxed into a plain one");
-            format!("{head}{}", b64.encode(plain))
+    let key: [u8; 32] = Sha256::digest(&bytes).into();
+    let mut sent = cache.0.lock().await;
+    if let Some((_, known)) = sent.iter().find(|(k, _)| *k == key) {
+        return match known {
+            Some(converted) => format!("{head}{converted}"),
+            None => data,
+        };
+    }
+    let fragmented = crate::pdf_render::is_fragmented_mp4(&bytes);
+    let converted = match remux(bytes).await {
+        Ok(Remuxed::Yes(_, result)) if result.get("changed") == Some(&serde_json::Value::Bool(false)) => None,
+        Ok(Remuxed::Yes(out, result)) => {
+            tracing::info!(file = %path, %result, "an MP4 made playable on phones");
+            Some(Arc::new(b64.encode(out)))
         }
-        Ok(crate::pdf_render::Remuxed::NotConfigured) => {
-            tracing::warn!(file = %path, "a fragmented MP4 is sent as it is: no pdf-render sidecar here");
-            data
+        Ok(Remuxed::NotConfigured) => {
+            if fragmented {
+                tracing::warn!(file = %path, "a fragmented MP4 is sent as it is: no pdf-render sidecar here");
+            }
+            return data;
         }
         Err(e) => {
-            tracing::warn!(file = %path, error = %e, "a fragmented MP4 is sent as it is");
-            data
+            tracing::warn!(file = %path, error = %e, "an MP4 is sent as it is");
+            return data;
         }
+    };
+    sent.push_back((key, converted.clone()));
+    let size = |s: &std::collections::VecDeque<([u8; 32], Option<Arc<String>>)>| s.iter().filter_map(|(_, c)| c.as_ref()).map(|c| c.len()).sum::<usize>();
+    while sent.len() > SENT_VIDEOS_MAX || (sent.len() > 1 && size(&sent) > SENT_VIDEOS_MAX_BYTES) {
+        sent.pop_front();
+    }
+    drop(sent);
+    match converted {
+        Some(c) => format!("{head}{c}"),
+        None => data,
     }
 }
 
@@ -582,7 +636,7 @@ mod tests {
         let b64 = base64::engine::general_purpose::STANDARD;
         let (fragmented, plain) = crate::pdf_render::tests::mp4s();
         let url = |bytes: &[u8]| format!("data:video/mp4;name:v.mp4;base64,{}", b64.encode(bytes));
-        // a plain MP4 needs nothing
+        // no sidecar in this process: every MP4 is sent as stored
         assert_eq!(remuxed_mp4("w/v.mp4", url(&plain)).await, url(&plain));
         assert_eq!(remuxed_mp4("w/v.mp4", b64.encode(&plain)).await, b64.encode(&plain));
         // not video/mp4 (or not a .mp4 path without metadata): never looked at
@@ -593,6 +647,56 @@ mod tests {
         assert_eq!(remuxed_mp4("w/v.mp4", url(&fragmented)).await, url(&fragmented));
         // not base64 at all
         assert_eq!(remuxed_mp4("w/v.mp4", "data:video/mp4;name:v.mp4;base64,%%%".into()).await, "data:video/mp4;name:v.mp4;base64,%%%");
+    }
+
+    #[tokio::test]
+    async fn every_mp4_is_made_phone_safe_once() {
+        use crate::pdf_render::Remuxed;
+        use base64::Engine as _;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let (fragmented, plain) = crate::pdf_render::tests::mp4s();
+        let url = |bytes: &[u8]| format!("data:video/mp4;name:v.mp4;base64,{}", b64.encode(bytes));
+        let cache = SentVideos::new();
+        let calls = AtomicUsize::new(0);
+        // the sidecar: a plain MP4 needs nothing; anything else comes back as "converted"
+        let sidecar = |bytes: Vec<u8>| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            let plain = plain.clone();
+            async move {
+                if bytes == plain {
+                    Ok(Remuxed::Yes(bytes, serde_json::json!({"changed": false})))
+                } else if bytes.ends_with(b"bad") {
+                    Err("400: media: no video stream".to_string())
+                } else {
+                    Ok(Remuxed::Yes(b"converted".to_vec(), serde_json::json!({"changed": true, "transcoded": true})))
+                }
+            }
+        };
+        // a plain (not fragmented) MP4 is looked at too: here it needs nothing, and is sent as stored
+        assert_eq!(phone_safe_mp4("w/v.mp4", url(&plain), &cache, sidecar).await, url(&plain));
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        // one the sidecar converts is sent converted, under the same data URL head
+        let converted = format!("data:video/mp4;name:v.mp4;base64,{}", b64.encode(b"converted"));
+        assert_eq!(phone_safe_mp4("w/v.mp4", url(&fragmented), &cache, sidecar).await, converted);
+        assert_eq!(phone_safe_mp4("w/v.mp4", b64.encode(&fragmented), &cache, sidecar).await, b64.encode(b"converted"), "bare base64");
+        // the same bytes again (a campaign): from the cache, the sidecar is not asked again
+        assert_eq!(phone_safe_mp4("w/v.mp4", url(&plain), &cache, sidecar).await, url(&plain));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        // a failure is sent as stored and not remembered
+        let bad = [fragmented.clone(), b"bad".to_vec()].concat();
+        assert_eq!(phone_safe_mp4("w/v.mp4", url(&bad), &cache, sidecar).await, url(&bad));
+        assert_eq!(phone_safe_mp4("w/v.mp4", url(&bad), &cache, sidecar).await, url(&bad));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // not an MP4 inside (no ftyp): never sent to the sidecar
+        assert_eq!(phone_safe_mp4("w/v.mp4", url(b"%PDF-1.7"), &cache, sidecar).await, url(b"%PDF-1.7"));
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+        // at most SENT_VIDEOS_MAX videos are kept
+        for i in 0..SENT_VIDEOS_MAX + 2 {
+            let other = [fragmented.clone(), vec![i as u8]].concat();
+            phone_safe_mp4("w/v.mp4", url(&other), &cache, sidecar).await;
+        }
+        assert_eq!(cache.0.lock().await.len(), SENT_VIDEOS_MAX);
     }
 
     #[tokio::test]

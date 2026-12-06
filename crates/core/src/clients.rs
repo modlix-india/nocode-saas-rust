@@ -113,9 +113,11 @@ impl EntityProcessor {
         Ok(Self { upstream, http: client()? })
     }
 
-    /// Whether entity-processor is configured at all (it retired on 2026-10-18).
-    pub fn configured(&self) -> bool {
-        self.upstream.has_addresses()
+    /// Whether entity-processor can be called now. It retired on 2026-10-18 but its default
+    /// upstream is still `lighthouse:ENTITY-PROCESSOR`, which names it without any instance
+    /// behind it: only a live instance (or a fixed address) counts.
+    pub async fn available(&self) -> bool {
+        self.upstream.has_instances().await
     }
 
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Option<String>, CoreError> {

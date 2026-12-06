@@ -128,6 +128,13 @@ Java has no way to keep a value in app data encrypted. Two functions (`crate::fi
   base64 or not 32 bytes stops the start; an empty one only turns the two functions off (503).
 - Never logged: no plaintext, ciphertext or key in a log line or an error. `CryptoConfig`'s `Debug` hides the key.
 
+## `CoreServices.Crypto.SignatureValidator` declares `isValid` (2026-12-02, PLAT-554)
+
+Java's signature listed the output as `result` (string) while the run answered `isValid` (boolean),
+so `repositoryFind`, the editors and the docs offered a parameter that is never set, and a flow
+gating on `Steps.<step>.output.result` denied every call. The signature now declares `isValid`
+(boolean), what the run has always answered; the run itself is unchanged. `Signer` keeps `result`.
+
 ## Privacy fields on a storage (2026-12-01, Rust only, LZT-2828)
 
 Java has no way to show a stored value masked. A storage definition may carry `privacyFields`
@@ -410,7 +417,10 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   entry times differ by zip implementation. Read: shared strings, inline strings, booleans,
   date-formatted numbers as `yyyy-MM-dd` and other numbers in POI's "General" form are read as
   the streaming reader shows them; a cell with a custom number format reads as its plain
-  number (POI's `DataFormatter` would apply the format).
+  number (POI's `DataFormatter` would apply the format). Since 2026-12-03 (LZT-2886) the XLS and
+  XLSX writers escape `&`, `<` and `>` in cell text and drop the control characters XML does not
+  allow; Java wrote them raw, so one such value made the sheet malformed and Excel kept only the
+  rows before it.
 - **D22 relation ids of a row just created on Mongo.** The engine hands a created row's
   relation ObjectIds over as Jackson writes them (`{timestamp, date}`), which no longer holds
   the hex id Java collects with `toString()`; for an eager create the ids the row was written
@@ -468,11 +478,16 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   structure (headings, emphasis, lists, tables side by side, `pre`, breaks, alignment, page
   breaks) in Helvetica / Courier on A4, characters outside WinAnsi as `?`, no images. Everything
   around it (template, language, parts, file name, the files upload, the output) is Java's.
-  Rust only: `FileToBase64` takes `remuxVideo` (false by default); with it, a fragmented MP4
-  (`video/mp4`, or a `.mp4` / `.m4v` path, whose `moov` has an `mvex` or which has a top-level
-  `moof`) is posted to the same sidecar's `/media/remux` (ffmpeg `-c copy -movflags +faststart`) and
-  the plain MP4 comes back in its place; anything else, no sidecar, or a sidecar failure (logged)
-  returns the file as stored. WhatsApp sends use it: Meta fails a fragmented MP4 with 131053.
+  Rust only: `FileToBase64` takes `remuxVideo` (false by default); with it, every MP4
+  (`video/mp4`, or a `.mp4` / `.m4v` path, starting with `ftyp`) is posted to the same sidecar's
+  `/media/remux?transcode=1`, which makes it playable on phones: a fragmented one (a `moov` with an
+  `mvex`, or a top-level `moof`) rewritten as a plain one (ffmpeg `-c copy -movflags +faststart`),
+  a picture that is not H.264 Main/High 8 bit 4:2:0 up to level 4.2 and 1920x1080, or sound that is
+  not AAC stereo up to 48 kHz, re-encoded; a file that needs nothing comes back unchanged. The last
+  eight answers are kept by the SHA-256 of the stored bytes, so a campaign converts its header video
+  once. Anything else, no sidecar, or a sidecar failure (logged) returns the file as stored.
+  WhatsApp sends use it: Meta fails a fragmented MP4 with 131053, and accepts many H.264 files the
+  phone then cannot play ("something is wrong with the video file", LZT-2853).
 - **D32 the definition marker's value.** Java's message, file, e-mail, AI, notification and event
   functions compare `DefinitionFunction.CONTEXT_KEY` with `"true"`; core-exec only knows whether
   a definition is running, so "present but not true" (which core never sets) is unreachable.
@@ -677,6 +692,15 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   (`deploy/pdf-render/docx_html.py`: CSS inlined, flex and columns as tables, `@page` as the page,
   the running header and footer as Word headers and footers, "Page x of y" as fields). Close to the
   PDF, not identical: no text fallback, so a sidecar that is down or cannot convert is an error.
+- **D61 Remote repositories need a live entity-processor** (2026-12-02, Rust only, PLAT-502). An
+  app listed in `core_remote_repositories` gets entity-processor's functions and schemas only while
+  that upstream has somewhere to send to: a fixed address, or a `lighthouse:` name with an UP
+  instance. entity-processor retired on 2026-10-18 but the default upstream is still
+  `lighthouse:ENTITY-PROCESSOR`, so every lookup that reached the remote source (a function or
+  schema not found locally, and every `repositoryFilter`) answered 500 "no UP instance of
+  ENTITY-PROCESSOR in lighthouse". Now those rows are ignored: a missing name is not found (404)
+  and the lists hold the local definitions only. Java called the service and failed the same way
+  when it was down.
 
 ### Step 4: core-scheduler and core-events (the Java `worker` retired)
 

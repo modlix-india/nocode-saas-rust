@@ -9,7 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use overridable::pojo::{map_field, str_field};
 use overridable::{JMap, JValue};
 
-use super::{period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, NODE_TYPES, SPLIT, WAIT};
+use super::catalog::{START_AUTOMATION, START_TARGET};
+use super::{period_is_zero, period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, NODE_TYPES, SPLIT, WAIT};
 
 /// One thing wrong, or worth a second look.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -146,11 +147,14 @@ pub fn check(doc: &JMap) -> Report {
     }
 
     transitions(doc, &mut g, &mut r);
+    let own_name = str_field(doc, "name").map(str::trim).filter(|s| !s.is_empty());
     for (key, node) in nodes {
         if let (Some(n), Some(kind)) = (node.as_object(), g.kinds.get(key.as_str())) {
             node_rules(key, kind, n, &g, &mut r);
+            start_rules(key, n, own_name, &g, &mut r);
         }
     }
+    exit_rules(doc, &mut r);
 
     match str_field(doc, "start") {
         Some(s) if g.kinds.contains_key(s) => {
@@ -207,8 +211,13 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
             match set.as_slice() {
                 [] => r.error("WAIT_EMPTY", Some(key), format!("Say how long \"{title}\" waits.")),
                 [one] => {
-                    if *one == "for" && str_field(n, "for").and_then(period_seconds).is_none() {
-                        r.error("WAIT_PERIOD", Some(key), format!("The waiting time of \"{title}\" is not a length of time."));
+                    if *one == "for" {
+                        let period = str_field(n, "for");
+                        if period.is_some_and(period_is_zero) {
+                            r.error("WAIT_ZERO", Some(key), format!("\"{title}\" waits no time. Wait at least 1 minute, or remove the step."));
+                        } else if period.and_then(period_seconds).is_none() {
+                            r.error("WAIT_PERIOD", Some(key), format!("The waiting time of \"{title}\" is not a length of time."));
+                        }
                     }
                     if *one == "untilEvent" {
                         if !filled(map_field(n, "untilEvent").and_then(|e| e.get("key"))) {
@@ -221,6 +230,11 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
                                 format!("\"{title}\" has no time limit. If what it waits for never happens, it waits for ever."),
                             ),
                             Some(JValue::Str(t)) if period_seconds(t).is_some() => {}
+                            Some(JValue::Str(t)) if period_is_zero(t) => r.error(
+                                "WAIT_LIMIT_ZERO",
+                                Some(key),
+                                format!("The time limit of \"{title}\" is no time. Set at least 1 minute."),
+                            ),
                             Some(_) => r.error("WAIT_LIMIT", Some(key), format!("The time limit of \"{title}\" is not a length of time.")),
                         }
                     }
@@ -263,6 +277,36 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
     }
     if matches!(kind, ACTION | WAIT | JOIN) && out.len() > 1 {
         r.error("TOO_MANY_PATHS", Some(key), format!("\"{title}\" leads to more than one step. To do things at the same time, add \"At the same time\"."));
+    }
+}
+
+/// "Start another automation" (LZT-2908) needs the automation to start, and never itself. The
+/// engine refuses a loop through other automations when it runs.
+fn start_rules(key: &str, n: &JMap, own_name: Option<&str>, g: &Graph, r: &mut Report) {
+    if str_field(n, "action") != Some(START_AUTOMATION) {
+        return;
+    }
+    let title = g.title(key);
+    let target = map_field(n, "params").and_then(|p| str_field(p, START_TARGET)).map(str::trim).filter(|s| !s.is_empty());
+    match target {
+        None => r.error("START_TARGET", Some(key), format!("Choose the automation \"{title}\" starts.")),
+        Some(t) if Some(t) == own_name => r.error("START_ITSELF", Some(key), format!("\"{title}\" starts this same automation. Choose another one.")),
+        Some(_) => {}
+    }
+}
+
+/// `exitWhen`: each entry names the event that stops a run.
+fn exit_rules(doc: &JMap, r: &mut Report) {
+    match doc.get("exitWhen") {
+        None | Some(JValue::Null) => {}
+        Some(JValue::Array(list)) => {
+            for e in list {
+                if !filled(e.as_object().and_then(|m| m.get("key"))) {
+                    r.error("EXIT_EVENT", None, "Choose what stops this automation, or remove that line.".into());
+                }
+            }
+        }
+        Some(_) => r.error("EXIT_UNREADABLE", None, "What stops this automation could not be read. Set it again.".into()),
     }
 }
 
@@ -411,6 +455,24 @@ mod tests {
     }
 
     #[test]
+    fn start_another_automation_and_exit_when() {
+        let d = |params: &str, exit: &str| {
+            let t = format!(
+                r#"{{"name":"me","trigger":{{"key":"E"}},"start":"s","exitWhen":{exit},
+                    "nodes":{{"s":{{"type":"ACTION","title":"Hand over","action":"core:startAutomation","params":{params}}}}}}}"#
+            );
+            codes(&check(&doc(&t)).errors)
+        };
+        assert_eq!(d(r#"{"automation":"other"}"#, "null"), Vec::<&str>::new());
+        assert_eq!(d(r#"{"automation":" "}"#, "null"), vec!["START_TARGET"]);
+        assert_eq!(d("{}", "null"), vec!["START_TARGET"]);
+        assert_eq!(d(r#"{"automation":"me"}"#, "null"), vec!["START_ITSELF"]);
+        assert_eq!(d(r#"{"automation":"other"}"#, r#"[{"key":"LZ_WA_REPLY","filter":{"field":"event.intent","operator":"EQUALS","value":"stop"}}]"#), Vec::<&str>::new());
+        assert_eq!(d(r#"{"automation":"other"}"#, r#"[{"key":""}, {"filter":{}}]"#), vec!["EXIT_EVENT", "EXIT_EVENT"]);
+        assert_eq!(d(r#"{"automation":"other"}"#, r#""LZ_WA_REPLY""#), vec!["EXIT_UNREADABLE"]);
+    }
+
+    #[test]
     fn waits() {
         let w = |body: &str| {
             let d = format!(r#"{{"trigger":{{"key":"E"}},"start":"w","nodes":{{"w":{{"type":"WAIT",{body}}}}}}}"#);
@@ -421,9 +483,12 @@ mod tests {
         assert_eq!(w(r#""until":"{{deal.visitAt}}""#), (vec![], vec![]));
         assert_eq!(w(r#""title":"x""#), (vec!["WAIT_EMPTY"], vec![]));
         assert_eq!(w(r#""for":"two days""#), (vec!["WAIT_PERIOD"], vec![]));
+        assert_eq!(w(r#""for":"P0D""#), (vec!["WAIT_ZERO"], vec![]));
+        assert_eq!(w(r#""for":"PT0M""#), (vec!["WAIT_ZERO"], vec![]));
         assert_eq!(w(r#""for":"P1D","until":"x""#), (vec!["WAIT_AMBIGUOUS"], vec![]));
         assert_eq!(w(r#""untilEvent":{"key":"E"}"#), (vec![], vec!["WAIT_NO_LIMIT"]));
         assert_eq!(w(r#""untilEvent":{"key":"E"},"timeout":"soon""#), (vec!["WAIT_LIMIT"], vec![]));
+        assert_eq!(w(r#""untilEvent":{"key":"E"},"timeout":"P0D""#), (vec!["WAIT_LIMIT_ZERO"], vec![]));
         assert_eq!(w(r#""untilEvent":{"filter":{"a":1}},"timeout":"PT1H""#), (vec!["WAIT_EVENT"], vec![]));
     }
 

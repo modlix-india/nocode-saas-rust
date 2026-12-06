@@ -222,6 +222,11 @@ impl Auth {
                     return Ok(false);
                 }
                 let (e, p) = tokio::join!(send_email(), send_phone());
+                // The e-mail going out is enough, but an SMS failure behind it is still logged
+                // (LZT-2912: it was dropped without a trace).
+                if let (Ok(true), Err(err)) = (&e, &p) {
+                    tracing::error!(app = %req.app_code, error = %err.message(), "OTP SMS failed; the e-mail was sent");
+                }
                 Ok(e? || p?)
             }
             _ => send_email().await,

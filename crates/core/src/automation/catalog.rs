@@ -35,6 +35,11 @@ pub const SEND_EMAIL: &str = "core:sendEmail";
 pub const POST_WEBHOOK: &str = "core:postWebhook";
 pub const RAISE_EVENT: &str = "core:raiseEvent";
 pub const SEND_NOTIFICATION: &str = "core:sendNotification";
+/// Starts another of the client's automations on the same record (LZT-2908). The engine runs
+/// it itself ([`crate::automation::engine`]), since it starts a run.
+pub const START_AUTOMATION: &str = "core:startAutomation";
+/// Its one param: the automation's name.
+pub const START_TARGET: &str = "automation";
 
 /// The block's field on an EventDefinition and on a function.
 pub const BLOCK: &str = "automation";
@@ -132,13 +137,60 @@ pub fn built_in(notifications: &[JMap]) -> Vec<JValue> {
                 param("everyone", "Or everyone in the business", "BOOLEAN", false),
                 param("onlyWith", "Only those who hold (authority)", "AUTHORITY", false),
                 param("data", "Values for the message", "OBJECT", false),
+                param("connectionName", "Send with (empty: the app's notification connection)", "CONNECTION", false),
             ],
             vec![
                 obj(&[("name", s("sent")), ("label", s("Sent")), ("type", s("BOOLEAN"))]),
                 obj(&[("name", s("count")), ("label", s("Sent to")), ("type", s("INTEGER"))]),
             ],
         ),
+        action(
+            START_AUTOMATION,
+            "Start another automation",
+            "start the automation {automation}",
+            vec![choice_param(START_TARGET, "Automation", "AUTOMATION", true, vec![])],
+            vec![
+                obj(&[("name", s("started")), ("label", s("Started")), ("type", s("BOOLEAN"))]),
+                obj(&[("name", s("runId")), ("label", s("Its run")), ("type", s("STRING"))]),
+                obj(&[("name", s("reason")), ("label", s("Why not started")), ("type", s("STRING"))]),
+            ],
+        ),
     ]
+}
+
+/// The client's own automations as the choices of "Start another automation": `{label, value}`,
+/// the value being the name, sorted by label. Templates and the automations the client only
+/// inherits are left out (they never run for it).
+pub fn automation_choices(automations: &[JMap], client: &str) -> Vec<JValue> {
+    let mut out: Vec<(String, JValue)> = automations
+        .iter()
+        .filter(|a| text(a, "clientCode") == Some(client))
+        .filter(|a| !a.get("isTemplate").and_then(JValue::as_bool).unwrap_or(false))
+        .filter_map(|a| {
+            let name = text(a, "name")?;
+            let label = text(a, "title").unwrap_or(name);
+            Some((label.to_lowercase(), obj(&[("label", s(label)), ("value", s(name))])))
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.dedup_by(|a, b| a.1 == b.1);
+    out.into_iter().map(|(_, v)| v).collect()
+}
+
+/// Fills the choices of "Start another automation" in a catalog.
+pub fn set_automation_choices(catalog: &mut JValue, choices: Vec<JValue>) {
+    let Some(JValue::Array(actions)) = catalog.as_object_mut().and_then(|c| c.get_mut("actions")) else { return };
+    let Some(JValue::Object(start)) = actions.iter_mut().find(|a| a.as_object().and_then(|m| str_field(m, "key")) == Some(START_AUTOMATION)) else {
+        return;
+    };
+    let Some(JValue::Array(params)) = start.get_mut("params") else { return };
+    for p in params.iter_mut() {
+        if let JValue::Object(m) = p {
+            if str_field(m, "name") == Some(START_TARGET) {
+                m.insert("choices".into(), JValue::Array(choices.clone()));
+            }
+        }
+    }
 }
 
 /// The block, when the document has one that is an object.
@@ -385,6 +437,31 @@ mod tests {
     }
 
     #[test]
+    fn the_clients_own_automations_are_the_start_choices() {
+        let rows: Vec<JMap> = [
+            r#"{"name":"b","title":"Nurture","clientCode":"FIN"}"#,
+            r#"{"name":"a","clientCode":"FIN"}"#,
+            r#"{"name":"t","title":"A template","clientCode":"FIN","isTemplate":true}"#,
+            r#"{"name":"s","title":"Inherited","clientCode":"SYSTEM"}"#,
+            r#"{"title":"No name","clientCode":"FIN"}"#,
+        ]
+        .iter()
+        .map(|t| doc(t))
+        .collect();
+        let choices = automation_choices(&rows, "FIN");
+        let pairs: Vec<(String, String)> = choices.iter().map(|c| (get(c, "label").as_str().unwrap().to_string(), get(c, "value").as_str().unwrap().to_string())).collect();
+        assert_eq!(pairs, vec![("a".to_string(), "a".to_string()), ("Nurture".to_string(), "b".to_string())]);
+
+        let mut c = catalog("leadzumptwo", &[], &[], &[], &[]);
+        set_automation_choices(&mut c, choices);
+        let JValue::Array(actions) = get(&c, "actions") else { panic!() };
+        let start = actions.iter().find(|a| get(a, "key").as_str() == Some(START_AUTOMATION)).unwrap();
+        let JValue::Array(params) = get(start, "params") else { panic!() };
+        let JValue::Array(listed) = get(&params[0], "choices") else { panic!() };
+        assert_eq!(listed.len(), 2);
+    }
+
+    #[test]
     fn a_storage_as_a_trigger() {
         let t = storage_trigger(&doc(
             r#"{"name":"contactForm","title":"Contact form","schema":{"type":"OBJECT","properties":{"email":{"type":"STRING"},"age":{"type":["INTEGER"]}}}}"#,
@@ -419,7 +496,7 @@ mod tests {
             _ => panic!(),
         };
         assert_eq!(keys("triggers"), vec!["A", "B"]);
-        assert_eq!(keys("actions"), vec![SEND_EMAIL, POST_WEBHOOK, RAISE_EVENT, SEND_NOTIFICATION, "Ns.a", "Ns.z"]);
+        assert_eq!(keys("actions"), vec![SEND_EMAIL, POST_WEBHOOK, RAISE_EVENT, SEND_NOTIFICATION, START_AUTOMATION, "Ns.a", "Ns.z"]);
         assert!(keys("actions").iter().all(|k| !k.starts_with(BUILT_IN_PREFIX) || built_in(&[]).iter().any(|b| get(b, "key").as_str() == Some(k))));
         // The notification picker offers the app's notifications, by their words, sorted.
         let JValue::Array(actions) = get(&c, "actions") else { panic!() };

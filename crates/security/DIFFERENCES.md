@@ -82,15 +82,22 @@ Kept so both implementations answer alike while both run; each is a candidate fi
   process's local wall time, as the JVM's `LocalDateTime.now()` does; token expiry uses UTC.
 - Social sign-in messages `social_login_failed` and `session_expired` are missing from the Java
   bundle and read "Internal Server Error (Unknown)".
+- An OTP by SMS without a 2Factor key (`MODLIX__SMS__TWO_FACTOR_API_KEY`) fails with
+  `SEC.SMS_OTP_ERROR` (500 `sms_otp_error`), as a refused send does. Java's `TwoFactorService`
+  only logged it and answered sent (so did Rust until LZT-2912). The unit warns at start when the
+  key is empty. With OTP target `BOTH` the e-mail alone is still enough, but the SMS failure is
+  now logged at error level. On the local stack (no key) a phone-only OTP therefore fails.
+- Every SMS that is not sent logs its reason at error level (unreachable, the HTTP status, or
+  2Factor's own answer, with the phone's last four digits); an accepted one logs 2Factor's
+  `Details` session id at info. Java only turned them into `SEC.SMS_OTP_ERROR`.
 
 ## Not differences, but worth knowing
 
 - 401 on protected paths carries no `WWW-Authenticate`, per `ISecurityConfiguration` since
   nocode-saas aca9929dd (2026-10-15), in both. Java's body is empty; ours is the coded body above
   (the parity script's six 401 cases are EXPECTED by code).
-- OTP delivery on the local stack: `config/security-auth.toml` sets `otp.publish_events = false`
-  and no SMS key is configured, so the `USER_OTP_GENERATE` event and the SMS are logged instead
-  of sent (as Java's `TwoFactorService` does without a key). With `MODLIX__MQ__URI` and
+- OTP delivery on the local stack: `config/security-auth.toml` sets `otp.publish_events = false`,
+  so the `USER_OTP_GENERATE` event is logged instead of sent. With `MODLIX__MQ__URI` and
   `publish_events = true` it publishes the same message to the same exchange and keys as Java.
 - Once `AuthenticationController` traffic goes to security-auth, nothing writes the Redis
   `cmn-tokenCache` for those tokens, so the other Java services' `FeignAuthenticationService`
@@ -390,6 +397,21 @@ piece 1's user side of it (`admin/users/registration.rs`). Kept as Java has them
 - `tests/live_admin_users.rs` (gated on `SECURITY_AUTH_LIVE=1`) runs the same flows in process against
   the local schema, in its own scratch clients `ZZRUL` and `ZZRUM` (brought back each run and swept of
   anything a failed run left).
+
+## Nested roles are granted at any depth (2026-12-02, PLAT-292)
+
+Java (and this port until now) read `security_v2_role_role` once, so a user got a held role and its
+direct sub-roles only: with A -> B -> C, holding A (directly or through a profile) granted nothing of
+C, though the Roles pane and the docs promise nesting. Now every path walks the tree level by level
+down to `MAX_ROLE_DEPTH` (32, the same cap as the loop check), so a cycle in old data cannot loop:
+- `Directory::role_map` (`userRoles`) and `Directory::profile_authorities_of` (`profileAuthsById_*`):
+  `deeper_roles` adds the roles below the first level; their permissions come with them.
+- `Db::roles_reachable_in_profiles` (`hasAccessToRoles`): a role under any role a visible profile
+  holds counts, at any depth.
+- `MySqlStore::owner_user_ids`: a directly held role makes its holder an owner when Owner is at or
+  under it at any depth. The profile half still matches only a profile that holds Owner itself, as before.
+Cached lists change when they are next loaded; a sub-role edit already evicts both caches.
+Tests: `get_authentication_tests::nested_sub_roles_are_granted_at_any_depth`.
 
 
 ## App create and delete evict everything cached against the app code (2026-10-19)

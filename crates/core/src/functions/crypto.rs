@@ -258,6 +258,12 @@ fn result_event() -> Map<kirun::model::Event> {
     Map::from([Event::output_event_map_entry(Map::from([("result".to_string(), Schema::of_string("result"))]))])
 }
 
+/// `SignatureValidator` answers `isValid`, a boolean; the Java signature said `result` (string),
+/// so editors and docs read a parameter the run never sets (PLAT-554).
+fn is_valid_event() -> Map<kirun::model::Event> {
+    Map::from([Event::output_event_map_entry(Map::from([("isValid".to_string(), Schema::of_boolean("isValid"))]))])
+}
+
 struct Common {
     algo: Option<HmacAlgo>,
     charset: String,
@@ -339,7 +345,7 @@ impl SignatureValidator {
                     Parameter::of_entry("signature", Schema::of_string("signature").set_minimum(0.0), false),
                     Parameter::of_entry("signatureEncoder", encoders(), false),
                 ]))
-                .set_events(result_event()),
+                .set_events(is_valid_event()),
         }
     }
 }
@@ -356,7 +362,7 @@ impl CoreFunction for SignatureValidator {
         &self.signature
     }
 
-    /// The signature says `result`; the output is `isValid`, as in Java.
+    /// The output is `isValid`, as in Java; the signature now declares it too.
     async fn internal_execute(&self, args: &Map<Value>) -> Result<FunctionOutput, CoreError> {
         let c = common(args)?;
         let data = arg(args, "data");
@@ -462,6 +468,22 @@ mod tests {
         let sha1 = StringEncoder::Base64.encode(&HmacAlgo::Hs1.sign(secret.as_bytes(), raw.as_bytes()));
         assert_eq!(valid(v.internal_execute(&check(&sha1, "HmacSHA1", "base64")).await.unwrap()), Value::Bool(true));
         assert!(Signer::new().signature().get_parameters()["alg"].get_schema().get_enums().unwrap().contains(&Value::from("HmacSHA1")));
+    }
+
+    /// The declared output matches what the run answers: `isValid` (boolean) for the validator,
+    /// `result` (string) for the signer (PLAT-554).
+    #[test]
+    fn declared_outputs_match_the_run() {
+        // As repositoryFind writes it.
+        let output = |f: &dyn kirun::function::Function| {
+            crate::repos::signature_json(f)["events"]["output"]["parameters"].clone()
+        };
+        let v = output(&crate::functions::Core(SignatureValidator::new()));
+        assert_eq!(v.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["isValid".to_string()]));
+        assert!(v["isValid"].to_string().contains("BOOLEAN"), "{v}");
+        let s = output(&crate::functions::Core(Signer::new()));
+        assert_eq!(s.as_object().map(|o| o.keys().cloned().collect::<Vec<_>>()), Some(vec!["result".to_string()]));
+        assert!(s["result"].to_string().contains("STRING"), "{s}");
     }
 
     #[test]

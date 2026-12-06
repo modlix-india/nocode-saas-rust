@@ -122,7 +122,8 @@ pub trait SmsSender: Send + Sync {
     async fn send_otp(&self, phone: &str, purpose_display: &str, otp: &str, expire_minutes: i64) -> AuthResult<bool>;
 }
 
-/// `TwoFactorService`: 2Factor's transactional SMS, or a log line when no API key is set.
+/// `TwoFactorService`: 2Factor's transactional SMS. Without an API key nothing can be sent, and
+/// the send fails (LZT-2912: answering "sent" let pages tell users a code was on its way).
 pub struct TwoFactorSms {
     pub api_key: String,
     pub base_url: String,
@@ -157,12 +158,17 @@ impl TwoFactorSms {
 #[async_trait]
 impl SmsSender for TwoFactorSms {
     async fn send_otp(&self, phone: &str, purpose_display: &str, otp: &str, expire_minutes: i64) -> AuthResult<bool> {
-        if self.api_key.trim().is_empty() {
-            tracing::info!(phone, "SMS not sent: no 2Factor key configured");
-            return Ok(true);
-        }
         // Every failure ends as Java's onErrorResume does: a 500 whose message is the key itself.
-        let failed = || AuthError::literal(StatusCode::INTERNAL_SERVER_ERROR, "SEC.SMS_OTP_ERROR", SMS_OTP_ERROR);
+        // The caller only sees that key, so the provider's own reason is logged here (LZT-2912:
+        // SMS stopped reaching phones on prod and nothing said why).
+        let to = masked(phone);
+        let failed = |reason: &str| {
+            tracing::error!(to = %to, reason, "OTP SMS not sent");
+            AuthError::literal(StatusCode::INTERNAL_SERVER_ERROR, "SEC.SMS_OTP_ERROR", SMS_OTP_ERROR)
+        };
+        if self.api_key.trim().is_empty() {
+            return Err(failed("no 2Factor key configured (MODLIX__SMS__TWO_FACTOR_API_KEY)"));
+        }
         let resp = self
             .http
             .post(&self.base_url)
@@ -170,21 +176,47 @@ impl SmsSender for TwoFactorSms {
             .form(&self.form(phone, purpose_display, otp, expire_minutes))
             .send()
             .await
-            .map_err(|_| failed())?;
-        if !resp.status().is_success() {
-            return Err(failed());
+            .map_err(|e| failed(&format!("2Factor unreachable: {e}")))?;
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| failed(&format!("2Factor answer unreadable (HTTP {status}): {e}")))?;
+        if !status.is_success() {
+            return Err(failed(&format!("2Factor answered HTTP {status}: {}", clip(&text))));
         }
-        let body: Value = resp.json().await.map_err(|_| failed())?;
+        let body: Value = serde_json::from_str(&text).map_err(|_| failed(&format!("2Factor answer is not JSON: {}", clip(&text))))?;
         match body.get("Status").and_then(Value::as_str) {
-            Some(s) if s != "Error" => Ok(true),
-            _ => Err(failed()),
+            Some(s) if s != "Error" => {
+                // 2Factor's Details is the message's session id: what its delivery report is found by.
+                let details = body.get("Details").map(ToString::to_string).unwrap_or_default();
+                tracing::info!(to = %to, status = s, details = %details, "OTP SMS accepted by 2Factor");
+                Ok(true)
+            }
+            _ => Err(failed(&format!("2Factor refused: {}", clip(&text)))),
         }
     }
+}
+
+/// The phone number for a log line: its last four digits only.
+fn masked(phone: &str) -> String {
+    let digits: Vec<char> = phone.chars().filter(char::is_ascii_digit).collect();
+    let tail: String = digits[digits.len().saturating_sub(4)..].iter().collect();
+    format!("***{tail}")
+}
+
+/// A provider answer for a log line, cut to a readable length.
+fn clip(text: &str) -> String {
+    text.chars().take(300).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn log_helpers() {
+        assert_eq!(masked("+91 90000 00001"), "***0001");
+        assert_eq!(masked("12"), "***12");
+        assert_eq!(clip(&"x".repeat(400)).len(), 300);
+    }
 
     #[test]
     fn event_json_in_jackson_order() {
@@ -221,8 +253,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sms_without_key_is_logged() {
-        assert!(TwoFactorSms::new("", TWO_FACTOR_API_URL).send_otp("1", "login", "1", 5).await.unwrap());
+    async fn sms_without_key_fails() {
+        for key in ["", "  "] {
+            let e = TwoFactorSms::new(key, TWO_FACTOR_API_URL).send_otp("1", "login", "1", 5).await.unwrap_err();
+            assert_eq!((e.status(), e.message()), (StatusCode::INTERNAL_SERVER_ERROR, SMS_OTP_ERROR.to_string()));
+        }
         assert!(LoggedEvents.publish(&EventMessage::default()).await.unwrap());
     }
 

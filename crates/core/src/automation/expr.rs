@@ -219,14 +219,41 @@ fn label_of(field: &str, labels: &dyn Fn(&str) -> Option<String>) -> String {
     if key.is_empty() { "The record".into() } else { key.to_string() }
 }
 
-fn leaf_failure(c: &Map<String, Value>, ctx: &Value, labels: &dyn Fn(&str) -> Option<String>) -> Value {
+/// The labels and the value names an explanation uses: `label(field)` is what a person calls the
+/// field, `name(field, value)` what they call one of its values (a stage's name for its id).
+pub struct Words<'a> {
+    pub label: &'a dyn Fn(&str) -> Option<String>,
+    pub name: &'a dyn Fn(&str, &str) -> Option<String>,
+}
+
+/// [`shown`] with each value as `words` names it (the value itself when it has no name). The
+/// members of an IN list, and of an array, are named one by one.
+fn shown_named(v: Option<&Value>, field: &str, list: bool, words: &Words) -> String {
+    let named = |t: String| {
+        if t.trim().is_empty() {
+            return t;
+        }
+        (words.name)(field, t.trim()).filter(|n| !n.trim().is_empty()).unwrap_or(t)
+    };
+    match v {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Array(a)) => a.iter().map(text_of).map(named).collect::<Vec<_>>().join(", "),
+        Some(s @ Value::String(_)) if list => members(s).iter().map(text_of).map(named).collect::<Vec<_>>().join(", "),
+        Some(other) => named(text_of(other)),
+    }
+}
+
+fn leaf_failure(c: &Map<String, Value>, ctx: &Value, words: &Words) -> Value {
     let field = c.get("field").and_then(Value::as_str).unwrap_or("");
-    let label = label_of(field, labels);
-    let actual = shown(lookup(ctx, field));
+    let label = label_of(field, words.label);
+    let actual_v = lookup(ctx, field);
     let expected_v = c.get("value").map(|v| render(v, ctx));
-    let mut expected = shown(expected_v.as_ref());
     let op = c.get("operator").and_then(Value::as_str).unwrap_or("EQUALS").to_ascii_uppercase();
     let negate = c.get("negate").and_then(Value::as_bool).unwrap_or(false);
+    // The raw values decide the id-or-name hint below; a person reads the named ones (LZT-2903).
+    let (raw_actual, raw_expected) = (shown(actual_v), shown(expected_v.as_ref()));
+    let actual = shown_named(actual_v, field, false, words);
+    let mut expected = shown_named(expected_v.as_ref(), field, op == "IN", words);
     if op == "BETWEEN" {
         expected = format!("{} to {}", expected, shown(c.get("toValue").map(|v| render(v, ctx)).as_ref()));
     }
@@ -253,7 +280,7 @@ fn leaf_failure(c: &Map<String, Value>, ctx: &Value, labels: &dyn Fn(&str) -> Op
     let mut sentence = format!("{is}, but the filter wants {wants}.");
     // A name where the filter holds an id: the usual way a test and a real event disagree.
     let numeric = |t: &str| !t.is_empty() && t.trim().parse::<f64>().is_ok();
-    if matches!(op.as_str(), "EQUALS" | "IN") && !negate && numeric(&expected.replace(',', "")) && !actual.is_empty() && !numeric(&actual) {
+    if matches!(op.as_str(), "EQUALS" | "IN") && !negate && numeric(&raw_expected.replace(',', "")) && !raw_actual.is_empty() && !numeric(&raw_actual) {
         sentence.push_str(" The filter compares an id here and the test sent a name.");
     }
     serde_json::json!({
@@ -262,14 +289,14 @@ fn leaf_failure(c: &Map<String, Value>, ctx: &Value, labels: &dyn Fn(&str) -> Op
     })
 }
 
-fn collect_failures(condition: &Value, ctx: &Value, labels: &dyn Fn(&str) -> Option<String>, out: &mut Vec<Value>) {
+fn collect_failures(condition: &Value, ctx: &Value, words: &Words, out: &mut Vec<Value>) {
     if holds(Some(condition), ctx) {
         return;
     }
     let Value::Object(c) = condition else { return };
     let negate = c.get("negate").and_then(Value::as_bool).unwrap_or(false);
     match c.get("conditions") {
-        None => out.push(leaf_failure(c, ctx, labels)),
+        None => out.push(leaf_failure(c, ctx, words)),
         Some(Value::Array(parts)) => {
             if negate {
                 out.push(serde_json::json!({
@@ -279,7 +306,7 @@ fn collect_failures(condition: &Value, ctx: &Value, labels: &dyn Fn(&str) -> Opt
                 return;
             }
             for p in parts {
-                collect_failures(p, ctx, labels, out);
+                collect_failures(p, ctx, words, out);
             }
         }
         Some(_) => {}
@@ -289,14 +316,19 @@ fn collect_failures(condition: &Value, ctx: &Value, labels: &dyn Fn(&str) -> Opt
 /// Why `condition` does not hold, in plain words: `{ failed: [{ field, label, operator,
 /// expected, actual }], detail }`. `None` when it holds. For an AND group every failing
 /// condition is listed (at most five); for an OR group, every option, since none matched.
-/// It reads the same rules `holds` does and never decides anything.
+/// It reads the same rules `holds` does and never decides anything. Values are shown as they are.
 pub fn explain_filter(condition: Option<&Value>, ctx: &Value, labels: &dyn Fn(&str) -> Option<String>) -> Option<Value> {
+    explain_filter_in(condition, ctx, &Words { label: labels, name: &|_, _| None })
+}
+
+/// [`explain_filter`] in `words`: a value with a name (a stage's id, say) is shown by its name.
+pub fn explain_filter_in(condition: Option<&Value>, ctx: &Value, words: &Words) -> Option<Value> {
     let cond = condition?;
     if holds(Some(cond), ctx) {
         return None;
     }
     let mut all = Vec::new();
-    collect_failures(cond, ctx, labels, &mut all);
+    collect_failures(cond, ctx, words, &mut all);
     let total = all.len();
     let or = matches!(cond, Value::Object(c) if c.get("conditions").is_some()
         && c.get("operator").and_then(Value::as_str).is_some_and(|o| o.eq_ignore_ascii_case("OR"))
@@ -466,6 +498,47 @@ mod tests {
         let e = explain_filter(Some(&json!({"operator": "AND", "conditions": many})), &c, &none).unwrap();
         assert_eq!(e["failed"].as_array().unwrap().len(), 5);
         assert!(e["detail"].as_str().unwrap().ends_with("And 3 more."));
+    }
+
+    #[test]
+    fn names_values_where_it_can() {
+        // LZT-2903: the test form and the filter both hold ids; the tester reads names.
+        let c = json!({"trigger": {"stage": "3154", "status": "", "tags": ["7", "9"]}});
+        let label = |f: &str| match f {
+            "trigger.stage" => Some("Stage".to_string()),
+            "trigger.productId" => Some("Product".to_string()),
+            _ => None,
+        };
+        let name = |f: &str, v: &str| match (f, v) {
+            ("trigger.stage", "3154") => Some("Fresh".to_string()),
+            ("trigger.stage", "3168") => Some("Visit".to_string()),
+            ("trigger.productId", "427") => Some("Subha Belgravia".to_string()),
+            ("trigger.tags", "7") => Some("Hot".to_string()),
+            _ => None,
+        };
+        let words = Words { label: &label, name: &name };
+        let eq = |f: &str, v: Value| json!({"field": f, "operator": "EQUALS", "value": v});
+
+        let f = json!({"operator": "AND", "conditions": [eq("trigger.productId", json!("427")), eq("trigger.stage", json!("3168"))]});
+        let e = explain_filter_in(Some(&f), &c, &words).unwrap();
+        assert_eq!(
+            e["detail"],
+            "Product is empty, but the filter wants Product = \"Subha Belgravia\". Stage is \"Fresh\", but the filter wants Stage = \"Visit\"."
+        );
+        assert_eq!(e["failed"][1]["expected"], "Visit");
+        assert_eq!(e["failed"][1]["actual"], "Fresh");
+
+        // a value without a name stays as it is; IN lists and arrays are named member by member
+        let e = explain_filter_in(Some(&eq("trigger.stage", json!("4000"))), &c, &words).unwrap();
+        assert!(e["detail"].as_str().unwrap().ends_with("Stage = \"4000\"."));
+        let e = explain_filter_in(Some(&json!({"field": "trigger.stage", "operator": "IN", "value": "3168, 4000"})), &c, &words).unwrap();
+        assert!(e["detail"].as_str().unwrap().contains("one of [Visit, 4000]"));
+        let e = explain_filter_in(Some(&json!({"field": "trigger.tags", "operator": "CONTAINS", "value": "x"})), &c, &words).unwrap();
+        assert_eq!(e["failed"][0]["actual"], "Hot, 9");
+
+        // the id-or-name hint reads the raw values, not the names
+        let e = explain_filter_in(Some(&eq("trigger.stage", json!("3168"))), &c, &words).unwrap();
+        assert!(!e["detail"].as_str().unwrap().contains("an id"));
     }
 
     #[test]

@@ -68,6 +68,9 @@ pub fn build(cfg: &AuthConfig, pool: sqlx::MySqlPool, cache: CacheService) -> Ar
     } else {
         Arc::new(LoggedEvents)
     };
+    if cfg.sms.two_factor_api_key.trim().is_empty() {
+        tracing::warn!("no 2Factor key (MODLIX__SMS__TWO_FACTOR_API_KEY): every OTP by SMS will fail");
+    }
     Arc::new(Auth {
         dir: Directory::new(Arc::new(MySqlStore::new(pool)), Caches::new(cache), cfg.security.subdomain_endings()),
         settings: Settings {
