@@ -39,6 +39,22 @@ pub const VERSION: Pojo = Pojo {
 
 const COLLECTION: &str = "version";
 
+/// Rust only: a page of history rows that carry their `object` holds at most this many rows.
+/// A row's `object` is a whole snapshot of the object, several MB for a large page; a query for
+/// 50 of them decoded hundreds of MB at once and OOM-killed ui-editor on dev (2026-12-06,
+/// adzumptwo's `ai` page: 103 versions, 624 MB). Rows without `object` keep the caller's size.
+pub const FULL_ROWS_PAGE_SIZE: i64 = 10;
+
+/// Whether the rows a query answers carry `object`: always, unless its `fields` exclude
+/// `object` itself or name only other fields.
+fn carries_object(query: &Query) -> bool {
+    match query.fields.as_ref().filter(|f| !f.is_empty()) {
+        None => true,
+        Some(f) if query.exclude_fields => !f.iter().any(|x| x == "object"),
+        Some(f) => f.iter().any(|x| x == "object" || x.starts_with("object.")),
+    }
+}
+
 /// ui's `VersionService.mapAuthName`.
 pub const UI_AUTH_NAMES: &[(&str, &str)] = &[
     ("APPLICATION", "Application"),
@@ -198,8 +214,11 @@ impl VersionStore {
         if query.page < 0 || query.size < 1 {
             return Err(AppError::Internal(anyhow::anyhow!("Page index must not be less than zero and page size must not be less than one")));
         }
-        let pageable = Pageable::of(query.page, query.size, sort);
-        let any = self.store.backend().find_one(COLLECTION, doc! {"object.id": id}, None).await?;
+        let size = if carries_object(query) { query.size.min(FULL_ROWS_PAGE_SIZE) } else { query.size };
+        let pageable = Pageable::of(query.page, size, sort);
+        // The access check and the redaction read only the row's own fields, never its `object`.
+        let probe = Find::new(doc! {"object.id": id}).limit(1).projection(doc! {"object": 0});
+        let any = self.store.backend().find(COLLECTION, probe).await?.into_iter().next();
         let any = any.map(|d| decode_bson(&VERSION, &d));
         let allowed = match &any {
             Some(v) => self.access_check(ca, v).await?,
@@ -227,7 +246,10 @@ impl VersionStore {
             find = find.projection(p);
         }
         let docs = self.store.backend().find(COLLECTION, find).await?;
-        let content: Vec<JValue> = docs.iter().map(|d| JValue::Object(to_jackson(&VERSION, &self.redacted(decode_bson(&VERSION, d))))).collect();
+        // Each stored row is dropped as soon as it is converted, so its bytes and its reply
+        // copy are not both held for the whole page.
+        let content: Vec<JValue> =
+            docs.into_iter().map(|d| JValue::Object(to_jackson(&VERSION, &self.redacted(decode_bson(&VERSION, &d))))).collect();
         let total = match known_total(content.len(), &pageable) {
             Some(t) => t,
             None => self.store.backend().count(COLLECTION, filter).await? as i64,
