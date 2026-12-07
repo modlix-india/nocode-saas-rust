@@ -1995,7 +1995,8 @@ mod extra {
             let expected: Vec<(Phase, Option<String>, Option<String>, Option<String>)> = vec![
                 (
                     Phase::Snapshot,
-                    Some(format!("CREATE TABLE `LZCLA_leadzump`.`sales__bak_7` AS SELECT * FROM {q}")),
+                    // Departs from the Java text on purpose: the copy keeps the primary key (LZT-2892).
+                    Some(format!("CREATE TABLE `LZCLA_leadzump`.`sales__bak_7` (PRIMARY KEY (`_id`)) AS SELECT * FROM {q}")),
                     Some("SELECT COUNT(*) = 0 FROM information_schema.TABLES WHERE TABLE_SCHEMA = 'LZCLA_leadzump' AND TABLE_NAME = 'sales__bak_7'".into()),
                     None,
                 ),
