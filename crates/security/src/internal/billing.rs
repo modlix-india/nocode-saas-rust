@@ -481,7 +481,7 @@ impl Internal {
 
     /// A debit and its side effects: the low-balance event once, the suspension on going below
     /// zero. A repeated idempotency key changes nothing.
-    async fn apply_debit(&self, ca: &ContextAuth, wallet: &Wallet, config: Option<&BillingConfig>, txn: Txn) -> AuthResult<ChargeResult> {
+    pub(crate) async fn apply_debit(&self, ca: &ContextAuth, wallet: &Wallet, config: Option<&BillingConfig>, txn: Txn) -> AuthResult<ChargeResult> {
         let before = wallet.balance;
         let after = txn.balance_after;
         let already = wallet.suspended();
@@ -646,6 +646,9 @@ impl Internal {
         let (Some(app_code), Some(client_code), Some(key)) = (req.app_code.as_deref(), req.client_code.as_deref(), req.meter_key.as_deref()) else {
             return Ok(RecordResult::nothing());
         };
+        if key == platform_meter::WHATSAPP {
+            return self.record_whatsapp(ca, req).await;
+        }
         let Some((app, client_id, config, meter)) = self.resolve_meter(app_code, client_code, key).await? else {
             tracing::warn!(app = app_code, client = client_code, meter = key, "usage UNBILLED: no active meter governs it");
             return Ok(RecordResult::nothing());
@@ -791,7 +794,7 @@ impl Internal {
 
     /// The factor from a price in `currency` into `into`: 1 when they match, else through each
     /// one's rate to the dollar. Refused (and nothing charged) when either has no rate.
-    async fn fx(&self, currency: &str, into: &str) -> AuthResult<Dec> {
+    pub(crate) async fn fx(&self, currency: &str, into: &str) -> AuthResult<Dec> {
         if currency.eq_ignore_ascii_case(into) {
             return Ok(Dec::ONE);
         }
@@ -819,6 +822,9 @@ impl Internal {
     /// seats already promised but not yet in the count, such as pending invites.
     pub async fn allowed_with_extra(&self, app_code: &str, client_code: &str, meter_key: Option<&str>, model: Option<&str>, count: Option<Dec>, extra: i64) -> AuthResult<Value> {
         let yes = || allowed_json(true, None);
+        if meter_key == Some(platform_meter::WHATSAPP) {
+            return self.whatsapp_allowed(app_code, client_code).await;
+        }
         let Some(app) = self.dir().app_by_code(app_code).await? else { return Ok(yes()) };
         let Some(client) = self.client_by_code(client_code).await? else { return Ok(yes()) };
         let Some(config) = self.governing_config(app.id, client.id()).await? else { return Ok(yes()) };

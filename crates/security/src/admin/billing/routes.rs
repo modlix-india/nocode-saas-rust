@@ -77,6 +77,18 @@ pub fn router(settings: Arc<BillingSettings>) -> Router<AdminState> {
         .route("/api/security/wallets/credit", post(wallet_credit))
         .route("/api/security/wallets/lookup", get(wallet_lookup))
         .route("/api/security/wallets/{walletId}/adjust", post(wallet_adjust))
+        // WhatsApp as a Service (LZT-2889)
+        .route("/api/security/billing-whatsapp/rates", get(wa_rates).post(wa_rate_create))
+        .route("/api/security/billing-whatsapp/rates/{id}", put(wa_rate_put).delete(wa_rate_delete))
+        .route("/api/security/billing-whatsapp/clients", get(wa_terms_list).put(wa_terms_put))
+        .route("/api/security/billing-whatsapp/clients/terms", get(wa_terms_read))
+        .route("/api/security/billing-whatsapp/clients/audit", get(wa_terms_audit))
+        .route("/api/security/billing-whatsapp/usage", post(wa_usage))
+        .route("/api/security/billing-whatsapp/export", post(wa_export))
+        .route("/api/security/billing-whatsapp/provider-costs", post(wa_provider_costs))
+        .route("/api/security/billing-whatsapp/reconciliation", post(wa_reconciliation))
+        .route("/api/security/billing-whatsapp/invoices", get(wa_invoices))
+        .route("/api/security/billing-whatsapp/invoices/{id}/approve", post(wa_invoice_approve))
         .layer(axum::Extension(settings))
 }
 
@@ -621,3 +633,99 @@ mod tests {
         assert_eq!(wallet_or_204(None).status(), StatusCode::NO_CONTENT);
     }
 }
+
+// ---- WhatsApp as a Service (LZT-2889) ----
+
+fn param_u64(r: &In, name: &str) -> Option<u64> {
+    r.params.get(name).and_then(|v| v.trim().parse().ok())
+}
+
+bl_route!(wa_rates, "/billing-whatsapp/rates", true, |s, r, ca, cfg| {
+    let out = live(&s, &cfg);
+    Ok(list(&billing(&s, &out).wa_rates(&ca).await?))
+});
+
+bl_route!(wa_rate_create, "/billing-whatsapp/rates", true, |s, r, ca, cfg| {
+    let m = record(&r.body)?;
+    let out = live(&s, &cfg);
+    Ok(ok_or_nothing(billing(&s, &out).wa_rate_create(&ca, &m).await?.map(|x| x.to_json())))
+});
+
+bl_route_path!(wa_rate_put, "/billing-whatsapp/rates/{id}", true, |s, r, ca, cfg, id| {
+    let id = to_u64(&id)?;
+    let m = record(&r.body)?;
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_rate_update(&ca, id, &m).await?.to_json()))
+});
+
+bl_route_path!(wa_rate_delete, "/billing-whatsapp/rates/{id}", true, |s, r, ca, cfg, id| {
+    let id = to_u64(&id)?;
+    let out = live(&s, &cfg);
+    billing(&s, &out).wa_rate_delete(&ca, id).await?;
+    Ok(no_content())
+});
+
+bl_route!(wa_terms_list, "/billing-whatsapp/clients", true, |s, r, ca, cfg| {
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_terms_list(&ca, r.params.get("appCode")).await?))
+});
+
+bl_route!(wa_terms_put, "/billing-whatsapp/clients", true, |s, r, ca, cfg| {
+    let m = record(&r.body)?;
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_terms_put(&ca, &m).await?))
+});
+
+bl_route!(wa_terms_read, "/billing-whatsapp/clients/terms", true, |s, r, ca, cfg| {
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_terms_read(&ca, r.params.get("appCode"), param_u64(&r, "clientId"), r.params.get("clientCode")).await?))
+});
+
+bl_route!(wa_terms_audit, "/billing-whatsapp/clients/audit", true, |s, r, ca, cfg| {
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_terms_audit(&ca, r.params.get("appCode"), param_u64(&r, "clientId"), r.params.get("clientCode")).await?))
+});
+
+bl_route!(wa_usage, "/billing-whatsapp/usage", true, |s, r, ca, cfg| {
+    let q = super::whatsapp::UsageQuery::of(&record(&r.body)?);
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_usage(&ca, &q).await?))
+});
+
+bl_route!(wa_export, "/billing-whatsapp/export", true, |s, r, ca, cfg| {
+    let q = super::whatsapp::UsageQuery::of(&record(&r.body)?);
+    let out = live(&s, &cfg);
+    let b = billing(&s, &out);
+    let bytes = b.wa_export(&ca, &q).await?;
+    let name = super::whatsapp::export_name(b.now_local());
+    let mut resp = Response::new(axum::body::Body::from(bytes));
+    let h = resp.headers_mut();
+    h.insert(axum::http::header::CONTENT_TYPE, axum::http::HeaderValue::from_static("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"));
+    if let Ok(v) = axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\"")) {
+        h.insert(axum::http::header::CONTENT_DISPOSITION, v);
+    }
+    Ok(resp)
+});
+
+bl_route!(wa_provider_costs, "/billing-whatsapp/provider-costs", true, |s, r, ca, cfg| {
+    let m = record(&r.body)?;
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_provider_costs_put(&ca, &m).await?))
+});
+
+bl_route!(wa_reconciliation, "/billing-whatsapp/reconciliation", true, |s, r, ca, cfg| {
+    let q = super::whatsapp::UsageQuery::of(&record(&r.body)?);
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_reconciliation(&ca, &q).await?))
+});
+
+bl_route!(wa_invoices, "/billing-whatsapp/invoices", true, |s, r, ca, cfg| {
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_invoices_to_review(&ca, r.params.get("appCode")).await?))
+});
+
+bl_route_path!(wa_invoice_approve, "/billing-whatsapp/invoices/{id}/approve", true, |s, r, ca, cfg, id| {
+    let id = to_u64(&id)?;
+    let out = live(&s, &cfg);
+    Ok(json(&billing(&s, &out).wa_invoice_approve(&ca, id).await?))
+});

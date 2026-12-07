@@ -412,6 +412,124 @@ const AI_RATE_COLS: &[Col] = &[
 
 pub static AI_RATE: Schema = Schema { table: "security_ai_model_rate", pojo: "AiModelRate", cols: AI_RATE_COLS };
 
+pub const WA_CATEGORIES: &[&str] = &["MARKETING", "UTILITY", "AUTHENTICATION", "AUTHENTICATION_INTERNATIONAL", "SERVICE"];
+pub const ACCOUNT_MODES: &[&str] = &["CLIENT_PAYS", "PLATFORM_PAYS"];
+pub const PRICE_MODES: &[&str] = &["MARKUP", "FIXED"];
+pub const BILLING_CYCLES: &[&str] = &["MONTH"];
+pub const AUDIT_ACTIONS: &[&str] = &["CREATE", "UPDATE", "DELETE"];
+pub const WA_CHARGE_STATES: &[&str] = &["NOT_CHARGED", "CHARGED", "UNPRICED", "REVERSED"];
+
+/// `security_whatsapp_rate` (V93): Meta's price of one billable message by market and category,
+/// from a date.
+const WA_RATE_COLS: &[Col] = &[
+        ID,
+        CREATED_AT,
+        CREATED_BY,
+        UPDATED_AT,
+        UPDATED_BY,
+        col("market", "MARKET", Kind::Str, false),
+        col("category", "CATEGORY", Kind::Enum(WA_CATEGORIES), false),
+        col("price", "PRICE", Kind::Dec, false),
+        col("currency", "CURRENCY", Kind::Str, false),
+        col("effectiveFrom", "EFFECTIVE_FROM", Kind::Date, false),
+        col("status", "STATUS", Kind::Enum(RECORD_STATUS), false),];
+
+pub static WA_RATE: Schema = Schema { table: "security_whatsapp_rate", pojo: "WhatsAppRate", cols: WA_RATE_COLS };
+
+/// `security_client_meter_price` (V93): one client's own terms on a meter of its governing config.
+const CLIENT_PRICE_COLS: &[Col] = &[
+        ID,
+        CREATED_AT,
+        CREATED_BY,
+        UPDATED_AT,
+        UPDATED_BY,
+        col("billingConfigId", "BILLING_CONFIG_ID", Kind::Id, false),
+        col("clientId", "CLIENT_ID", Kind::Id, false),
+        col("meterKey", "METER_KEY", Kind::Str, false),
+        col("enabled", "ENABLED", Kind::Byte, false),
+        col("accountMode", "ACCOUNT_MODE", Kind::Enum(ACCOUNT_MODES), false),
+        col("chargeMode", "CHARGE_MODE", Kind::Enum(CHARGE_MODES), false),
+        col("priceMode", "PRICE_MODE", Kind::Enum(PRICE_MODES), false),
+        col("markup", "MARKUP", Kind::Dec, true),
+        col("fixedPrices", "FIXED_PRICES", Kind::Json, true),
+        col("markets", "MARKETS", Kind::Json, true),
+        col("providerAccount", "PROVIDER_ACCOUNT", Kind::Str, true),
+        col("phoneNumbers", "PHONE_NUMBERS", Kind::Str, true),
+        col("billingCycle", "BILLING_CYCLE", Kind::Enum(BILLING_CYCLES), false),
+        col("notes", "NOTES", Kind::Str, true),
+        col("status", "STATUS", Kind::Enum(RECORD_STATUS), false),];
+
+pub static CLIENT_PRICE: Schema = Schema { table: "security_client_meter_price", pojo: "ClientMeterPrice", cols: CLIENT_PRICE_COLS };
+
+/// `security_client_meter_price_audit` (V93): each change to a client's terms.
+const CLIENT_PRICE_AUDIT_COLS: &[Col] = &[
+        ID,
+        CREATED_AT,
+        CREATED_BY,
+        col("priceId", "PRICE_ID", Kind::Id, false),
+        col("billingConfigId", "BILLING_CONFIG_ID", Kind::Id, false),
+        col("clientId", "CLIENT_ID", Kind::Id, false),
+        col("meterKey", "METER_KEY", Kind::Str, false),
+        col("action", "ACTION", Kind::Enum(AUDIT_ACTIONS), false),
+        col("oldValue", "OLD_VALUE", Kind::Json, true),
+        col("newValue", "NEW_VALUE", Kind::Json, true),];
+
+pub static CLIENT_PRICE_AUDIT: Schema = Schema { table: "security_client_meter_price_audit", pojo: "ClientMeterPriceAudit", cols: CLIENT_PRICE_AUDIT_COLS };
+
+/// `security_whatsapp_usage` (V93): one WhatsApp message, priced when it was charged.
+const WA_USAGE_COLS: &[Col] = &[
+        ID,
+        CREATED_AT,
+        UPDATED_AT,
+        col("clientId", "CLIENT_ID", Kind::Id, false),
+        col("appId", "APP_ID", Kind::Id, false),
+        col("billingConfigId", "BILLING_CONFIG_ID", Kind::Id, false),
+        col("meterId", "METER_ID", Kind::Id, false),
+        col("messageId", "MESSAGE_ID", Kind::Str, false),
+        col("providerAccount", "PROVIDER_ACCOUNT", Kind::Str, true),
+        col("phoneNumberId", "PHONE_NUMBER_ID", Kind::Str, true),
+        col("recipientMarket", "RECIPIENT_MARKET", Kind::Str, true),
+        col("category", "CATEGORY", Kind::Str, true),
+        col("pricingModel", "PRICING_MODEL", Kind::Str, true),
+        col("pricingType", "PRICING_TYPE", Kind::Str, true),
+        col("templateName", "TEMPLATE_NAME", Kind::Str, true),
+        col("billable", "BILLABLE", Kind::Byte, false),
+        col("deliveryStatus", "DELIVERY_STATUS", Kind::Str, false),
+        col("sentAt", "SENT_AT", Kind::Ts, false),
+        col("statusAt", "STATUS_AT", Kind::Ts, true),
+        col("accountMode", "ACCOUNT_MODE", Kind::Enum(ACCOUNT_MODES), false),
+        col("chargeMode", "CHARGE_MODE", Kind::Enum(CHARGE_MODES), false),
+        col("chargeState", "CHARGE_STATE", Kind::Enum(WA_CHARGE_STATES), false),
+        col("providerCost", "PROVIDER_COST", Kind::Dec, true),
+        col("providerCurrency", "PROVIDER_CURRENCY", Kind::Str, true),
+        col("rateId", "RATE_ID", Kind::Id, true),
+        col("cost", "COST", Kind::Dec, true),
+        col("markup", "MARKUP", Kind::Dec, true),
+        col("price", "PRICE", Kind::Dec, true),
+        col("taxPercent", "TAX_PERCENT", Kind::Dec, true),
+        col("tax", "TAX", Kind::Dec, true),
+        col("total", "TOTAL", Kind::Dec, true),
+        col("currency", "CURRENCY", Kind::Str, false),];
+
+pub static WA_USAGE: Schema = Schema { table: "security_whatsapp_usage", pojo: "WhatsAppUsage", cols: WA_USAGE_COLS };
+
+/// `security_whatsapp_provider_cost` (V93): what Meta reports it charged, for reconciliation.
+const WA_PROVIDER_COST_COLS: &[Col] = &[
+        ID,
+        CREATED_AT,
+        CREATED_BY,
+        UPDATED_AT,
+        col("providerAccount", "PROVIDER_ACCOUNT", Kind::Str, false),
+        col("usageDate", "USAGE_DATE", Kind::Date, false),
+        col("market", "MARKET", Kind::Str, false),
+        col("category", "CATEGORY", Kind::Str, false),
+        col("volume", "VOLUME", Kind::Int, false),
+        col("cost", "COST", Kind::Dec, false),
+        col("currency", "CURRENCY", Kind::Str, false),
+        col("source", "SOURCE", Kind::Str, false),];
+
+pub static WA_PROVIDER_COST: Schema = Schema { table: "security_whatsapp_provider_cost", pojo: "WhatsAppProviderCost", cols: WA_PROVIDER_COST_COLS };
+
 /// One value of a row.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Val {
@@ -679,7 +797,7 @@ fn decimal_filter(f: &Filter, table: &Table, col: &str) -> Result<Option<Sql>, I
 pub mod sql {
     use super::*;
 
-    fn select_list(s: &Schema) -> String {
+    pub(crate) fn select_list(s: &Schema) -> String {
         s.cols
             .iter()
             .map(|c| match c.kind {
@@ -785,6 +903,15 @@ pub mod sql {
 
     /// `insertInto(table).set(record)`: every set column, NULLs for NOT NULL columns left out.
     pub async fn insert(c: &mut MySqlConnection, rec: &Rec) -> AuthResult<u64> {
+        insert_as(c, rec, "INSERT INTO").await
+    }
+
+    /// [`insert`] as `INSERT IGNORE`: 0 when a unique key already holds the row.
+    pub async fn insert_ignore(c: &mut MySqlConnection, rec: &Rec) -> AuthResult<u64> {
+        insert_as(c, rec, "INSERT IGNORE INTO").await
+    }
+
+    async fn insert_as(c: &mut MySqlConnection, rec: &Rec, verb: &str) -> AuthResult<u64> {
         let s = rec.schema;
         let cols: Vec<(&Col, &Val)> = s
             .cols
@@ -792,7 +919,7 @@ pub mod sql {
             .zip(&rec.vals)
             .filter(|(col, v)| col.name != "ID" && !(matches!(v, Val::Null) && !col.nullable))
             .collect();
-        let mut qb: QueryBuilder<MySql> = QueryBuilder::new(format!("INSERT INTO {} (", s.table));
+        let mut qb: QueryBuilder<MySql> = QueryBuilder::new(format!("{verb} {} (", s.table));
         qb.push(cols.iter().map(|(c, _)| c.name).collect::<Vec<_>>().join(", "));
         qb.push(") VALUES (");
         for (i, (_, v)) in cols.iter().enumerate() {

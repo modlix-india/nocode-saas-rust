@@ -15,6 +15,7 @@ pub mod profiles;
 pub mod roles;
 pub mod users;
 pub mod users_admin;
+pub mod whatsapp;
 
 use sqlx::mysql::MySqlPool;
 use sqlx::{MySql, QueryBuilder};
