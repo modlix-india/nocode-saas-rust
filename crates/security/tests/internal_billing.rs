@@ -421,6 +421,27 @@ impl BillingStore for FakeBilling {
         i.set("status", Val::Str(status.into()));
         Ok(1)
     }
+    async fn cancel_plan_invoices(&self, client_id: u64, app_id: u64, wallet_plan_id: u64) -> AuthResult<security::data::billing::PlanChangeCancel> {
+        let prefix = security::data::billing::plan_invoice_key_prefix(client_id, app_id, wallet_plan_id);
+        let mut b = self.b.lock().unwrap();
+        let mut ids = vec![];
+        for i in b.invoices.iter_mut() {
+            let open = i.u64("clientId") == Some(client_id)
+                && i.u64("appId") == Some(app_id)
+                && i.str("kind") == Some("MONTHLY")
+                && i.str("status") == Some("PENDING")
+                && i.str("periodKey").is_some_and(|k| k.starts_with(&prefix));
+            if open {
+                i.set("status", Val::Str("CANCELLED".into()));
+                ids.push(i.id().unwrap_or(0));
+            }
+        }
+        for r in b.usage.iter_mut().filter(|r| r.invoice.is_some_and(|id| ids.contains(&id))) {
+            r.invoice = None;
+        }
+        // The credit take-back is covered by admin_billing's books.
+        Ok(security::data::billing::PlanChangeCancel { invoices: ids, ..Default::default() })
+    }
     async fn earliest_unbilled(&self, client_id: u64, app_id: u64) -> AuthResult<Option<NaiveDate>> {
         let b = self.b.lock().unwrap();
         Ok(b.usage.iter().filter(|r| r.u.client_id == client_id && r.u.app_id == app_id && r.invoice.is_none()).map(|r| r.u.date).min())
@@ -1711,6 +1732,38 @@ async fn pending_monthly_invoices_past_due_become_overdue_once() {
     // The next run finds nothing new.
     w.internal.mark_overdue(&system(), today()).await.unwrap();
     assert_eq!(w.events.events.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_plan_invoice_gives_its_usage_back_and_never_turns_overdue() {
+    // LZT-2524: the PENDING invoice of a replaced plan period is cancelled; the usage it billed is
+    // unbilled again (the next invoice takes it), and the overdue pass leaves it alone.
+    let w = world();
+    let key = |wp: u64| Val::Str(format!("{M_CLIENT}:{APP}:wp{wp}:2026-09-01:2026-09-01"));
+    {
+        let mut b = w.b();
+        b.invoices.push(monthly_invoice(1, "PENDING", date(2026, 9, 16)).with("periodKey", key(7)));
+        b.invoices.push(monthly_invoice(2, "OVERDUE", date(2026, 9, 16)).with("periodKey", key(7)));
+        b.invoices.push(monthly_invoice(3, "PENDING", date(2026, 9, 16)).with("periodKey", key(70)));
+    }
+    invoice_world(&w);
+    for r in w.b().usage.iter_mut() {
+        r.invoice = Some(1);
+    }
+    let ids = w.internal.billing.cancel_plan_invoices(M_CLIENT, APP, 7).await.unwrap().invoices;
+    assert_eq!(ids, vec![1]);
+    {
+        let b = w.b();
+        let statuses: Vec<&str> = b.invoices.iter().map(|i| i.str("status").unwrap()).collect();
+        assert_eq!(statuses, ["CANCELLED", "OVERDUE", "PENDING"]);
+        assert!(!b.usage.is_empty() && b.usage.iter().all(|r| r.invoice.is_none()), "the usage is unbilled again");
+    }
+    w.internal.mark_overdue(&system(), today()).await.unwrap();
+    let statuses: Vec<String> = w.b().invoices.iter().map(|i| i.str("status").unwrap().to_string()).collect();
+    assert_eq!(statuses, ["CANCELLED", "OVERDUE", "OVERDUE"]);
+    assert_eq!(w.event_names(), vec![INVOICE_OVERDUE.to_string()], "one mail, for invoice 3 only");
+    // Nothing left to cancel the second time.
+    assert!(w.internal.billing.cancel_plan_invoices(M_CLIENT, APP, 7).await.unwrap().invoices.is_empty());
 }
 
 // ---------------------------------------------------------------------------------------------

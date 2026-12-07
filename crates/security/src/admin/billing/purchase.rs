@@ -428,7 +428,7 @@ impl Billing<'_> {
         Ok(Some(self.checkout_order(ca, &invoice, &config, Some(&buyer)).await?))
     }
 
-    /// `repay`: a fresh order for the caller's PENDING or FAILED invoice.
+    /// `repay`: a fresh order for the caller's PENDING, FAILED or OVERDUE invoice (never a CANCELLED one).
     pub async fn repay(&self, ca: &ContextAuth, invoice_id: Option<u64>) -> AuthResult<Option<Value>> {
         let invoice = self.read(&INVOICE, invoice_id).await?;
         if !ca.is_system_client() && Some(ca.user.client_id()) != invoice.u64("clientId") {
@@ -538,8 +538,13 @@ impl Billing<'_> {
         response.insert("webhook".into(), Value::Object(payload.clone()));
         payment.set("response", Val::Json(Value::Object(response)));
         payment.set("status", Val::Str("FAILED".into()));
-        invoice.set("status", Val::Str("FAILED".into()));
         self.update_row(&payment).await?;
+        // A cancelled invoice (its plan was replaced, LZT-2524) stays cancelled: a late failure of an
+        // order made before does not make it payable again.
+        if invoice.str("status") == Some("CANCELLED") {
+            return Ok(());
+        }
+        invoice.set("status", Val::Str("FAILED".into()));
         self.update_row(&invoice).await?;
         self.raise_invoice_event(ca, &invoice, super::invoices::INVOICE_PAYMENT_FAILED).await
     }

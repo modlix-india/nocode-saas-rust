@@ -547,6 +547,61 @@ impl BillingStore for FakeBooks {
         let Some(i) = self.one(&INVOICE, invoice_id) else { return Ok(0) };
         AdminBillingStore::update(self, &i.with("status", Val::Str(status.into()))).await
     }
+    async fn cancel_plan_invoices(&self, client_id: u64, app_id: u64, wallet_plan_id: u64) -> AuthResult<security::data::billing::PlanChangeCancel> {
+        use security::data::billing::{plan_invoice_key_prefix, take_back, PlanChangeCancel, PLAN_CHANGE_TAKE_BACK_REASON};
+        let prefix = plan_invoice_key_prefix(client_id, app_id, wallet_plan_id);
+        let mut out = PlanChangeCancel::default();
+        for i in self.all(&INVOICE) {
+            let open = i.u64("clientId") == Some(client_id)
+                && i.u64("appId") == Some(app_id)
+                && i.str("kind") == Some("MONTHLY")
+                && i.str("status") == Some("PENDING")
+                && i.str("periodKey").is_some_and(|k| k.starts_with(&prefix));
+            if open {
+                out.invoices.push(i.id().unwrap_or(0));
+                AdminBillingStore::update(self, &i.with("status", Val::Str("CANCELLED".into()))).await?;
+            }
+        }
+        let wallet = self.all(&WALLET).into_iter().find(|w| w.u64("clientId") == Some(client_id) && w.u64("appId") == Some(app_id));
+        let (false, Some(wallet)) = (out.invoices.is_empty(), wallet) else { return Ok(out) };
+        let wallet_id = wallet.id().unwrap_or(0);
+        let mut balance = wallet.dec("balance").unwrap_or(Dec::ZERO);
+        let period_lots: Vec<u64> = self
+            .all(&LOT)
+            .iter()
+            .filter(|l| l.str("source") == Some("PLAN") && l.str("referenceType") == Some("WALLET_PLAN") && l.u64("referenceId") == Some(wallet_plan_id))
+            .filter_map(|l| l.id())
+            .collect();
+        let mut lots: Vec<Lot> = self.open_lots_of(wallet_id).into_iter().filter(|l| period_lots.contains(&l.id)).collect();
+        lots.sort_by_key(|l| l.id);
+        for (lot_id, take) in take_back(&lots, balance) {
+            let t = Txn {
+                wallet_id,
+                kind: "EXPIRE",
+                tokens: take,
+                balance_after: balance.sub(take),
+                app_id: Some(app_id),
+                idempotency_key: format!("plan-change:{wallet_plan_id}:{lot_id}"),
+                reference_type: Some("LOT".into()),
+                reference_id: Some(lot_id),
+                reason: PLAN_CHANGE_TAKE_BACK_REASON.into(),
+                ..Default::default()
+            };
+            if self.txn_used(&t) {
+                continue;
+            }
+            self.put(txn_rec(&t));
+            let left = lots.iter().find(|l| l.id == lot_id).map(|l| l.tokens_left).unwrap_or(Dec::ZERO);
+            self.set_lot_left(lot_id, left.sub(take));
+            self.credit_balance(wallet_id, Dec::ZERO.sub(take)).await?;
+            balance = balance.sub(take);
+            out.credits_taken_back = out.credits_taken_back.add(take);
+        }
+        if out.credits_taken_back.signum() > 0 {
+            out.balance_after = Some(balance);
+        }
+        Ok(out)
+    }
     async fn earliest_unbilled(&self, _client_id: u64, _app_id: u64) -> AuthResult<Option<NaiveDate>> {
         Ok(None)
     }
@@ -927,6 +982,10 @@ async fn repay_only_the_callers_pending_or_failed_invoice() {
     w.books.put(inv("OVERDUE", 4).with("bundleId", Val::Null).with("kind", Val::Str("MONTHLY".into())));
     let r = b.repay(&buyer(), Some(4)).await.unwrap().unwrap();
     assert_eq!((r["invoiceId"].as_u64(), r["amount"].as_i64(), r["keyId"].as_str()), (Some(4), Some(1180), Some("rzp_test_key")));
+    // A cancelled one (its plan was replaced, LZT-2524) is never paid.
+    w.books.put(inv("CANCELLED", 6).with("bundleId", Val::Null).with("kind", Val::Str("MONTHLY".into())));
+    let e = b.repay(&buyer(), Some(6)).await.unwrap_err();
+    assert_eq!((e.status(), e.message()), (StatusCode::BAD_REQUEST, "Required params {invoice (already CANCELLED)} for $ not found".into()));
     // One from a seller without a config.
     w.books.put(inv("PENDING", 5).with("bundleId", Val::Null).with("sellerClientId", Val::Id(STRANGER)));
     assert_eq!(b.repay(&buyer(), Some(5)).await.unwrap_err().message(), "Required params {billing config} for $ not found");
@@ -1095,6 +1154,14 @@ async fn a_failed_payment_fails_its_invoice_and_says_so() {
     assert_eq!((data["status"].as_str(), data["paidOn"].as_str()), (Some("FAILED"), Some("")));
     // LZT-2003: the failed webhook is saved, so the mail knows the billing e-mail typed at checkout.
     assert_eq!(data["billingEmail"].as_str(), Some("typed@example.com"));
+    // LZT-2524: a late failure on a cancelled invoice fails the payment only; the invoice stays cancelled.
+    let w = webhook_world(None);
+    let cancelled = w.books.one(&INVOICE, INVOICE_ID).unwrap().with("status", Val::Str("CANCELLED".into()));
+    AdminBillingStore::update(&*w.books, &cancelled).await.unwrap();
+    w.billing().webhook(&ContextAuth::default(), body, Some(&sign(body))).await.unwrap();
+    assert_eq!(w.books.all(&PAYMENT).pop().unwrap().str("status"), Some("FAILED"));
+    assert_eq!(w.books.one(&INVOICE, INVOICE_ID).unwrap().str("status"), Some("CANCELLED"));
+    assert!(w.events.events.lock().unwrap().is_empty());
     // An order.paid of the Checkout flow settles by the order id.
     let w = webhook_world(None);
     let body = r#"{"event":"order.paid","payload":{"order":{"entity":{"id":"plink_1"}},"payment":{"entity":{"id":"pay_o","amount":0}}}}"#;
@@ -1833,6 +1900,80 @@ async fn a_buyer_subscribes_to_a_wallet_plan_it_can_pay_and_cancels_it() {
     let other = w.books.put(plan_rec(999, "x", "X"));
     assert_eq!(b.cancel_plan(&buyer(), Some("crm"), other.id()).await.unwrap_err().status(), StatusCode::BAD_REQUEST);
     assert_eq!(b.cancel_plan(&stranger(), Some("crm"), None).await.unwrap_err().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_plan_change_cancels_the_unpaid_invoice_of_the_plan_it_replaces() {
+    // LZT-2524: a buyer took several plans in a day; each raised a full invoice and the replaced
+    // ones stayed due, turned overdue and paused AI. Now the change cancels the replaced period's
+    // PENDING invoice; other invoices are left as they are.
+    let w = world();
+    w.books.put(config_rec("18"));
+    let credits = |r: Rec, n: &str| r.with("includedTokens", Val::Dec(d(n))).with("includedTokensRecurring", Val::Int(1));
+    let starter = w.books.put(credits(plan_rec(CONFIG_ID, "starter", "Starter").with("paymentMode", Val::Str("WALLET".into())), "10"));
+    let growth = w.books.put(credits(plan_rec(CONFIG_ID, "growth", "Growth").with("paymentMode", Val::Str("WALLET".into())), "30"));
+    let b = w.billing();
+    // Credits bought before: never taken back.
+    let wallet_id = { b.subscribe(&buyer(), starter.id().unwrap()).await.unwrap(); wallet_of(&w).unwrap().id().unwrap() };
+    let old_wp = w.books.all(&WALLET_PLAN).pop().unwrap().id().unwrap();
+    w.books.put(
+        Rec::new(&LOT)
+            .with("walletId", Val::Id(wallet_id))
+            .with("source", Val::Str("PURCHASE".into()))
+            .with("tokensAdded", Val::Dec(d("5")))
+            .with("tokensLeft", Val::Dec(d("5"))),
+    );
+    w.books.credit_balance(wallet_id, d("5")).await.unwrap();
+    // 4 of Starter's 10 plan credits spent.
+    let balance = |w: &World| wallet_of(w).unwrap().dec("balance").unwrap().to_string();
+    assert_eq!(balance(&w), "15");
+    let starter_lot = w.books.all(&LOT).into_iter().find(|l| l.str("source") == Some("PLAN")).unwrap().id().unwrap();
+    w.books.set_lot_left(starter_lot, d("6"));
+    w.books.credit_balance(wallet_id, d("-4")).await.unwrap();
+    let monthly = |id: u64, status: &str, wp: u64| {
+        Rec::new(&INVOICE)
+            .with("id", Val::Id(id))
+            .with("kind", Val::Str("MONTHLY".into()))
+            .with("status", Val::Str(status.into()))
+            .with("clientId", Val::Id(M_CLIENT))
+            .with("sellerClientId", Val::Id(C_CLIENT))
+            .with("appId", Val::Id(APP))
+            .with("periodKey", Val::Str(format!("{M_CLIENT}:{APP}:wp{wp}:2026-10-15:2026-10-15")))
+            .with("dueDate", Val::Date(NaiveDate::from_ymd_opt(2026, 10, 30).unwrap()))
+            .with("totalAmount", Val::Dec(d("258.42")))
+    };
+    // The replaced period's unpaid invoice; one of an older period; one of a period whose id starts
+    // the same (wp<id>0); a paid one of the replaced period.
+    w.books.put(monthly(801, "PENDING", old_wp));
+    w.books.put(monthly(802, "PENDING", old_wp + 1000));
+    w.books.put(monthly(803, "PENDING", old_wp * 10));
+    w.books.put(monthly(804, "PAID", old_wp));
+    let v = b.subscribe(&buyer(), growth.id().unwrap()).await.unwrap();
+    assert_eq!(v["cancelledInvoiceIds"], json!([801]));
+    // What is left of Starter's credits (6 of 10) goes back; the bought 5 stay; Growth gives its 30.
+    assert_eq!(v["creditsTakenBack"], "6");
+    assert_eq!(balance(&w), "35");
+    let back = w.books.all(&TXN).into_iter().find(|t| t.str("type") == Some("EXPIRE")).unwrap();
+    assert_eq!((back.str("idempotencyKey"), back.dec("tokens").map(|x| x.to_string())), (Some(format!("plan-change:{old_wp}:{starter_lot}").as_str()), Some("6".into())));
+    assert_eq!(w.books.one(&LOT, starter_lot).unwrap().dec("tokensLeft").map(|x| x.to_string()), Some("0".into()));
+    let status = |id: u64| w.books.one(&INVOICE, id).unwrap().str("status").map(str::to_string);
+    assert_eq!(
+        [status(801), status(802), status(803), status(804)],
+        [Some("CANCELLED".into()), Some("PENDING".into()), Some("PENDING".into()), Some("PAID".into())]
+    );
+    // A cancelled invoice never turns overdue and does not pause AI.
+    let later = NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+    w.internal.mark_overdue(&system(), later).await.unwrap();
+    assert_eq!(status(801), Some("CANCELLED".into()));
+    assert_eq!(status(802), Some("OVERDUE".into()));
+    let overdue_events = w.events.events.lock().unwrap().iter().filter(|e| e.event_name == "INVOICE_OVERDUE").count();
+    assert_eq!(overdue_events, 2, "802 and 803 only");
+    AdminBillingStore::update(&*w.books, &w.books.one(&INVOICE, 802).unwrap().with("status", Val::Str("PAID".into()))).await.unwrap();
+    AdminBillingStore::update(&*w.books, &w.books.one(&INVOICE, 803).unwrap().with("status", Val::Str("PAID".into()))).await.unwrap();
+    assert!(!w.books.has_overdue_invoice(M_CLIENT, APP).await.unwrap());
+    // Taking the same plan again changes nothing and cancels nothing.
+    let v = b.subscribe(&buyer(), growth.id().unwrap()).await.unwrap();
+    assert_eq!((v["unchanged"].as_bool(), v.get("cancelledInvoiceIds")), (Some(true), None));
 }
 
 #[tokio::test]
