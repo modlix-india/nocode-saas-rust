@@ -6,7 +6,7 @@
 //! How a message is charged is `crate::internal::whatsapp`.
 
 use axum::http::StatusCode;
-use chrono::{NaiveDate, NaiveDateTime};
+use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value};
 
 use super::service::{forbidden, pre_authorize, Billing, APPLICATION_CREATE, INVOICE_READ, ROLE_OWNER};
@@ -73,11 +73,32 @@ pub struct UsageQuery {
     pub category: Option<String>,
     pub status: Option<String>,
     pub charge_state: Option<String>,
+    /// THIS_MONTH (the default), LAST_MONTH, LAST_7, LAST_30 or ALL, when no dates are given.
+    pub period: Option<String>,
     pub page: i64,
     pub size: i64,
 }
 
 impl UsageQuery {
+    /// The dates of the named period when none are given (`to` is exclusive).
+    pub fn resolved(mut self, today: NaiveDate) -> Self {
+        if self.from.is_some() || self.to.is_some() {
+            return self;
+        }
+        let first = today.with_day0(0).unwrap_or(today);
+        let tomorrow = today + chrono::Duration::days(1);
+        let (from, to) = match self.period.as_deref() {
+            Some("ALL") => (None, None),
+            Some("LAST_MONTH") => (first.checked_sub_months(chrono::Months::new(1)), Some(first)),
+            Some("LAST_7") => (Some(today - chrono::Duration::days(6)), Some(tomorrow)),
+            Some("LAST_30") => (Some(today - chrono::Duration::days(29)), Some(tomorrow)),
+            _ => (Some(first), Some(tomorrow)),
+        };
+        self.from = from;
+        self.to = to;
+        self
+    }
+
     pub fn of(m: &Map<String, Value>) -> Self {
         let n = |k: &str| m.get(k).and_then(|v| v.as_i64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())));
         Self {
@@ -90,6 +111,7 @@ impl UsageQuery {
             category: str_of(m, "category").map(str::to_ascii_uppercase),
             status: str_of(m, "status").map(str::to_ascii_lowercase),
             charge_state: str_of(m, "chargeState").map(str::to_ascii_uppercase),
+            period: str_of(m, "period").map(str::to_ascii_uppercase),
             page: n("page").unwrap_or(0).max(0),
             size: n("size").unwrap_or(50).clamp(1, 500),
         }
@@ -312,6 +334,7 @@ impl Billing<'_> {
                 m.insert("markup".into(), num(d));
             }
             m.insert("enabled".into(), Value::Bool(r.int("enabled").unwrap_or(1) != 0));
+            m.insert("marketsText".into(), Value::String(str_list(r.get("markets")).join(", ")));
             m.insert("clientCode".into(), Value::String(code));
             m.insert("clientName".into(), Value::String(name));
         }
@@ -512,6 +535,7 @@ impl Billing<'_> {
 
     /// The totals (all, by category, and by client for the seller) and one page of messages.
     pub async fn wa_usage(&self, ca: &ContextAuth, q: &UsageQuery) -> AuthResult<Value> {
+        let q = &q.clone().resolved(self.today());
         let scope = self.wa_scope(ca, q.app_code.as_deref(), q.client_id, q.client_code.as_deref()).await?;
         let us = Self::usage_scope(&scope, q);
         let db = &self.internal.db;
@@ -539,6 +563,8 @@ impl Billing<'_> {
         Ok(Obj::new()
             .put("currency", scope.config.str("currency").unwrap_or(""))
             .put("seller", scope.seller)
+            .put("from", q.from.map(|d| d.to_string()))
+            .put("to", q.to.map(|d| (d - chrono::Duration::days(1)).to_string()))
             .put("totals", totals_json(&all))
             .put("byCategory", Value::Array(by_category.iter().map(totals_json).collect()))
             .put("byClient", Value::Array(by_client))
@@ -552,6 +578,7 @@ impl Billing<'_> {
     /// The report as an Excel workbook: a summary sheet, one by client (the seller), one with
     /// every message (at most [`EXPORT_LIMIT`]).
     pub async fn wa_export(&self, ca: &ContextAuth, q: &UsageQuery) -> AuthResult<Vec<u8>> {
+        let q = &q.clone().resolved(self.today());
         let scope = self.wa_scope(ca, q.app_code.as_deref(), q.client_id, q.client_code.as_deref()).await?;
         let us = Self::usage_scope(&scope, q);
         let db = &self.internal.db;
@@ -694,6 +721,7 @@ impl Billing<'_> {
             }
             out.push(
                 Obj::new()
+                    .put("key", format!("{}:{}:{}", r.provider_account, r.day, r.category))
                     .put("providerAccount", r.provider_account.as_str())
                     .put("day", r.day.to_string())
                     .put("category", r.category.as_str())
@@ -812,5 +840,12 @@ mod tests {
         assert_eq!(q.client_id, Some(7));
         assert_eq!(q.category.as_deref(), Some("MARKETING"));
         assert_eq!(q.size, 500);
+        let today = NaiveDate::from_ymd_opt(2026, 12, 7).unwrap();
+        let p = |x: &str| UsageQuery::of(json!({"period": x}).as_object().unwrap()).resolved(today);
+        assert_eq!((p("THIS_MONTH").from, p("THIS_MONTH").to), (NaiveDate::from_ymd_opt(2026, 12, 1), NaiveDate::from_ymd_opt(2026, 12, 8)));
+        assert_eq!((p("LAST_MONTH").from, p("LAST_MONTH").to), (NaiveDate::from_ymd_opt(2026, 11, 1), NaiveDate::from_ymd_opt(2026, 12, 1)));
+        assert_eq!(p("LAST_7").from, NaiveDate::from_ymd_opt(2026, 12, 1));
+        assert_eq!((p("ALL").from, p("ALL").to), (None, None));
+        assert_eq!(q.clone().resolved(today).from, q.from, "given dates win");
     }
 }
