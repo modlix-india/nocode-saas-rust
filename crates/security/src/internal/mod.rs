@@ -14,6 +14,7 @@ pub mod scope;
 pub mod ssl;
 pub mod urls;
 pub mod users;
+pub mod whatsapp;
 
 use std::sync::Arc;
 
