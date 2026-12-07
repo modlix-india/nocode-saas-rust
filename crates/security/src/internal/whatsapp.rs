@@ -580,7 +580,7 @@ mod tests {
             .with("accountMode", Val::Str("PLATFORM_PAYS".into()))
             .with("chargeMode", Val::Str("INVOICE".into()))
             .with("priceMode", Val::Str("MARKUP".into()))
-            .with("markets", Val::Json(json!(["91", 971])))
+            .with("markets", Val::Json(json!({"codes": ["91", 971]})))
             .with("status", Val::Str("ACTIVE".into()));
         let t = Terms::of(Some(&r));
         assert!(t.platform_pays && t.invoiced);
