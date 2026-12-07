@@ -327,15 +327,25 @@ impl Internal {
                 });
             }
         }
-        // A free default plan is never invoiced for usage: past its caps the actions are refused.
-        if plan.is_some_and(|p| p.is_default && p.price_amount.signum() == 0 && p.price_tokens.signum() == 0) {
-            return Ok(lines);
-        }
         let Some(from) = self.billing.earliest_unbilled(client_id, config.app_id).await? else { return Ok(lines) };
         if from >= usage_to {
             return Ok(lines);
         }
-        let meters: Vec<Meter> = self.billing.meters_of_config(config.id).await?.into_iter().filter(|m| m.invoiced()).collect();
+        // WhatsApp of a client on the monthly invoice (its own terms, whatever its plan): one line
+        // per category, the messages already priced (LZT-2889).
+        let whatsapp = self.whatsapp_invoice_lines(config, client_id, from, usage_to).await?;
+        // A free default plan is never invoiced for usage: past its caps the actions are refused.
+        if plan.is_some_and(|p| p.is_default && p.price_amount.signum() == 0 && p.price_tokens.signum() == 0) {
+            lines.extend(whatsapp);
+            return Ok(lines);
+        }
+        let meters: Vec<Meter> = self
+            .billing
+            .meters_of_config(config.id)
+            .await?
+            .into_iter()
+            .filter(|m| m.invoiced() && m.key != crate::data::billing::platform_meter::WHATSAPP)
+            .collect();
         for m in meters {
             let t = terms(&m, plan);
             if t.hard_cap.is_some() {
@@ -383,6 +393,7 @@ impl Internal {
                 });
             }
         }
+        lines.extend(whatsapp);
         Ok(lines)
     }
 
@@ -408,10 +419,13 @@ impl Internal {
             .or_else(|| buyer.as_ref().and_then(|b| b.name.clone()));
         let s = |v: Option<String>| v.map(Val::Str).unwrap_or(Val::Null);
         let usage_key = period_key(client_id, config.app_id, fee.as_ref(), usage_to);
+        // An invoice with WhatsApp on it waits for the seller's admin to check the usage and
+        // charges (UNDER_REVIEW); approving it makes it PENDING and tells the buyer (LZT-2889).
+        let review = lines.iter().any(|l| l.description.starts_with(crate::internal::whatsapp::LINE_PREFIX));
         let invoice = Rec::new(&INVOICE)
             .with("invoiceNumber", Val::Str(String::new()))
             .with("invoiceDate", Val::Ts(self.auth.clock.utc()))
-            .with("status", Val::Str("PENDING".into()))
+            .with("status", Val::Str(if review { "UNDER_REVIEW" } else { "PENDING" }.into()))
             .with("kind", Val::Str("MONTHLY".into()))
             .with("periodStart", Val::Date(from))
             .with("periodEnd", Val::Date(to))
@@ -457,7 +471,9 @@ impl Internal {
                 self.billing.mark_invoiced(client_id, config.app_id, from.min(usage_to), usage_to, id).await?;
             }
         }
-        self.raise_invoice_notice(ca, INVOICE_ISSUED, &saved).await;
+        if !review {
+            self.raise_invoice_notice(ca, INVOICE_ISSUED, &saved).await;
+        }
         Ok(Some(saved))
     }
 
