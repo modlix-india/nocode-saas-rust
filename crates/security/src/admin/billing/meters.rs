@@ -320,7 +320,7 @@ impl Billing<'_> {
     /// A buyer moves its own client onto a plan of the config that governs it, from today. A
     /// WALLET plan is paid from the wallet now (400 without enough credits); an INVOICE plan with a
     /// price raises its first invoice now (with any usage not invoiced yet), to pay through
-    /// `billing/repay`.
+    /// `billing/repay`. The PENDING invoice of the plan period it replaces is cancelled (LZT-2524).
     pub async fn subscribe(&self, ca: &ContextAuth, plan_id: u64) -> AuthResult<Value> {
         let rec = self.read(&PLAN, Some(plan_id)).await?;
         let Some(plan) = self.internal.billing.plan_by_id(plan_id).await? else { return Err(params_not_found("plan")) };
@@ -334,7 +334,8 @@ impl Billing<'_> {
             return Err(forbidden("this plan (it is not offered to your client)"));
         }
         let Some(wallet) = self.internal.wallet_ready(ca, client, config.app_id, Some(&config), true).await? else { return Err(params_not_found("wallet")) };
-        if let Some(wp) = self.internal.billing.wallet_plan(wallet.id).await? {
+        let replaced = self.internal.billing.wallet_plan(wallet.id).await?;
+        if let Some(wp) = &replaced {
             if wp.plan_id == plan.id && wp.auto_renew {
                 return Ok(Obj::new().put("planId", plan.id).put("unchanged", true).build());
             }
@@ -346,6 +347,13 @@ impl Billing<'_> {
         // Usage so far was made on the plan the client is leaving: priced on its terms.
         let before = self.internal.plan_of(&wallet).await?;
         let wp = self.internal.put_on_plan(ca, &wallet, &config, &plan, today, false).await?;
+        // The unpaid invoice of the period being replaced is cancelled, so it never turns overdue (LZT-2524);
+        // the usage it billed goes back to unbilled and lands on the new plan's invoice below, and what
+        // is left of the credits that period gave is taken back (Kiran, 7 Dec 2026).
+        let cancelled = match &replaced {
+            Some(old) => self.internal.billing.cancel_plan_invoices(client, config.app_id, old.id).await?,
+            None => Default::default(),
+        };
         let invoice = if plan.invoiced() {
             let fee = crate::internal::billing_cycle::Fee { plan: &plan, start: today, wallet_plan_id: wp };
             self.internal.raise_monthly_invoice(ca, &config, client, Some(fee), before.as_ref(), today).await?
@@ -357,6 +365,8 @@ impl Billing<'_> {
             .put("planId", plan.id)
             .put("walletPlanId", wp)
             .put("invoice", invoice.map(|i| i.to_json()).unwrap_or(Value::Null))
+            .put("cancelledInvoiceIds", Value::from(cancelled.invoices))
+            .put("creditsTakenBack", cancelled.credits_taken_back.to_string())
             .build())
     }
 

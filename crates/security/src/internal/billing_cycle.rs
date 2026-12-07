@@ -8,7 +8,8 @@
 //!    plan when the wallet cannot pay: `WALLET_PLAN_LAPSED`), moved to the next plan, or ended;
 //!    an INVOICE plan raises its invoice: the new period's fee and the ended period's usage;
 //! 4. on a config's invoice day: the usage of clients not on an invoiced plan;
-//! 5. PENDING monthly invoices past their due date marked OVERDUE (`INVOICE_OVERDUE`).
+//! 5. PENDING monthly invoices past their due date marked OVERDUE (`INVOICE_OVERDUE`). A CANCELLED
+//!    invoice (its plan period was replaced by a plan change, LZT-2524) is never marked.
 //!
 //! A monthly invoice is never raised twice: its period key (client, app, period end) is unique.
 
@@ -560,6 +561,18 @@ mod tests {
         let (base, gst, total) = totals(&[line("40000"), line("2500.50")], d("18"));
         assert_eq!((base.to_string(), gst.to_string(), total.to_string()), ("42500.50".into(), "7650.09".into(), "50150.59".into()));
         assert_eq!(totals(&[], d("18")).2.signum(), 0);
+    }
+
+    #[test]
+    fn a_plan_invoice_key_starts_with_its_wallet_plan_prefix() {
+        let plan = crate::data::billing::Plan::default();
+        let fee = Fee { plan: &plan, start: NaiveDate::from_ymd_opt(2026, 11, 18).unwrap(), wallet_plan_id: 2 };
+        let key = period_key(4510, 813, Some(&fee), NaiveDate::from_ymd_opt(2026, 11, 18).unwrap());
+        assert_eq!(key, "4510:813:wp2:2026-11-18:2026-11-18");
+        assert!(key.starts_with(&crate::data::billing::plan_invoice_key_prefix(4510, 813, 2)));
+        // wp2 is not wp20 (CHAND12 on dev had both).
+        let other = Fee { wallet_plan_id: 20, ..fee };
+        assert!(!period_key(4510, 813, Some(&other), fee.start).starts_with(&crate::data::billing::plan_invoice_key_prefix(4510, 813, 2)));
     }
 
     #[test]

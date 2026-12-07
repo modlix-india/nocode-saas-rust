@@ -523,6 +523,14 @@ pub trait BillingStore: Send + Sync {
     /// PENDING monthly invoices due before the day.
     async fn invoices_past_due(&self, day: NaiveDate) -> AuthResult<Vec<Rec>>;
     async fn set_invoice_status(&self, invoice_id: u64, status: &str) -> AuthResult<u64>;
+    /// A plan change (LZT-2524), in one transaction: the PENDING monthly invoices that charged the
+    /// fee of the wallet plan period being replaced become CANCELLED, the usage they billed goes back
+    /// to unbilled (the next invoice bills it), and, when one was cancelled, what is left of the
+    /// credits that period gave is taken back (an EXPIRE ledger row per lot; spent credits stay
+    /// spent). An already OVERDUE invoice is left due (Kiran, 7 Dec 2026).
+    async fn cancel_plan_invoices(&self, _client_id: u64, _app_id: u64, _wallet_plan_id: u64) -> AuthResult<PlanChangeCancel> {
+        Ok(PlanChangeCancel::default())
+    }
     /// The first day of (client, app) usage not invoiced yet.
     async fn earliest_unbilled(&self, client_id: u64, app_id: u64) -> AuthResult<Option<NaiveDate>>;
     /// A gauge's month-units over [from, to): each day's count above the free quantity divided by
@@ -541,6 +549,43 @@ pub trait BillingStore: Send + Sync {
     async fn active_wallet_plans(&self) -> AuthResult<Vec<WalletPlan>> {
         self.wallet_plans_due(NaiveDate::from_ymd_opt(9999, 12, 31).unwrap_or_default()).await
     }
+}
+
+/// What a plan change cancelled (`BillingStore::cancel_plan_invoices`).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PlanChangeCancel {
+    /// The invoices now CANCELLED.
+    pub invoices: Vec<u64>,
+    /// The replaced period's credits taken back, and the balance after (when any were).
+    pub credits_taken_back: Dec,
+    pub balance_after: Option<Dec>,
+}
+
+/// The ledger reason of a take-back.
+pub const PLAN_CHANGE_TAKE_BACK_REASON: &str = "plan credits taken back: the plan changed before its invoice was paid";
+
+/// How much of each lot a plan change takes back: what is left of it, never more than the balance
+/// holds (a balance in debt gives nothing back), lot by lot in order.
+pub fn take_back(lots: &[Lot], balance: Dec) -> Vec<(u64, Dec)> {
+    let mut room = balance.max(Dec::ZERO);
+    let mut out = Vec::new();
+    for l in lots {
+        if room.signum() <= 0 {
+            break;
+        }
+        let take = if l.tokens_left.cmp_value(&room) == std::cmp::Ordering::Greater { room } else { l.tokens_left };
+        if take.signum() > 0 {
+            out.push((l.id, take));
+            room = room.sub(take);
+        }
+    }
+    out
+}
+
+/// The start of the period key of every monthly invoice that charges a wallet plan period's fee
+/// (`billing_cycle::period_key`: `<client>:<app>:wp<id>:<start>:<usage end>`).
+pub fn plan_invoice_key_prefix(client_id: u64, app_id: u64, wallet_plan_id: u64) -> String {
+    format!("{client_id}:{app_id}:wp{wallet_plan_id}:")
 }
 
 const CONFIG_COLUMNS: &str = "c.ID, c.CLIENT_ID, c.APP_ID, CAST(c.GST_PERCENTAGE AS CHAR) GST_PERCENTAGE, \
@@ -1144,6 +1189,69 @@ impl BillingStore for Db {
         Ok(r.rows_affected())
     }
 
+    async fn cancel_plan_invoices(&self, client_id: u64, app_id: u64, wallet_plan_id: u64) -> AuthResult<PlanChangeCancel> {
+        let mut conn = self.pool.acquire().await?;
+        let mut tx = conn.begin().await?;
+        let ids: Vec<u64> = sqlx::query_scalar(
+            "SELECT ID FROM security_invoice WHERE CLIENT_ID = ? AND APP_ID = ? AND KIND = 'MONTHLY' AND STATUS = 'PENDING' \
+             AND PERIOD_KEY LIKE ? ORDER BY ID FOR UPDATE",
+        )
+        .bind(client_id)
+        .bind(app_id)
+        .bind(plan_invoice_key_prefix(client_id, app_id, wallet_plan_id) + "%")
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut out = PlanChangeCancel::default();
+        for id in ids {
+            let r = sqlx::query("UPDATE security_invoice SET STATUS = 'CANCELLED' WHERE ID = ? AND STATUS = 'PENDING'").bind(id).execute(&mut *tx).await?;
+            if r.rows_affected() > 0 {
+                sqlx::query("UPDATE security_usage_record SET INVOICE_ID = NULL WHERE INVOICE_ID = ?").bind(id).execute(&mut *tx).await?;
+                out.invoices.push(id);
+            }
+        }
+        if out.invoices.is_empty() {
+            tx.commit().await?;
+            return Ok(out);
+        }
+        // The replaced period's credits: what is left of them goes back.
+        let q = format!("SELECT {WALLET_COLUMNS} FROM security_wallet WHERE CLIENT_ID = ? AND APP_ID = ? LIMIT 1 FOR UPDATE");
+        let w = sqlx::query(&q).bind(client_id).bind(app_id).fetch_optional(&mut *tx).await?;
+        if let Some(w) = w.as_ref().map(wallet).transpose()? {
+            let q = format!(
+                "SELECT {LOT_COLUMNS} FROM security_wallet_lot WHERE WALLET_ID = ? AND SOURCE = 'PLAN' AND REFERENCE_TYPE = 'WALLET_PLAN' \
+                 AND REFERENCE_ID = ? AND TOKENS_LEFT > 0 ORDER BY ID FOR UPDATE"
+            );
+            let lots: Vec<Lot> = sqlx::query(&q).bind(w.id).bind(wallet_plan_id).fetch_all(&mut *tx).await?.iter().map(lot).collect::<AuthResult<_>>()?;
+            let mut balance = w.balance;
+            for (lot_id, take) in take_back(&lots, w.balance) {
+                let t = Txn {
+                    wallet_id: w.id,
+                    kind: "EXPIRE",
+                    tokens: take,
+                    balance_after: balance.sub(take),
+                    app_id: Some(app_id),
+                    idempotency_key: format!("plan-change:{wallet_plan_id}:{lot_id}"),
+                    reference_type: Some("LOT".into()),
+                    reference_id: Some(lot_id),
+                    reason: PLAN_CHANGE_TAKE_BACK_REASON.into(),
+                    ..Default::default()
+                };
+                if !sql::record_txn(&mut tx, &t).await? {
+                    continue;
+                }
+                sqlx::query("UPDATE security_wallet_lot SET TOKENS_LEFT = (TOKENS_LEFT - ?) WHERE ID = ?").bind(take.to_string()).bind(lot_id).execute(&mut *tx).await?;
+                sqlx::query("UPDATE security_wallet SET BALANCE = (BALANCE - ?) WHERE ID = ?").bind(take.to_string()).bind(w.id).execute(&mut *tx).await?;
+                balance = balance.sub(take);
+                out.credits_taken_back = out.credits_taken_back.add(take);
+            }
+            if out.credits_taken_back.signum() > 0 {
+                out.balance_after = Some(balance);
+            }
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
     async fn earliest_unbilled(&self, client_id: u64, app_id: u64) -> AuthResult<Option<NaiveDate>> {
         Ok(sqlx::query_scalar("SELECT MIN(USAGE_DATE) FROM security_usage_record WHERE CLIENT_ID = ? AND APP_ID = ? AND INVOICE_ID IS NULL")
             .bind(client_id)
@@ -1401,6 +1509,27 @@ pub mod sql {
 mod store_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_plan_change_takes_back_only_what_is_left_and_never_past_the_balance() {
+        let lot = |id: u64, left: &str| Lot {
+            id,
+            wallet_id: 1,
+            source: "PLAN".into(),
+            tokens_added: d("30"),
+            tokens_left: d(left),
+            added_at: NaiveDateTime::default(),
+            expires_at: None,
+        };
+        let lots = [lot(1, "6"), lot(2, "30")];
+        let s = |v: Vec<(u64, Dec)>| v.into_iter().map(|(i, t)| (i, t.to_string())).collect::<Vec<_>>();
+        assert_eq!(s(take_back(&lots, d("100"))), vec![(1, "6".to_string()), (2, "30".to_string())]);
+        // A balance below what the lots hold: never below zero.
+        assert_eq!(s(take_back(&lots, d("10"))), vec![(1, "6".to_string()), (2, "4".to_string())]);
+        // A balance in debt, or a lot with nothing left: nothing back.
+        assert!(take_back(&lots, d("-3")).is_empty());
+        assert!(take_back(&[lot(1, "0")], d("50")).is_empty());
+    }
 
     fn d(s: &str) -> Dec {
         Dec::parse(s).unwrap()
