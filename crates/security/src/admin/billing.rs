@@ -6,6 +6,8 @@
 //! - [`invoices`]: `InvoiceService`, `BillingProfileService`;
 //! - [`purchase`]: `BundlePurchaseService`, `RazorpayPaymentService` (quote, order, webhook);
 //! - [`wallets`]: `WalletService`'s owner views, credits and adjustments;
+//! - [`whatsapp`]: WhatsApp as a Service (LZT-2889): the rate card, each client's terms and their
+//!   audit, the usage report and its Excel export, reconciliation, invoices held for review;
 //! - [`service`]: the [`service::Billing`] context they share and the calls that leave the
 //!   process; [`body`]: Jackson's reading of the request bodies; [`money`]: `BigDecimal`;
 //!   [`settings`]: the `[billing]` configuration section.
@@ -23,6 +25,8 @@ mod routes;
 pub mod service;
 pub mod settings;
 pub mod wallets;
+pub mod whatsapp;
+pub mod xlsx;
 
 use axum::Router;
 
