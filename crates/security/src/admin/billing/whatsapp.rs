@@ -466,7 +466,7 @@ impl Billing<'_> {
                     codes.push(c);
                 }
             }
-            rec.set("markets", if codes.is_empty() { Val::Null } else { Val::Json(Value::Array(codes.into_iter().map(Value::String).collect())) });
+            rec.set("markets", if codes.is_empty() { Val::Null } else { crate::data::whatsapp::codes_json(codes) });
         }
         for p in ["providerAccount", "phoneNumbers", "notes"] {
             if m.contains_key(p) {

@@ -323,10 +323,23 @@ pub fn num(d: Dec) -> Value {
     serde_json::from_str::<Value>(&d.to_string()).unwrap_or(Value::Null)
 }
 
-/// A JSON list of strings from a `Val::Json`, else empty.
+/// The strings of a `Val::Json` list: `{"codes": [...]}` as the table keeps it (JSON columns are
+/// read as maps), or a bare list; else empty.
 pub fn str_list(v: &Val) -> Vec<String> {
-    match v {
-        Val::Json(Value::Array(a)) => a.iter().filter_map(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string()))).collect(),
-        _ => Vec::new(),
-    }
+    let list = match v {
+        Val::Json(Value::Array(a)) => a,
+        Val::Json(Value::Object(m)) => match m.get("codes") {
+            Some(Value::Array(a)) => a,
+            _ => return Vec::new(),
+        },
+        _ => return Vec::new(),
+    };
+    list.iter().filter_map(|x| x.as_str().map(str::to_string).or_else(|| x.as_i64().map(|n| n.to_string()))).collect()
+}
+
+/// A list of strings as the table keeps it.
+pub fn codes_json(codes: Vec<String>) -> Val {
+    let mut m = serde_json::Map::new();
+    m.insert("codes".into(), Value::Array(codes.into_iter().map(Value::String).collect()));
+    Val::Json(Value::Object(m))
 }
