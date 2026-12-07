@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use super::filter_builder::FilterError;
 use super::table_planner::{Kind, SchemaChange};
+use super::type_mapper::ID_COLUMN;
 
 /// Suffix of the column added during EXPAND, before CONTRACT renames it into place.
 pub const NEW_SUFFIX: &str = "__v";
@@ -99,7 +100,11 @@ fn snapshot(db: &str, table: &str, to_version: i32) -> MigrationStep {
     let bak = format!("{table}__bak_{to_version}");
     MigrationStep {
         phase: Phase::Snapshot,
-        sql: Some(format!("CREATE TABLE `{db}`.`{bak}` AS SELECT * FROM `{db}`.`{table}`")),
+        // The copy keeps the primary key: servers with sql_require_primary_key ON (prod) refuse a
+        // plain CREATE TABLE ... AS SELECT, which left every tenant's migration FAILED (LZT-2892).
+        sql: Some(format!(
+            "CREATE TABLE `{db}`.`{bak}` (PRIMARY KEY (`{ID_COLUMN}`)) AS SELECT * FROM `{db}`.`{table}`"
+        )),
         precondition: Some(table_absent(db, &bak)),
         data_check: None,
         describes: None,
@@ -161,10 +166,22 @@ fn narrowing(db: &str, table: &str, to_version: i32, c: &SchemaChange) -> Result
 
     let tmp = format!("{}{NEW_SUFFIX}{to_version}", c.column);
     let q = format!("`{db}`.`{table}`");
-    let convertible = predicate(&c.column, c.to.as_deref())?;
+    let numeric_to_json = is_numeric(c.from.as_deref()) && is_json(c.to.as_deref());
+    // Every number is a JSON value, but JSON_VALID(<number>) is 0 and a number must be CAST to
+    // go into a JSON column, so numbers are checked and copied their own way (LZT-2892).
+    let (convertible, value) = if numeric_to_json {
+        ("1 = 1".to_string(), format!("CAST(`{}` AS JSON)", c.column))
+    } else {
+        (predicate(&c.column, c.to.as_deref())?, format!("`{}`", c.column))
+    };
+    let check = if numeric_to_json {
+        format!("SELECT COUNT(*) FROM {q} WHERE `{}` IS NOT NULL AND NOT ({convertible})", c.column)
+    } else {
+        preflight(db, table, &c.column, c.to.as_deref())?
+    };
 
     Ok(vec![
-        MigrationStep::new(Phase::Preflight, None, None, Some(preflight(db, table, &c.column, c.to.as_deref())?), c),
+        MigrationStep::new(Phase::Preflight, None, None, Some(check), c),
         MigrationStep::new(
             Phase::Expand,
             Some(format!("ALTER TABLE {q} ADD COLUMN `{tmp}` {}{} NULL", to_type(c), c.collate_clause())),
@@ -175,8 +192,8 @@ fn narrowing(db: &str, table: &str, to_version: i32, c: &SchemaChange) -> Result
         MigrationStep::new(
             Phase::Backfill,
             Some(format!(
-                "UPDATE {q} SET `{tmp}` = `{}` WHERE `{}` IS NOT NULL AND ({convertible})",
-                c.column, c.column
+                "UPDATE {q} SET `{tmp}` = {value} WHERE `{}` IS NOT NULL AND ({convertible})",
+                c.column
             )),
             Some(column_present(db, table, &tmp)),
             None,
@@ -242,6 +259,23 @@ pub fn table_absent(db: &str, table: &str) -> String {
 const DECIMAL_RE: &str = r"^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)([eE][+-]?[0-9]+)?$";
 const INTEGER_RE: &str = "^[+-]?[0-9]+$";
 const DATE_RE: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2}";
+
+fn base_type(t: Option<&str>) -> String {
+    let t = t.map(|t| t.trim().to_uppercase()).unwrap_or_default();
+    t.split(|c: char| c == '(' || c == ' ').next().unwrap_or_default().to_string()
+}
+
+/// Column types whose every value is a JSON number.
+fn is_numeric(t: Option<&str>) -> bool {
+    matches!(
+        base_type(t).as_str(),
+        "TINYINT" | "SMALLINT" | "MEDIUMINT" | "INT" | "INTEGER" | "BIGINT" | "DECIMAL" | "NUMERIC" | "DOUBLE" | "FLOAT"
+    ) && t.map(|t| !t.trim().eq_ignore_ascii_case("tinyint(1)")).unwrap_or(false)
+}
+
+fn is_json(t: Option<&str>) -> bool {
+    base_type(t) == "JSON"
+}
 
 fn paren_number(t: &str, prefix: &str) -> Option<String> {
     let inner = t.strip_prefix(prefix)?.strip_suffix(')')?;
@@ -365,6 +399,32 @@ mod tests {
         let s = p(vec![narrow("code", None, "VARCHAR(10)")]);
         assert_eq!(phases(&s), vec![Phase::Snapshot, Phase::Preflight, Phase::Expand]);
         assert!(s[1].data_check.as_ref().unwrap().contains("SELECT COUNT(*)"));
+    }
+
+    /// LZT-2892: a bigint productId going to JSON was blocked because JSON_VALID(<number>) is 0,
+    /// and the snapshot had no primary key, which servers with sql_require_primary_key refuse.
+    #[test]
+    fn numbers_to_json_pass_and_are_cast() {
+        let s = p(vec![narrow("productId", Some("bigint"), "JSON")]);
+        let pre = s.iter().find(|x| x.phase == Phase::Preflight).unwrap();
+        let check = pre.data_check.as_ref().unwrap();
+        assert!(!check.contains("JSON_VALID") && check.contains("NOT (1 = 1)"), "{check}");
+        let back = s.iter().find(|x| x.phase == Phase::Backfill).unwrap().sql.clone().unwrap();
+        assert!(back.contains("SET `productId__v7` = CAST(`productId` AS JSON)"), "{back}");
+        for from in ["INT", "decimal(10,2)", "DOUBLE"] {
+            let s = p(vec![narrow("n", Some(from), "JSON")]);
+            let back = s.iter().find(|x| x.phase == Phase::Backfill).unwrap().sql.clone().unwrap();
+            assert!(back.contains("CAST(`n` AS JSON)"), "{from}: {back}");
+        }
+        // Text still has to be JSON already; booleans are not silently turned into numbers.
+        for from in ["TEXT", "VARCHAR(40)", "TINYINT(1)"] {
+            let s = p(vec![narrow("n", Some(from), "JSON")]);
+            let pre = s.iter().find(|x| x.phase == Phase::Preflight).unwrap();
+            assert!(pre.data_check.as_ref().unwrap().contains("JSON_VALID(`n`)"), "{from}");
+            let back = s.iter().find(|x| x.phase == Phase::Backfill).unwrap().sql.clone().unwrap();
+            assert!(!back.contains("CAST("), "{from}: {back}");
+        }
+        assert!(s[0].sql.as_ref().unwrap().contains("(PRIMARY KEY (`_id`)) AS SELECT *"), "{:?}", s[0].sql);
     }
 
     #[test]
