@@ -4899,7 +4899,6 @@ dependencies = [
  "tower",
  "tracing",
  "x509-cert",
- "zip",
 ]
 
 [[package]]

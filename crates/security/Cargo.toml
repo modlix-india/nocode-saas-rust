@@ -55,7 +55,6 @@ sqlx.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 x509-cert = { version = "0.2", features = ["builder", "pem"] }
-zip.workspace = true
 
 [dev-dependencies]
 figment = { version = "0.10", features = ["toml", "env", "test"] }
