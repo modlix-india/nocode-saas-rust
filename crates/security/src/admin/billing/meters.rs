@@ -95,8 +95,13 @@ pub fn check_meter(m: &Rec) -> AuthResult<()> {
     if source == "AI_TOKENS" && !matches!(unit, "MARKUP" | "PER_MILLION") {
         return Err(invalid("AI is priced as a markup on what the model cost (MARKUP), or per million tokens."));
     }
-    if source != "AI_TOKENS" && unit == "MARKUP" {
-        return Err(invalid("Only AI is priced as a markup on cost."));
+    // WhatsApp (LZT-2889) is priced on Meta's cost too: the meter's MARKUP is the default markup of
+    // a client on the platform's credit line.
+    if source != "AI_TOKENS" && unit == "MARKUP" && key != crate::internal::whatsapp::METER_KEY {
+        return Err(invalid("Only AI and WhatsApp are priced as a markup on cost."));
+    }
+    if key == crate::internal::whatsapp::METER_KEY && (source != "EVENT" || !matches!(unit, "MARKUP" | "EACH")) {
+        return Err(invalid("The WhatsApp meter counts events (source EVENT) and is priced as a MARKUP on Meta's cost (or EACH)."));
     }
     if source == "STORAGE_COUNT" && m.map("sourceConfig").get("storageName").and_then(Value::as_str).is_none_or(|s| s.trim().is_empty()) {
         return Err(invalid("A storage count needs sourceConfig.storageName (and an optional filter)."));

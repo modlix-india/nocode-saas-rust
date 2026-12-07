@@ -10,6 +10,8 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use serde_json::{Map, Value};
 
 use super::service::{forbidden, pre_authorize, Billing, APPLICATION_CREATE, INVOICE_READ, ROLE_OWNER};
+
+const APPLICATION_UPDATE: &str = "Authorities.Application_UPDATE";
 use super::xlsx::{workbook, Cell, Sheet};
 use crate::data::billing_admin::{Find, Rec, Val, CLIENT_PRICE, CLIENT_PRICE_AUDIT, INVOICE, WA_CATEGORIES, WA_PROVIDER_COST, WA_RATE};
 use crate::data::whatsapp::{num, str_list, UsageScope, UsageTotals};
@@ -18,6 +20,11 @@ use crate::errors::{AuthError, AuthResult};
 use crate::internal::whatsapp::{markets_missing_rates, Rate, METER_KEY};
 use crate::jackson::{opt, Obj};
 use crate::model::ContextAuth;
+
+/// Who may act as the seller's admin: with the config owned by their own client and the manage
+/// check passed, an app admin of either side (the billing admin in appbuilder holds
+/// Application_CREATE, a builder signed into the app itself holds Application_UPDATE) or the Owner.
+pub const SELLER_AUTHORITIES: [&str; 3] = [APPLICATION_CREATE, APPLICATION_UPDATE, ROLE_OWNER];
 
 /// Rows one export carries at most.
 pub const EXPORT_LIMIT: i64 = 50_000;
@@ -278,7 +285,7 @@ impl Billing<'_> {
     pub async fn wa_scope(&self, ca: &ContextAuth, app_code: Option<&str>, client_id: Option<u64>, client_code: Option<&str>) -> AuthResult<Scope> {
         let app = self.app_by_code(app_code).await?.ok_or_else(|| invalid("Name the app (appCode)."))?;
         let own = self.config_of(app.id, ca.user.client_id()).await?;
-        if let Some(config) = own.filter(|_| pre_authorize(ca, &[APPLICATION_CREATE]).is_ok()) {
+        if let Some(config) = own.filter(|_| pre_authorize(ca, &SELLER_AUTHORITIES).is_ok()) {
             self.assert_manageable_config(ca, config.id()).await?;
             let client = match (client_id, client_code) {
                 (Some(id), _) => Some(id),
@@ -786,7 +793,7 @@ impl Billing<'_> {
             return Err(invalid("Only a monthly invoice waiting for review can be approved."));
         }
         let config = self.config_of(inv.u64("appId").unwrap_or(0), inv.u64("sellerClientId").unwrap_or(0)).await?.ok_or_else(|| forbidden("this invoice"))?;
-        pre_authorize(ca, &[APPLICATION_CREATE])?;
+        pre_authorize(ca, &SELLER_AUTHORITIES)?;
         self.assert_manageable_config(ca, config.id()).await?;
         let due_days = config.int("invoiceDueDays").unwrap_or(15);
         inv.set("status", Val::Str("PENDING".into()));
