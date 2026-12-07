@@ -125,7 +125,19 @@ impl UsageQuery {
     }
 }
 
-fn totals_json(t: &UsageTotals) -> Value {
+/// A group's totals; a client sees its charges, never Meta's cost or the margin.
+fn totals_json(t: &UsageTotals, seller: bool) -> Value {
+    let mut v = totals_all(t);
+    if !seller {
+        if let Value::Object(m) = &mut v {
+            m.remove("providerCost");
+            m.remove("margin");
+        }
+    }
+    v
+}
+
+fn totals_all(t: &UsageTotals) -> Value {
     Obj::new()
         .put("key", t.key.as_str())
         .put("messages", t.messages)
@@ -143,11 +155,22 @@ fn totals_json(t: &UsageTotals) -> Value {
         .build()
 }
 
+/// What only the seller sees of a message row: Meta's cost and the markup on it.
+const SELLER_ONLY: [&str; 6] = ["providerCost", "providerCurrency", "rateId", "cost", "markup", "accountMode"];
+
 /// A message row for the report: its figures as numbers, its times as text.
-fn usage_json(r: &Rec, client: Option<(&str, &str)>) -> Value {
+fn usage_json(r: &Rec, client: Option<(&str, &str)>, seller: bool) -> Value {
     let mut v = r.to_json();
     if let Value::Object(m) = &mut v {
+        if !seller {
+            for k in SELLER_ONLY {
+                m.remove(k);
+            }
+        }
         for k in ["providerCost", "cost", "markup", "price", "taxPercent", "tax", "total"] {
+            if !seller && SELLER_ONLY.contains(&k) {
+                continue;
+            }
             if let Some(d) = r.dec(k) {
                 m.insert(k.into(), num(d));
             }
@@ -551,7 +574,7 @@ impl Billing<'_> {
         let mut by_client = Vec::new();
         if scope.seller && scope.client_id.is_none() {
             for t in db.wa_usage_totals(&us, Some("CLIENT_ID")).await? {
-                let mut v = totals_json(&t);
+                let mut v = totals_json(&t, true);
                 let (code, name) = self.client_label(t.key.parse().unwrap_or(0)).await;
                 if let Value::Object(m) = &mut v {
                     m.insert("clientId".into(), Value::String(t.key.clone()));
@@ -565,15 +588,15 @@ impl Billing<'_> {
         let mut content = Vec::new();
         for r in &rows {
             let (code, name) = self.client_label(r.u64("clientId").unwrap_or(0)).await;
-            content.push(usage_json(r, Some((&code, &name))));
+            content.push(usage_json(r, Some((&code, &name)), scope.seller));
         }
         Ok(Obj::new()
             .put("currency", scope.config.str("currency").unwrap_or(""))
             .put("seller", scope.seller)
             .put("from", q.from.map(|d| d.to_string()))
             .put("to", q.to.map(|d| (d - chrono::Duration::days(1)).to_string()))
-            .put("totals", totals_json(&all))
-            .put("byCategory", Value::Array(by_category.iter().map(totals_json).collect()))
+            .put("totals", totals_json(&all, scope.seller))
+            .put("byCategory", Value::Array(by_category.iter().map(|t| totals_json(t, scope.seller)).collect()))
             .put("byClient", Value::Array(by_client))
             .put("content", Value::Array(content))
             .put("totalElements", total)
@@ -669,6 +692,12 @@ impl Billing<'_> {
             ]);
         }
         sheets.push(Sheet { name: "Messages".into(), rows: msg });
+        if !scope.seller {
+            // A client's own workbook: its charges, never Meta's cost, the markup or the margin.
+            for sh in &mut sheets {
+                drop_columns(sh, &["Provider cost", "Provider currency", "Cost (", "Markup", "Margin", "Who pays Meta"]);
+            }
+        }
         Ok(workbook(&sheets)?)
     }
 
@@ -705,6 +734,7 @@ impl Billing<'_> {
     /// Our provider cost per WABA, day and category against Meta's, with the differences marked
     /// (more than one message, or more than one cent).
     pub async fn wa_reconciliation(&self, ca: &ContextAuth, q: &UsageQuery) -> AuthResult<Value> {
+        let q = &q.clone().resolved(self.today());
         let scope = self.wa_scope(ca, q.app_code.as_deref(), None, None).await?;
         if !scope.seller {
             return Err(forbidden("the reconciliation"));
@@ -713,14 +743,13 @@ impl Billing<'_> {
         let from = q.from.unwrap_or(today - chrono::Duration::days(30));
         let to = q.to.unwrap_or(today + chrono::Duration::days(1));
         let rows = self.internal.db.wa_reconciliation(scope.config.id().unwrap_or(0), from, to).await?;
-        let cent = Dec::parse("0.01").unwrap_or(Dec::ZERO);
         let mut out = Vec::new();
         let mut differences = 0;
         for r in rows {
             let count_diff = r.meta_messages.map(|m| m - r.our_messages);
             let cost_diff = r.meta_cost.map(|m| m.sub(r.our_cost));
-            let differs = match (count_diff, cost_diff) {
-                (Some(c), Some(d)) => c != 0 || d.max(d.mul(Dec::from_i64(-1))).cmp_value(&cent) == std::cmp::Ordering::Greater,
+            let differs = match (count_diff, r.meta_cost) {
+                (Some(c), Some(meta)) => c != 0 || cost_differs(r.our_cost, meta),
                 _ => true,
             };
             if differs {
@@ -806,6 +835,34 @@ impl Billing<'_> {
     }
 }
 
+/// Whether our recorded provider cost and Meta's differ enough to check: by more than one percent of
+/// Meta's figure, and at least 0.0001 (a message costs a tenth of a cent in some markets).
+pub fn cost_differs(ours: Dec, meta: Dec) -> bool {
+    let diff = meta.sub(ours);
+    let diff = diff.max(diff.mul(Dec::from_i64(-1)));
+    let floor = Dec::parse("0.0001").unwrap_or(Dec::ZERO);
+    let pct = meta.max(meta.mul(Dec::from_i64(-1))).div(Dec::from_i64(100), 6).unwrap_or(Dec::ZERO);
+    diff.cmp_value(&floor.max(pct)) == std::cmp::Ordering::Greater
+}
+
+/// Removes the columns whose header starts with one of `prefixes`.
+pub fn drop_columns(sheet: &mut Sheet, prefixes: &[&str]) {
+    let Some(head) = sheet.rows.first() else { return };
+    let gone: Vec<usize> = head
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Cell::Text(t) if prefixes.iter().any(|p| t.starts_with(p))))
+        .map(|(i, _)| i)
+        .collect();
+    for row in &mut sheet.rows {
+        for i in gone.iter().rev() {
+            if *i < row.len() {
+                row.remove(*i);
+            }
+        }
+    }
+}
+
 /// A terms row as the audit keeps it.
 fn audit_view(r: &Rec) -> Value {
     let mut v = r.to_json();
@@ -829,6 +886,30 @@ pub fn export_name(now: NaiveDateTime) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn small_cost_differences_still_count() {
+        let d = |x: &str| Dec::parse(x).unwrap();
+        assert!(cost_differs(d("0.0014"), d("0.0020")), "0.0006 on a 0.002 bill is 30 percent");
+        assert!(!cost_differs(d("0.0118"), d("0.0118")));
+        assert!(!cost_differs(d("100.00"), d("100.50")), "half a percent of a large bill is rounding");
+        assert!(cost_differs(d("100.00"), d("102.00")));
+        assert!(!cost_differs(d("0.00005"), d("0.0001")), "below the floor");
+    }
+
+    #[test]
+    fn a_client_workbook_has_no_cost_columns() {
+        let mut sh = Sheet {
+            name: "Messages".into(),
+            rows: vec![
+                vec![Cell::text("Category"), Cell::text("Provider cost (USD)"), Cell::text("Client charges (USD)"), Cell::text("Margin (USD)"), Cell::text("Markup")],
+                vec![Cell::text("MARKETING"), Cell::Num("0.0118".into()), Cell::Num("0.01475".into()), Cell::Num("0.00295".into()), Cell::Num("1.25".into())],
+            ],
+        };
+        drop_columns(&mut sh, &["Provider cost", "Margin", "Markup"]);
+        assert_eq!(sh.rows[0], vec![Cell::text("Category"), Cell::text("Client charges (USD)")]);
+        assert_eq!(sh.rows[1], vec![Cell::text("MARKETING"), Cell::Num("0.01475".into())]);
+    }
 
     #[test]
     fn markets_are_calling_codes_or_the_wildcard() {
