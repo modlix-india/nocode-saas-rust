@@ -55,6 +55,14 @@ pub const MOBILE_APP: Pojo = Pojo {
             // tenant's own), and whether the iOS profile was made with Push Notifications on.
             Field::new("firebaseAndroid", K::MapString, C::Copy),
             Field::new("iosPushReady", K::BoxBool, C::Copy),
+            // Rust only: each platform's own result, so one platform failing keeps the other's
+            // build, and the platforms the next build is for (a save may ask for one) (LZT-3038).
+            Field::new("androidStatus", K::Str, C::Copy),
+            Field::new("iosStatus", K::Str, C::Copy),
+            Field::new("androidError", K::Str, C::Copy),
+            Field::new("iosError", K::Str, C::Copy),
+            Field::new("buildAndroid", K::BoxBool, C::Copy),
+            Field::new("buildIos", K::BoxBool, C::Copy),
         ],
     ],
 };
@@ -103,8 +111,19 @@ pub const STATUS_UPDATE: Pojo = Pojo {
         Field::new("errorMessage", K::Str, C::Copy),
         Field::new("androidAppURL", K::Str, C::Copy),
         Field::new("iosAppURL", K::Str, C::Copy),
+        // Rust only (LZT-3038): a builder that reports each platform.
+        Field::new("androidStatus", K::Str, C::Copy),
+        Field::new("iosStatus", K::Str, C::Copy),
+        Field::new("androidError", K::Str, C::Copy),
+        Field::new("iosError", K::Str, C::Copy),
     ]],
 };
+
+/// The two platforms: the details flag, and the record's build flag, status, error and link.
+const PLATFORMS: [(&str, &str, &str, &str, &str); 2] = [
+    ("android", "buildAndroid", "androidStatus", "androidError", "androidAppURL"),
+    ("ios", "buildIos", "iosStatus", "iosError", "iosAppURL"),
+];
 
 const STATUSES: [&str; 4] = ["PENDING", "IN_PROGRESS", "SUCCESS", "FAILED"];
 const PUBLISH_MODES: [&str; 2] = ["TENANT_ACCOUNT", "PLATFORM_ACCOUNT"];
@@ -158,6 +177,8 @@ pub fn read_body(body: &[u8]) -> AppResult<JMap> {
     let Ok(JValue::Object(m)) = overridable::json::parse(body) else { return Err(bad_body()) };
     let mut app = convert_json(&MOBILE_APP, &m);
     check_enum(&app, "status", &STATUSES)?;
+    check_enum(&app, "androidStatus", &STATUSES)?;
+    check_enum(&app, "iosStatus", &STATUSES)?;
     let details = details_of(m.get("details"))?;
     app.insert("details".into(), details.map(JValue::Object).unwrap_or_default());
     Ok(app)
@@ -228,6 +249,71 @@ fn stored_nested(pojo: &Pojo, m: &JMap) -> JMap {
         }
     }
     out
+}
+
+/// A save queues a build (LZT-3038). It is for the platforms the body asks for with
+/// `buildAndroid` / `buildIos` (a page regenerating only the failed one), else for every
+/// platform the app has. Those go PENDING with no old error; a platform not in this build keeps
+/// its stored status, error and link, so a good Android build stays when only iOS is redone.
+/// Links are the stored ones (a body cannot set them); a new build replaces one when it reports.
+pub fn plan_build(app: &mut JMap, existing: Option<&JMap>) {
+    let details = map_field(app, "details").cloned().unwrap_or_default();
+    let asked = PLATFORMS.iter().any(|p| matches!(app.get(p.1), Some(JValue::Bool(_))));
+    for (flag, build, status, error, url) in PLATFORMS {
+        let has = details.get(flag) == Some(&JValue::Bool(true));
+        let wanted = has && (!asked || app.get(build) == Some(&JValue::Bool(true)));
+        for f in [status, error, url] {
+            app.insert(f.into(), existing.and_then(|e| e.get(f)).cloned().unwrap_or_default());
+        }
+        if wanted {
+            app.insert(status.into(), JValue::Str("PENDING".into()));
+            app.insert(error.into(), JValue::Null);
+        } else if !has {
+            app.insert(status.into(), JValue::Null);
+            app.insert(error.into(), JValue::Null);
+        }
+        app.insert(build.into(), JValue::Bool(wanted));
+    }
+}
+
+/// A builder's report on the stored app (LZT-3038). A link is replaced only by a new one. A
+/// builder that reports each platform sets its status and error; an older one that reports
+/// only the whole build is read per platform of this build: a link means built, otherwise the
+/// whole build's FAILED (with its message) or IN_PROGRESS.
+pub fn apply_report(app: &mut JMap, req: &JMap) {
+    let whole = str_field(req, "status").unwrap_or("");
+    let failed = str_field(app, "status") == Some("FAILED");
+    let details = map_field(app, "details").cloned().unwrap_or_default();
+    for (flag, build, status, error, url) in PLATFORMS {
+        let new_url = str_field(req, url).filter(|u| !u.trim().is_empty()).map(str::to_string);
+        if let Some(u) = &new_url {
+            app.insert(url.into(), JValue::Str(u.clone()));
+        }
+        if let Some(st) = str_field(req, status).map(str::to_string) {
+            let err = if st == "FAILED" { req.get(error).cloned().unwrap_or_default() } else { JValue::Null };
+            app.insert(status.into(), JValue::Str(st));
+            app.insert(error.into(), err);
+            continue;
+        }
+        let in_build = match app.get(build) {
+            Some(JValue::Bool(b)) => *b,
+            _ => details.get(flag) == Some(&JValue::Bool(true)),
+        };
+        if !in_build {
+            continue;
+        }
+        let (st, err) = if new_url.is_some() {
+            ("SUCCESS", JValue::Null)
+        } else if failed {
+            ("FAILED", app.get("errorMessage").cloned().unwrap_or_default())
+        } else if whole == "IN_PROGRESS" || whole == "PENDING" {
+            (whole, JValue::Null)
+        } else {
+            continue;
+        };
+        app.insert(status.into(), JValue::Str(st.into()));
+        app.insert(error.into(), err);
+    }
 }
 
 /// `LocalDateTime.now()` (the JVM's zone, not UTC) as the response shows it.
@@ -328,6 +414,10 @@ impl MobileApps {
             }
         };
         app.insert("status".into(), JValue::Str("PENDING".into()));
+        // A new build starts clean: the last run's error, sent back with the record, made a
+        // queued build read as failed (LZT-3032).
+        app.insert("errorMessage".into(), JValue::Null);
+        plan_build(&mut app, existing.as_ref());
         let clock = Clock::now();
         let user = JValue::Str(ca.user.id.to_string());
         let is_new = app.get("id").is_none_or(JValue::is_null);
@@ -403,6 +493,13 @@ impl MobileApps {
 
     fn ios_failure(e: anyhow::Error, what: &str) -> AppError {
         AppError::Internal(anyhow::anyhow!("{what}: {e}"))
+    }
+
+    /// Push could not be set up (the platform's Firebase project or Apple refused): a plain
+    /// refusal saying nothing was generated, with the provider's answer kept for support in
+    /// `debugMessage`. It ran before the save, so the stored app is unchanged (LZT-3033).
+    fn push_failure(e: anyhow::Error, what: &str) -> AppError {
+        crate::catalogue::literal("UI.MOBILE_APP_PUSH_SETUP_FAILED", StatusCode::BAD_REQUEST, format!("{what}: {e}")).into()
     }
 
     /// `MobileAppService.update`: a keystore for a new app (or one without), the iOS
@@ -546,7 +643,7 @@ impl MobileApps {
                     .firebase
                     .android_config(&android_package(client, &name), &format!("{name} - {client}"))
                     .await
-                    .map_err(|e| Self::ios_failure(e, "Failed to register the mobile app with Firebase"))?;
+                    .map_err(|e| Self::push_failure(e, "Failed to register the mobile app with Firebase"))?;
                 let m: JMap = values.into_iter().map(|(k, v)| (k, JValue::Str(v.as_str().unwrap_or("").to_string()))).collect();
                 app.insert("firebaseAndroid".into(), JValue::Object(m));
             }
@@ -566,7 +663,7 @@ impl MobileApps {
                 self.apple.replace_profile(&apple_id, &format!("{name} - {client} - App Store")).await
             }
             .await
-            .map_err(|e| Self::ios_failure(e, "Failed to turn on push notifications for the iOS app"))?;
+            .map_err(|e| Self::push_failure(e, "Failed to turn on push notifications for the iOS app"))?;
             if !made.trim().is_empty() {
                 app.insert("iosProvisioningProfile".into(), JValue::Str(made));
             }
@@ -610,6 +707,8 @@ impl MobileApps {
         let Ok(JValue::Object(m)) = overridable::json::parse(body) else { return Err(bad_body()) };
         let req = convert_json(&STATUS_UPDATE, &m);
         check_enum(&req, "status", &STATUSES)?;
+        check_enum(&req, "androidStatus", &STATUSES)?;
+        check_enum(&req, "iosStatus", &STATUSES)?;
         if !ca.is_system_client() {
             return Err(self.err(StatusCode::FORBIDDEN, INTERNAL_ONLY, &[]));
         }
@@ -620,12 +719,13 @@ impl MobileApps {
             app.insert("errorMessage".into(), req["errorMessage"].clone());
         } else {
             app.insert("status".into(), req.get("status").cloned().unwrap_or_default());
-            if str_field(&req, "status") == Some("SUCCESS") {
+            // Only a FAILED report keeps an error: a build that starts or succeeds drops the
+            // previous run's message (LZT-3032).
+            if str_field(&req, "status") != Some("FAILED") {
                 app.insert("errorMessage".into(), JValue::Null);
             }
         }
-        app.insert("androidAppURL".into(), req.get("androidAppURL").cloned().unwrap_or_default());
-        app.insert("iosAppURL".into(), req.get("iosAppURL").cloned().unwrap_or_default());
+        apply_report(&mut app, &req);
         self.save(&mut app).await?;
         Ok(Some(true))
     }
@@ -833,5 +933,106 @@ mod tests {
         let child = victim(&backend, "shop", "CHILD");
         assert!(m.delete(&caller("PARENT"), "shop", &child).await.unwrap());
         assert!(backend.all(COLLECTION).is_empty());
+    }
+
+    /// LZT-3032: the last run's error must not ride on a new build. A re-save queues the app
+    /// clean (the form sends the old message back), a builder's IN_PROGRESS drops it, and
+    /// only a FAILED report keeps one.
+    #[tokio::test]
+    async fn a_new_build_drops_the_last_runs_error() {
+        let (m, backend) = service(isolated());
+        let id = victim(&backend, "shop", "OWNER");
+        let mut sys = caller("SYSTEM");
+        sys.client_type_code = Some("SYS".into());
+        let failed = br#"{"status":"FAILED","errorMessage":"iOS build failed: xcodebuild archive failed"}"#;
+        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(true));
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("status").unwrap(), "FAILED");
+        assert!(stored.get_str("errorMessage").is_ok(), "a failure keeps its message");
+
+        let mut b = body(&format!(
+            r#"{{"id":"{id}","errorMessage":"iOS build failed: xcodebuild archive failed","details":{{"name":"Y","version":4}}}}"#
+        ));
+        b.insert("appCode".into(), JValue::from("shop"));
+        m.update(&caller("OWNER"), b).await.unwrap().unwrap();
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("status").unwrap(), "PENDING");
+        assert!(stored.get_str("errorMessage").is_err(), "a queued build carries no old error");
+
+        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(true));
+        assert_eq!(m.update_status(&sys, &id, br#"{"status":"IN_PROGRESS"}"#).await.unwrap(), Some(true));
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("status").unwrap(), "IN_PROGRESS");
+        assert!(stored.get_str("errorMessage").is_err(), "a started build carries no old error");
+    }
+
+    fn app_of(json: &str) -> JMap {
+        match overridable::json::parse(json.as_bytes()) {
+            Ok(JValue::Object(m)) => m,
+            _ => panic!("bad test json"),
+        }
+    }
+
+    fn st<'a>(m: &'a JMap, f: &str) -> Option<&'a str> {
+        str_field(m, f)
+    }
+
+    #[test]
+    fn a_save_builds_every_platform_the_app_has_unless_it_asks_for_some() {
+        let existing = app_of(r#"{"status":"FAILED","androidStatus":"SUCCESS","androidAppURL":"a1","iosStatus":"FAILED","iosError":"archive failed","iosAppURL":""}"#);
+        // The page sends the record back with stale links and statuses: the stored ones count.
+        let mut all = app_of(r#"{"androidAppURL":"forged","androidStatus":"FAILED","details":{"android":true,"ios":true}}"#);
+        plan_build(&mut all, Some(&existing));
+        assert_eq!((st(&all, "androidStatus"), st(&all, "iosStatus")), (Some("PENDING"), Some("PENDING")));
+        assert_eq!(all.get("iosError"), Some(&JValue::Null));
+        assert_eq!(st(&all, "androidAppURL"), Some("a1"), "the stored link stays until a new build reports one");
+        assert_eq!((all.get("buildAndroid"), all.get("buildIos")), (Some(&JValue::Bool(true)), Some(&JValue::Bool(true))));
+
+        let mut ios_only = app_of(r#"{"buildIos":true,"details":{"android":true,"ios":true}}"#);
+        plan_build(&mut ios_only, Some(&existing));
+        assert_eq!((st(&ios_only, "androidStatus"), st(&ios_only, "iosStatus")), (Some("SUCCESS"), Some("PENDING")));
+        assert_eq!(st(&ios_only, "androidAppURL"), Some("a1"));
+        assert_eq!((ios_only.get("buildAndroid"), ios_only.get("buildIos")), (Some(&JValue::Bool(false)), Some(&JValue::Bool(true))));
+
+        // A platform the app does not have is never built and carries no status.
+        let mut no_ios = app_of(r#"{"buildIos":true,"buildAndroid":true,"details":{"android":true,"ios":false}}"#);
+        plan_build(&mut no_ios, Some(&existing));
+        assert_eq!((st(&no_ios, "iosStatus"), no_ios.get("buildIos")), (None, Some(&JValue::Bool(false))));
+
+        let mut new = app_of(r#"{"details":{"android":true}}"#);
+        plan_build(&mut new, None);
+        assert_eq!((st(&new, "androidStatus"), st(&new, "iosStatus")), (Some("PENDING"), None));
+    }
+
+    #[test]
+    fn reports_keep_a_built_platform_when_the_other_fails() {
+        // A builder that reports each platform.
+        let mut app = app_of(r#"{"status":"FAILED","buildAndroid":true,"buildIos":true,"androidAppURL":"old","details":{"android":true,"ios":true}}"#);
+        apply_report(&mut app, &app_of(r#"{"status":"FAILED","androidStatus":"SUCCESS","androidAppURL":"a2","iosStatus":"FAILED","iosError":"archive failed","iosAppURL":""}"#));
+        assert_eq!((st(&app, "androidStatus"), st(&app, "androidAppURL")), (Some("SUCCESS"), Some("a2")));
+        assert_eq!((st(&app, "iosStatus"), st(&app, "iosError")), (Some("FAILED"), Some("archive failed")));
+
+        // Only iOS rebuilt, and it works: Android's build is untouched.
+        app.insert("buildAndroid".into(), JValue::Bool(false));
+        app.insert("status".into(), JValue::Str("SUCCESS".into()));
+        apply_report(&mut app, &app_of(r#"{"status":"SUCCESS","iosStatus":"SUCCESS","iosAppURL":"i1"}"#));
+        assert_eq!((st(&app, "androidStatus"), st(&app, "androidAppURL")), (Some("SUCCESS"), Some("a2")));
+        assert_eq!((st(&app, "iosStatus"), st(&app, "iosAppURL"), app.get("iosError")), (Some("SUCCESS"), Some("i1"), Some(&JValue::Null)));
+    }
+
+    #[test]
+    fn an_older_builders_whole_report_is_read_per_platform() {
+        let mut app = app_of(r#"{"status":"IN_PROGRESS","details":{"android":true,"ios":true}}"#);
+        apply_report(&mut app, &app_of(r#"{"status":"IN_PROGRESS"}"#));
+        assert_eq!((st(&app, "androidStatus"), st(&app, "iosStatus")), (Some("IN_PROGRESS"), Some("IN_PROGRESS")));
+        // update_status sets the whole status and message first, then the platforms are read.
+        app.insert("status".into(), JValue::Str("FAILED".into()));
+        app.insert("errorMessage".into(), JValue::Str("iOS build failed: x. The Android app was built.".into()));
+        apply_report(&mut app, &app_of(r#"{"status":"FAILED","androidAppURL":"a1"}"#));
+        assert_eq!((st(&app, "androidStatus"), st(&app, "androidAppURL")), (Some("SUCCESS"), Some("a1")));
+        assert_eq!((st(&app, "iosStatus"), st(&app, "iosError")), (Some("FAILED"), Some("iOS build failed: x. The Android app was built.")));
+        // A report without a link never clears the stored one.
+        apply_report(&mut app, &app_of(r#"{"status":"FAILED","androidAppURL":""}"#));
+        assert_eq!(st(&app, "androidAppURL"), Some("a1"));
     }
 }
