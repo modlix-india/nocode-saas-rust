@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 
 use super::catalog::{START_AUTOMATION, START_TARGET};
 use super::expr::{holds, instant, lookup, render, render_map, text_of};
-use super::{period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, SPLIT, WAIT};
+use super::{period_seconds, work_out_time, TimeParts, ACTION, BRANCH_MISSED, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_SKIP, JOIN, SPLIT, WAIT};
 use crate::error::CoreError;
 
 /// The one-off event a parked run is woken by. core-events hands it to the engine instead of
@@ -52,6 +52,8 @@ pub const MAX_RETRIES: u32 = 3;
 pub const RETRY_BASE_SECONDS: i64 = 60;
 /// A test run never waits longer than this.
 pub const TEST_WAIT_SECONDS: i64 = 60;
+/// What the run log says on a wait that skipped because its time had passed (LZT-3031).
+pub const SKIPPED_NOTE: &str = "skipped: the time had passed";
 /// How many times a wake-up or an event looks at a run again after losing a save to another
 /// delivery.
 pub const RESUME_TRIES: usize = 5;
@@ -137,7 +139,8 @@ impl Listen {
 pub struct LogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
-    /// DONE, FAILED, WAITING, RETRY, TIMED_OUT, HAPPENED, STARTED, STOPPED, CANCELLED.
+    /// DONE, FAILED, WAITING, RETRY, TIMED_OUT, HAPPENED, STARTED, STOPPED, CANCELLED, SKIPPED
+    /// (a wait whose time had passed, `branch` "missed" and [`SKIPPED_NOTE`] in `error`).
     pub status: String,
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -212,13 +215,17 @@ impl Run {
         self.node(key).and_then(|n| n.get("type")).and_then(Value::as_str).unwrap_or("")
     }
 
-    /// The steps after `key`; for a check, after its branch.
+    /// The steps after `key`; for a check, after its branch. Without a branch, every link but a
+    /// `missed` one: that is followed only when a wait skips (LZT-3031), never on the way on.
     fn next(&self, key: &str, branch: Option<&str>) -> Vec<String> {
         let Some(Value::Array(ts)) = self.flow.get("transitions") else { return vec![] };
         ts.iter()
             .filter_map(Value::as_object)
             .filter(|t| t.get("from").and_then(Value::as_str) == Some(key))
-            .filter(|t| branch.is_none() || t.get("branch").and_then(Value::as_str) == branch)
+            .filter(|t| match branch {
+                None => t.get("branch").and_then(Value::as_str) != Some(BRANCH_MISSED),
+                Some(_) => t.get("branch").and_then(Value::as_str) == branch,
+            })
             .filter_map(|t| t.get("to").and_then(Value::as_str).map(str::to_string))
             .collect()
     }
@@ -615,7 +622,15 @@ impl Engine {
                     run.ready.insert(0, node.clone());
                 }
                 WaitKind::Time => {
-                    run.set_output(&node, json!({ "waited": true }));
+                    let output = match run.node(&node).is_some_and(|n| n.contains_key("untilTime")) {
+                        // The time worked out when it parked, not the one a test run cut short.
+                        true => {
+                            let at = run.context.get("steps").and_then(|s| s.get(&node)).and_then(|o| o.get("at")).cloned();
+                            json!({ "waited": true, "at": at.unwrap_or_else(|| json!(wait.until.unwrap_or(now) / 1000)), "skipped": false })
+                        }
+                        false => json!({ "waited": true }),
+                    };
+                    run.set_output(&node, output);
                     self.log(&mut run, &node, "DONE", now, None, None);
                     let next = run.next(&node, None);
                     run.ready.extend(next);
@@ -920,6 +935,8 @@ impl Engine {
     async fn wait(&self, run: &mut Run, node: &str, now: i64) -> Result<bool, CoreError> {
         let n = run.node(node).cloned().unwrap_or_default();
         let scope = run.scope(None);
+        // The time an `untilTime` worked out, before a test run cuts it short: its output.
+        let mut worked_out: Option<i64> = None;
         let (kind, at) = if let Some(p) = n.get("for").and_then(Value::as_str) {
             match period_seconds(p) {
                 Some(s) => (WaitKind::Time, Some(now + self.wait_ms(run, s as i64))),
@@ -930,6 +947,14 @@ impl Engine {
                 Some(t) if run.test => (WaitKind::Time, Some(t.min(now + self.wait_ms(run, TEST_WAIT_SECONDS)))),
                 Some(t) => (WaitKind::Time, Some(t)),
                 None => return self.broken(run, node, "the time to wait until is not a time".into(), now).await,
+            }
+        } else if let Some(u) = n.get("untilTime") {
+            match until_time(run, u) {
+                Ok(t) => {
+                    worked_out = Some(t);
+                    (WaitKind::Time, Some(if run.test { t.min(now + self.wait_ms(run, TEST_WAIT_SECONDS)) } else { t }))
+                }
+                Err(why) => return self.broken(run, node, why, now).await,
             }
         } else if let Some(Value::Object(e)) = n.get("untilEvent") {
             let Some(event) = e.get("key").and_then(Value::as_str) else {
@@ -967,11 +992,31 @@ impl Engine {
         };
         let at = at.expect("every branch above sets a time");
         if at <= now && kind == WaitKind::Time {
-            run.set_output(node, json!({ "waited": false }));
+            // `ifPassed` "skip": a reminder due before now is not sent late. The `missed` link
+            // goes on from here; without one this path ends, as an END would.
+            let skip = n.get("ifPassed").and_then(Value::as_str).is_some_and(|p| p.trim().eq_ignore_ascii_case(IF_PASSED_SKIP));
+            run.set_output(node, time_output(false, worked_out, skip));
+            if skip {
+                run.log.push(LogEntry {
+                    node: Some(node.to_string()),
+                    status: "SKIPPED".into(),
+                    at: now,
+                    until: Some(at),
+                    branch: Some(BRANCH_MISSED.into()),
+                    error: Some(SKIPPED_NOTE.into()),
+                });
+                let next = run.next(node, Some(BRANCH_MISSED));
+                run.ready.extend(next);
+                return Ok(true);
+            }
             self.log(run, node, "DONE", now, None, None);
             let next = run.next(node, None);
             run.ready.extend(next);
             return Ok(true);
+        }
+        if worked_out.is_some() {
+            // Kept for the wake-up, which reports the time worked out, not a test run's minute.
+            run.set_output(node, time_output(false, worked_out, false));
         }
         self.log(run, node, "WAITING", now, Some(at), None);
         self.park(run, node, kind, at, 0).await
@@ -1006,6 +1051,52 @@ fn render_filter(f: &Value, scope: &Value) -> Value {
         ),
         other => other.clone(),
     }
+}
+
+/// A time wait's output: `{ waited }`, with `skipped` when it skipped; an `untilTime` always says
+/// `{ waited, at, skipped }`, `at` in epoch seconds, so a later step can name the time.
+fn time_output(waited: bool, worked_out: Option<i64>, skipped: bool) -> Value {
+    match worked_out {
+        Some(t) => json!({ "waited": waited, "at": t / 1000, "skipped": skipped }),
+        None if skipped => json!({ "waited": waited, "skipped": true }),
+        None => json!({ "waited": waited }),
+    }
+}
+
+/// The time an `untilTime` waits for, in epoch milliseconds ([`work_out_time`]). `from` is
+/// rendered with the run's values; it is drawn as `{{event.x}}`, and at a wait the event is the
+/// one that started the run, so `event` reads the trigger's data (`trigger.x` works as well).
+/// The error is worded for the run log, as [`Engine::broken`] shows it.
+fn until_time(run: &Run, u: &Value) -> Result<i64, String> {
+    let Value::Object(u) = u else { return Err("the date and time to wait for could not be read".into()) };
+    let mut scope = run.scope(None);
+    if let Value::Object(s) = &mut scope {
+        if !s.contains_key("event") {
+            s.insert("event".into(), run.context.get("trigger").cloned().unwrap_or(Value::Null));
+        }
+    }
+    let text = |v: Option<&Value>| v.map(text_of).filter(|s| !s.trim().is_empty());
+    let Some(from) = u.get("from").filter(|f| text(Some(f)).is_some()) else {
+        return Err("it does not say which date and time to wait for".into());
+    };
+    let from = instant(&render(from, &scope)).ok_or("the date and time to wait for is not a time")?;
+    let (offset, at, tz) = (text(u.get("offset")), text(u.get("at")), text(u.get("tz")));
+    let quiet = match u.get("quiet") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(q)) => match (text(q.get("from")), text(q.get("to"))) {
+            (Some(f), Some(t)) => Some((f, t)),
+            (None, None) => None,
+            _ => return Err("the quiet hours need both a start and an end".into()),
+        },
+        Some(_) => return Err("the quiet hours could not be read".into()),
+    };
+    let parts = TimeParts {
+        offset: offset.as_deref(),
+        at: at.as_deref(),
+        tz: tz.as_deref(),
+        quiet: quiet.as_ref().map(|(f, t)| (f.as_str(), t.as_str())),
+    };
+    work_out_time(from, &parts)
 }
 
 fn step_title(n: &Map<String, Value>, key: &str) -> String {

@@ -373,6 +373,13 @@ fn refused(what: &str) -> CoreError {
 /// the one every app's own `SendNotification` calls use.
 pub const DEFAULT_NOTIFICATION_CONNECTION: &str = "notification";
 
+/// The automation a notification came from, for its text: its name and its title (the name
+/// when it has no title).
+fn automation_of(run: &Run) -> Value {
+    let title = run.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).unwrap_or(&run.automation);
+    json!({ "name": run.automation, "title": title })
+}
+
 /// The connection a "Send a notification" step sends with: the one it names, else
 /// [`DEFAULT_NOTIFICATION_CONNECTION`]. The notification service looks the connection up by
 /// name and an empty one is never found, so the step must always send a name.
@@ -559,6 +566,9 @@ impl CoreActions {
                 payload.entry(k.to_string()).or_insert_with(|| v.clone());
             }
         }
+        // Which automation sent it, so a notification the app also sends by itself can say so
+        // (leadzumptwo's Deal Assigned, LZT-2612).
+        payload.entry("automation".to_string()).or_insert_with(|| automation_of(run));
         let i = &self.state.inner().integrations;
         // The notification service only logs a connection it cannot find, after the queue has
         // taken the message, so the step would show done with nothing sent: look first.
@@ -684,6 +694,27 @@ mod tests {
         let from_deal_page = json!({"userName": "Kiran", "productName": "Villa", "dealId": "D000000043", "code": "DLZ43"});
         assert_eq!(render(from_deal_page), "to you by **Kiran** for Product **Villa**, deal **D000000043**\n##### DLZ43");
         assert!(connections::template::process("old", Some("to you by **${userName}**"), &Map::new()).is_err());
+    }
+
+    /// The automation's own Deal Assigned names the automation; the app's own does not (LZT-2612).
+    #[test]
+    fn a_notification_from_an_automation_names_it() {
+        let src = "to you<#if (trigger.name)?has_content>, deal **${trigger.name}**</#if><#if (automation.title)?has_content>, sent by the automation **${automation.title}**</#if>";
+        let render = |v: Value| connections::template::process("dealAssigned", Some(src), v.as_object().unwrap()).unwrap();
+        let mut run = Run {
+            id: "r1".into(),
+            app_code: "leadzumptwo".into(),
+            client_code: "FIN".into(),
+            automation: "notifyNewOwner".into(),
+            title: Some("Notify new owner".into()),
+            ..Default::default()
+        };
+        assert_eq!(automation_of(&run), json!({"name": "notifyNewOwner", "title": "Notify new owner"}));
+        let from_run = json!({"trigger": {"name": "Asha Rao"}, "automation": automation_of(&run)});
+        assert_eq!(render(from_run), "to you, deal **Asha Rao**, sent by the automation **Notify new owner**");
+        run.title = Some("  ".into());
+        assert_eq!(automation_of(&run)["title"], "notifyNewOwner");
+        assert_eq!(render(json!({"trigger": {"name": "Asha Rao"}})), "to you, deal **Asha Rao**");
     }
 
     #[test]

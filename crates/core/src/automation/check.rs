@@ -10,7 +10,10 @@ use overridable::pojo::{map_field, str_field};
 use overridable::{JMap, JValue};
 
 use super::catalog::{START_AUTOMATION, START_TARGET};
-use super::{period_is_zero, period_seconds, ACTION, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, JOIN, NODE_TYPES, SPLIT, WAIT};
+use super::{
+    clock_time, offset_seconds, period_is_zero, period_seconds, time_zone, ACTION, BRANCH_MISSED, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_NOW,
+    IF_PASSED_SKIP, JOIN, NODE_TYPES, SPLIT, WAIT,
+};
 
 /// One thing wrong, or worth a second look.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -207,7 +210,11 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
             }
         }
         WAIT => {
-            let set: Vec<&str> = ["for", "until", "untilEvent"].into_iter().filter(|f| filled(n.get(*f))).collect();
+            // An `untilTime` counts once it is there at all, so an empty one says what it misses.
+            let set: Vec<&str> = ["for", "until", "untilTime", "untilEvent"]
+                .into_iter()
+                .filter(|f| filled(n.get(*f)) || (*f == "untilTime" && !matches!(n.get(*f), None | Some(JValue::Null))))
+                .collect();
             match set.as_slice() {
                 [] => r.error("WAIT_EMPTY", Some(key), format!("Say how long \"{title}\" waits.")),
                 [one] => {
@@ -218,6 +225,9 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
                         } else if period.and_then(period_seconds).is_none() {
                             r.error("WAIT_PERIOD", Some(key), format!("The waiting time of \"{title}\" is not a length of time."));
                         }
+                    }
+                    if *one == "untilTime" {
+                        until_time_rules(key, &title, n.get("untilTime"), r);
                     }
                     if *one == "untilEvent" {
                         if !filled(map_field(n, "untilEvent").and_then(|e| e.get("key"))) {
@@ -241,6 +251,22 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
                 }
                 _ => r.error("WAIT_AMBIGUOUS", Some(key), format!("\"{title}\" waits in more than one way. Keep one.")),
             }
+            match str_field(n, "ifPassed").map(str::trim) {
+                None | Some("") | Some(IF_PASSED_NOW) => {}
+                Some(IF_PASSED_SKIP) => {
+                    if !set.iter().any(|f| matches!(*f, "until" | "untilTime")) {
+                        r.error(
+                            "WAIT_SKIP_KIND",
+                            Some(key),
+                            format!("Only a wait until a date and time can skip when that time has passed. Set \"{title}\" to wait until a date and time, or turn skipping off."),
+                        );
+                    }
+                    if out.iter().filter(|e| e.branch == Some(BRANCH_MISSED)).count() > 1 {
+                        r.error("MISSED_TWICE", Some(key), format!("\"{title}\" has two \"missed\" paths. Keep one."));
+                    }
+                }
+                Some(_) => r.error("WAIT_IF_PASSED", Some(key), format!("Choose what \"{title}\" does if the time has passed: skip, or go on now.")),
+            }
         }
         CHECK => {
             if !filled(n.get("condition")) {
@@ -251,7 +277,8 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
                     r.error("CHECK_BRANCH_TWICE", Some(key), format!("\"{title}\" has two \"{b}\" paths. Keep one."));
                 }
             }
-            if out.iter().any(|e| !matches!(e.branch, Some(BRANCH_YES) | Some(BRANCH_OTHERWISE))) {
+            // A `missed` path is reported once, below, as a path only a skipping wait can have.
+            if out.iter().any(|e| !matches!(e.branch, Some(BRANCH_YES) | Some(BRANCH_OTHERWISE) | Some(BRANCH_MISSED))) {
                 r.error("CHECK_BRANCH", Some(key), format!("A path out of \"{title}\" is neither its \"yes\" nor its \"otherwise\"."));
             }
             if out.is_empty() {
@@ -275,8 +302,58 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
         }
         _ => {}
     }
-    if matches!(kind, ACTION | WAIT | JOIN) && out.len() > 1 {
+    let skips = kind == WAIT && str_field(n, "ifPassed").map(str::trim) == Some(IF_PASSED_SKIP);
+    if !skips && out.iter().any(|e| e.branch == Some(BRANCH_MISSED)) {
+        r.error(
+            "MISSED_PATH",
+            Some(key),
+            format!("\"{title}\" has a \"missed\" path, but only a wait that skips when its time has passed can have one. Remove that path, or set the wait to skip."),
+        );
+    }
+    // A skipping wait's `missed` path is its second way out, not a second step at the same time.
+    if matches!(kind, ACTION | WAIT | JOIN) && out.iter().filter(|e| e.branch != Some(BRANCH_MISSED)).count() > 1 {
         r.error("TOO_MANY_PATHS", Some(key), format!("\"{title}\" leads to more than one step. To do things at the same time, add \"At the same time\"."));
+    }
+}
+
+/// A wait until a time worked out from the run (LZT-3031): the date and time it starts from, and
+/// an offset, clock time, quiet hours and time zone that can be read.
+fn until_time_rules(key: &str, title: &str, u: Option<&JValue>, r: &mut Report) {
+    let Some(JValue::Object(u)) = u else {
+        r.error("WAIT_TIME_UNREADABLE", Some(key), format!("The date and time \"{title}\" waits for could not be read. Set it again."));
+        return;
+    };
+    let text = |k: &str| str_field(u, k).map(str::trim).filter(|s| !s.is_empty());
+    if !filled(u.get("from")) {
+        r.error("WAIT_TIME_FROM", Some(key), format!("Pick the date and time to wait for in \"{title}\"."));
+    }
+    let given = |k: &str| !matches!(u.get(k), None | Some(JValue::Null)) && !matches!(u.get(k), Some(JValue::Str(s)) if s.trim().is_empty());
+    if given("offset") && text("offset").and_then(offset_seconds).is_none() {
+        r.error("WAIT_TIME_OFFSET", Some(key), format!("The time before or after in \"{title}\" is not a length of time. Choose minutes, hours or days."));
+    }
+    if given("at") && text("at").and_then(clock_time).is_none() {
+        r.error("WAIT_TIME_AT", Some(key), format!("The time of day in \"{title}\" is not a time like 18:00. Set it again."));
+    }
+    if given("tz") && (text("tz").is_none() || time_zone(text("tz")).is_none()) {
+        r.error("WAIT_TIME_ZONE", Some(key), format!("\"{title}\" names a time zone that does not exist. Choose one from the list."));
+    }
+    match u.get("quiet") {
+        None | Some(JValue::Null) => {}
+        Some(JValue::Object(q)) => {
+            let clock = |k: &str| str_field(q, k).and_then(clock_time);
+            match (clock("from"), clock("to")) {
+                (Some(f), Some(t)) if f == t => {
+                    r.error("WAIT_TIME_QUIET", Some(key), format!("The quiet hours in \"{title}\" start and end at the same time. Set when they end."))
+                }
+                (Some(_), Some(_)) => {}
+                _ => r.error(
+                    "WAIT_TIME_QUIET",
+                    Some(key),
+                    format!("The quiet hours in \"{title}\" need a start and an end, like 21:00 and 08:00."),
+                ),
+            }
+        }
+        Some(_) => r.error("WAIT_TIME_QUIET", Some(key), format!("The quiet hours in \"{title}\" could not be read. Set them again.")),
     }
 }
 
@@ -490,6 +567,72 @@ mod tests {
         assert_eq!(w(r#""untilEvent":{"key":"E"},"timeout":"soon""#), (vec!["WAIT_LIMIT"], vec![]));
         assert_eq!(w(r#""untilEvent":{"key":"E"},"timeout":"P0D""#), (vec!["WAIT_LIMIT_ZERO"], vec![]));
         assert_eq!(w(r#""untilEvent":{"filter":{"a":1}},"timeout":"PT1H""#), (vec!["WAIT_EVENT"], vec![]));
+    }
+
+    #[test]
+    fn waits_until_a_worked_out_time() {
+        let w = |body: &str| {
+            let d = format!(r#"{{"trigger":{{"key":"E"}},"start":"w","nodes":{{"w":{{"type":"WAIT","title":"Day before",{body}}}}}}}"#);
+            let r = check(&doc(&d));
+            (codes(&r.errors), r.errors.into_iter().map(|f| f.message).collect::<Vec<_>>())
+        };
+        let ok = |body: &str| assert_eq!(w(body).0, Vec::<&str>::new(), "{body}");
+        ok(r#""untilTime":{"from":"{{event.visitAt}}"}"#);
+        ok(r#""untilTime":{"from":"{{event.visitAt}}","offset":"-PT24H","at":"18:00","tz":"Asia/Kolkata","quiet":{"from":"21:00","to":"08:00"}},"ifPassed":"skip""#);
+        ok(r#""untilTime":{"from":"{{event.visitAt}}","offset":"PT2H","at":"","tz":null,"quiet":null},"ifPassed":"now""#);
+        ok(r#""until":"{{trigger.visitAt}}","ifPassed":"skip""#);
+
+        let (c, m) = w(r#""untilTime":{}"#);
+        assert_eq!(c, vec!["WAIT_TIME_FROM"]);
+        assert_eq!(m, vec!["Pick the date and time to wait for in \"Day before\"."]);
+        assert_eq!(w(r#""untilTime":{"offset":"-PT1H"}"#).0, vec!["WAIT_TIME_FROM"]);
+        assert_eq!(w(r#""untilTime":"tomorrow""#).0, vec!["WAIT_TIME_UNREADABLE"]);
+        let (c, m) = w(r#""untilTime":{"from":"{{event.a}}","offset":"a day before"}"#);
+        assert_eq!(c, vec!["WAIT_TIME_OFFSET"]);
+        assert!(m[0].contains("\"Day before\""), "{}", m[0]);
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}","at":"6 PM"}"#).0, vec!["WAIT_TIME_AT"]);
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}","tz":"Mars/Base"}"#).0, vec!["WAIT_TIME_ZONE"]);
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}","quiet":{"from":"21:00"}}"#).0, vec!["WAIT_TIME_QUIET"]);
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}","quiet":{"from":"9 PM","to":"08:00"}}"#).0, vec!["WAIT_TIME_QUIET"]);
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}","quiet":{"from":"08:00","to":"08:00"}}"#).0, vec!["WAIT_TIME_QUIET"]);
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}","quiet":"night"}"#).0, vec!["WAIT_TIME_QUIET"]);
+        // With another kind of wait.
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}"},"for":"P1D""#).0, vec!["WAIT_AMBIGUOUS"]);
+        assert_eq!(w(r#""untilTime":{},"untilEvent":{"key":"E"}"#).0, vec!["WAIT_AMBIGUOUS"]);
+        // `ifPassed`.
+        assert_eq!(w(r#""untilTime":{"from":"{{event.a}}"},"ifPassed":"later""#).0, vec!["WAIT_IF_PASSED"]);
+        assert_eq!(w(r#""for":"P1D","ifPassed":"skip""#).0, vec!["WAIT_SKIP_KIND"]);
+    }
+
+    #[test]
+    fn only_a_skipping_wait_has_a_missed_path() {
+        let flow = |if_passed: &str, extra: &str| {
+            format!(
+                r#"{{"trigger":{{"key":"E"}},"start":"w","nodes":{{
+                    "w":{{"type":"WAIT","title":"Day before","untilTime":{{"from":"{{{{event.a}}}}"}}{if_passed}}},
+                    "a":{{"type":"ACTION","action":"x","title":"Remind"}},
+                    "n":{{"type":"ACTION","action":"y","title":"Note"}}
+                }},"transitions":[{{"from":"w","to":"a"}},{{"from":"w","to":"n","branch":"missed"}}{extra}]}}"#
+            )
+        };
+        let r = check(&doc(&flow(r#","ifPassed":"skip""#, "")));
+        assert!(r.ok(), "the missed path is not a second step at the same time: {:?}", r.errors);
+        let r = check(&doc(&flow("", "")));
+        assert_eq!(codes(&r.errors), vec!["MISSED_PATH"]);
+        assert!(r.errors[0].message.starts_with("\"Day before\" has a \"missed\" path"), "{}", r.errors[0].message);
+        assert_eq!(codes(&check(&doc(&flow(r#","ifPassed":"now""#, ""))).errors), vec!["MISSED_PATH"]);
+        // Two missed paths; a missed path from an action.
+        let r = check(&doc(&flow(r#","ifPassed":"skip""#, r#",{"from":"w","to":"a","branch":"missed"}"#)));
+        assert_eq!(codes(&r.errors), vec!["MISSED_TWICE"]);
+        let r = check(&doc(&flow(r#","ifPassed":"skip""#, r#",{"from":"a","to":"n","branch":"missed"}"#)));
+        assert_eq!(codes(&r.errors), vec!["MISSED_PATH"]);
+        assert_eq!(r.errors[0].node.as_deref(), Some("a"));
+        // A missed path from a check is not one of its branches; said once.
+        let r = check(&doc(
+            r#"{"trigger":{"key":"E"},"start":"c","nodes":{"c":{"type":"CHECK","title":"Ask","condition":{"operator":"AND"}},"a":{"type":"END"}},
+                "transitions":[{"from":"c","to":"a","branch":"missed"}]}"#,
+        ));
+        assert_eq!(codes(&r.errors), vec!["MISSED_PATH"]);
     }
 
     #[test]

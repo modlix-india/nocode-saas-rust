@@ -1775,6 +1775,17 @@ async fn a_mobile_app_gets_a_keystore_a_start_url_and_a_version_per_save() {
     let row = arr(&listed).unwrap()[0].as_object().unwrap().clone();
     assert_eq!((row.get("status"), row.get("androidAppURL")), (Some(&s("SUCCESS")), Some(&s("u"))));
     assert!(row.get("errorMessage").is_none_or(JValue::is_null));
+    assert_eq!((row.get("androidStatus"), row.get("buildAndroid")), (Some(&s("SUCCESS")), Some(&JValue::Bool(true))));
+    // LZT-3038: a later failed build keeps the link it does not replace, and says which platform failed.
+    let later = e
+        .send("POST", &format!("/api/ui/applications/mobileApps/status/{id}"), Some(SYSTEM), &[("x-test-auth", MOBILE)], r#"{"status":"FAILED","errorMessage":"later"}"#)
+        .await;
+    assert_eq!(later.text(), "true");
+    let listed = as_mobile("GET", "/api/ui/applications/testapp/mobileApps".into(), "").await.json();
+    let row = arr(&listed).unwrap()[0].as_object().unwrap().clone();
+    assert_eq!((row.get("androidAppURL"), row.get("androidStatus"), row.get("androidError")), (Some(&s("u")), Some(&s("FAILED")), Some(&s("later"))));
+    let bad = as_mobile("POST", format!("/api/ui/applications/mobileApps/status/{id}"), r#"{"status":"SUCCESS","iosStatus":"NOPE"}"#).await;
+    assert_eq!(bad.status, StatusCode::BAD_REQUEST);
     let unknown = as_mobile("POST", "/api/ui/applications/mobileApps/status/000000000000000000000000".into(), r#"{"status":"SUCCESS"}"#).await;
     assert_eq!((unknown.status, unknown.body.len()), (StatusCode::OK, 0));
     assert_eq!(as_mobile("POST", format!("/api/ui/applications/mobileApps/status/{id}"), r#"{"status":"NOPE"}"#).await.status, StatusCode::BAD_REQUEST);
@@ -2188,6 +2199,33 @@ fn firebase_cfg(url: &str) -> EditorConfig {
     })
     .to_string();
     cfg
+}
+
+/// LZT-3033: the platform's Firebase project not found (a Google Cloud project that was never
+/// added to Firebase answers 404): the save is a plain 400 saying nothing was generated, the
+/// provider's answer only in `debugMessage`, and no app is stored.
+#[tokio::test]
+async fn a_push_app_whose_firebase_project_is_missing_is_refused_plainly_and_not_saved() {
+    async fn missing(axum::extract::Path(project): axum::extract::Path<String>) -> (StatusCode, Json<serde_json::Value>) {
+        let msg = format!("Firebase project {project} not found.");
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": {"code": 404, "message": msg, "status": "NOT_FOUND"}})))
+    }
+    let fake = Arc::new(FakeFirebase::default());
+    let app = Router::new()
+        .route("/token", axum::routing::post(fb_token))
+        .route("/v1beta1/projects/{project}/androidApps", get(missing))
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let e = env_with(firebase_cfg(&url));
+    let android = r#"{"details":{"name":"Shop App","android":true,"publishMode":"PLATFORM_ACCOUNT","pushNotifications":true}}"#;
+    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], android).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(path(&r.obj(), &["code"]), Some(&s("UI.MOBILE_APP_PUSH_SETUP_FAILED")));
+    assert!(r.text().contains("not found"), "the provider's answer is kept for support: {}", r.text());
+    let list = e.send("GET", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], "").await;
+    assert_eq!(list.text().replace(char::is_whitespace, ""), "[]", "nothing was saved: {}", list.text());
 }
 
 #[tokio::test]
