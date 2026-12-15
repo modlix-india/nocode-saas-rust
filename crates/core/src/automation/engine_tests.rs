@@ -727,3 +727,190 @@ async fn start_another_automation_never_loops() {
     assert!(run_of(&w, "g").error.as_deref().unwrap().contains("no automation \"nowhere\""));
     assert_eq!(run_of(&w, "t").context["steps"]["s"], json!({"started": false, "reason": "PAUSED"}));
 }
+
+// ---------------------------------------------------------------- WAIT untilTime (LZT-3031)
+
+/// Booked: wait until a time worked out from the appointment, then remind; `missed` (when drawn)
+/// goes to a note instead.
+fn reminder(until_time: Value, if_passed: Option<&str>, missed: bool) -> Value {
+    let mut wait = json!({"type": "WAIT", "title": "Day before", "untilTime": until_time});
+    if let Some(p) = if_passed {
+        wait["ifPassed"] = json!(p);
+    }
+    let mut links = vec![json!({"from": "w", "to": "a"})];
+    if missed {
+        links.push(json!({"from": "w", "to": "late", "branch": "missed"}));
+    }
+    json!({
+        "name": "remind", "trigger": {"key": "BOOKED"}, "start": "w",
+        "nodes": {"w": wait, "a": {"type": "ACTION", "action": "Ns.remind"}, "late": {"type": "ACTION", "action": "Ns.late"}},
+        "transitions": links
+    })
+}
+
+fn ms(rfc3339: &str) -> i64 {
+    chrono::DateTime::parse_from_rfc3339(rfc3339).unwrap().timestamp_millis()
+}
+
+#[tokio::test]
+async fn until_time_waits_an_offset_before_or_after() {
+    // T0 is 2027-01-15 08:00 UTC; the visit three days later.
+    let visit = T0 + 3 * DAY;
+    let w = world(vec![reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT24H"}), None, true)]);
+    w.event("BOOKED", json!({"visitAt": visit})).await;
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert_eq!(run.waits["w"].until, Some(visit - DAY));
+    assert_eq!(run.context["steps"]["w"], json!({"waited": false, "at": (visit - DAY) / 1000, "skipped": false}));
+    assert!(w.fire_next_timer().await);
+    assert_eq!(w.script.called(), vec!["Ns.remind"], "the normal path, never the missed one");
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(run.context["steps"]["w"], json!({"waited": true, "at": (visit - DAY) / 1000, "skipped": false}));
+
+    // After, and `trigger.x` reads the same value as `event.x`.
+    let w = world(vec![reminder(json!({"from": "{{trigger.visitAt}}", "offset": "PT2H"}), None, false)]);
+    w.event("BOOKED", json!({"visitAt": "2027-01-18T08:00:00Z"})).await;
+    assert_eq!(w.only_run().waits["w"].until, Some(visit + 2 * 3_600_000));
+}
+
+#[tokio::test]
+async fn until_time_sets_the_clock_in_the_zone() {
+    let visit = json!({"visitAt": "2027-01-20T05:00:00Z"}); // 10:30 in Kolkata
+    let at = |tz: Option<&str>| {
+        let mut u = json!({"from": "{{event.visitAt}}", "offset": "-P1D", "at": "18:00"});
+        if let Some(z) = tz {
+            u["tz"] = json!(z);
+        }
+        reminder(u, None, false)
+    };
+    let w = world(vec![at(None)]);
+    w.event("BOOKED", visit.clone()).await;
+    assert_eq!(w.only_run().waits["w"].until, Some(ms("2027-01-19T18:00:00+05:30")), "Asia/Kolkata when the step names no zone");
+    let w = world(vec![at(Some("Europe/London"))]);
+    w.event("BOOKED", visit).await;
+    assert_eq!(w.only_run().waits["w"].until, Some(ms("2027-01-19T18:00:00Z")));
+}
+
+#[tokio::test]
+async fn until_time_moves_out_of_quiet_hours() {
+    // An hour before a 22:30 visit is 21:30, inside 21:00 to 08:00: the next morning at 08:00.
+    let w = world(vec![reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT1H", "quiet": {"from": "21:00", "to": "08:00"}}), None, false)]);
+    w.event("BOOKED", json!({"visitAt": "2027-01-20T22:30:00+05:30"})).await;
+    assert_eq!(w.only_run().waits["w"].until, Some(ms("2027-01-21T08:00:00+05:30")));
+    // Two hours before is 20:30, outside: kept.
+    let w = world(vec![reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT2H", "quiet": {"from": "21:00", "to": "08:00"}}), None, false)]);
+    w.event("BOOKED", json!({"visitAt": "2027-01-20T22:30:00+05:30"})).await;
+    assert_eq!(w.only_run().waits["w"].until, Some(ms("2027-01-20T20:30:00+05:30")));
+}
+
+#[tokio::test]
+async fn a_passed_time_skips_by_the_missed_path() {
+    // Booked an hour ahead: "24 hours before" has passed.
+    let w = world(vec![reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT24H"}), Some("skip"), true)]);
+    w.event("BOOKED", json!({"visitAt": T0 + 3_600_000})).await;
+    assert_eq!(w.script.called(), vec!["Ns.late"], "the reminder is never sent late");
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(run.context["steps"]["w"], json!({"waited": false, "at": (T0 + 3_600_000 - DAY) / 1000, "skipped": true}));
+    let skipped = run.log.iter().find(|l| l.status == "SKIPPED").expect("logged");
+    assert_eq!((skipped.node.as_deref(), skipped.branch.as_deref()), (Some("w"), Some(BRANCH_MISSED)));
+    assert_eq!(skipped.error.as_deref(), Some(SKIPPED_NOTE));
+    assert_eq!(skipped.until, Some(T0 + 3_600_000 - DAY));
+}
+
+#[tokio::test]
+async fn a_skip_without_a_missed_path_ends_that_path() {
+    let w = world(vec![reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT24H"}), Some("skip"), false)]);
+    w.event("BOOKED", json!({"visitAt": T0 + 3_600_000})).await;
+    assert!(w.script.called().is_empty());
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done, "as an END would");
+    assert_eq!(run.error, None);
+    assert_eq!(w.statuses(), vec![":STARTED", "w:SKIPPED", ":DONE"]);
+    assert_eq!(run.log[1].error.as_deref(), Some("skipped: the time had passed"));
+}
+
+#[tokio::test]
+async fn a_passed_time_goes_on_now_by_default() {
+    for if_passed in [None, Some("now")] {
+        let w = world(vec![reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT24H"}), if_passed, true)]);
+        w.event("BOOKED", json!({"visitAt": T0 + 3_600_000})).await;
+        assert_eq!(w.script.called(), vec!["Ns.remind"], "{if_passed:?}: on at once, not by the missed path");
+        assert_eq!(w.only_run().context["steps"]["w"]["skipped"], json!(false));
+        assert_eq!(w.statuses(), vec![":STARTED", "w:DONE", "a:DONE", ":DONE"]);
+    }
+    // A time that is exactly now has come: it goes on, or skips.
+    let w = world(vec![reminder(json!({"from": "{{event.visitAt}}"}), Some("skip"), true)]);
+    w.event("BOOKED", json!({"visitAt": T0})).await;
+    assert_eq!(w.script.called(), vec!["Ns.late"]);
+}
+
+#[tokio::test]
+async fn a_wait_until_can_skip_too() {
+    let w = world(vec![json!({
+        "name": "visit", "trigger": {"key": "E"}, "start": "w",
+        "nodes": {"w": {"type": "WAIT", "until": "{{trigger.visitAt}}", "ifPassed": "skip"}, "a": {"type": "ACTION", "action": "Ns.remind"}, "late": {"type": "ACTION", "action": "Ns.late"}},
+        "transitions": [{"from": "w", "to": "a"}, {"from": "w", "to": "late", "branch": "missed"}]
+    })]);
+    w.event("E", json!({"visitAt": "2020-01-01"})).await;
+    assert_eq!(w.script.called(), vec!["Ns.late"]);
+    assert_eq!(w.only_run().context["steps"]["w"], json!({"waited": false, "skipped": true}));
+}
+
+#[tokio::test]
+async fn a_broken_until_time_stops_the_run() {
+    let fails = |u: Value, data: Value| async move {
+        let w = world(vec![reminder(u, None, false)]);
+        w.event("BOOKED", data).await;
+        let run = w.only_run();
+        assert_eq!(run.status, RunStatus::Failed);
+        assert!(w.script.called().is_empty());
+        run.error.unwrap()
+    };
+    assert_eq!(
+        fails(json!({"from": "{{event.nothing}}"}), json!({})).await,
+        "\"Day before\" cannot wait: the date and time to wait for is not a time."
+    );
+    assert_eq!(fails(json!({"from": "{{event.visitAt}}"}), json!({"visitAt": "next week"})).await, "\"Day before\" cannot wait: the date and time to wait for is not a time.");
+    assert_eq!(fails(json!({"offset": "-PT1H"}), json!({})).await, "\"Day before\" cannot wait: it does not say which date and time to wait for.");
+    assert_eq!(fails(json!({"from": " "}), json!({})).await, "\"Day before\" cannot wait: it does not say which date and time to wait for.");
+    assert_eq!(fails(json!("tomorrow"), json!({})).await, "\"Day before\" cannot wait: the date and time to wait for could not be read.");
+    assert_eq!(
+        fails(json!({"from": "{{event.at}}", "tz": "Mars/Base"}), json!({"at": T0 + DAY})).await,
+        "\"Day before\" cannot wait: \"Mars/Base\" is not a time zone."
+    );
+    assert_eq!(
+        fails(json!({"from": "{{event.at}}", "quiet": {"from": "21:00"}}), json!({"at": T0 + DAY})).await,
+        "\"Day before\" cannot wait: the quiet hours need both a start and an end."
+    );
+}
+
+#[tokio::test]
+async fn a_test_run_cuts_an_until_time_short() {
+    let w = world(vec![]);
+    let flow = reminder(json!({"from": "{{event.visitAt}}", "offset": "-PT24H"}), Some("skip"), true);
+    let visit = T0 + 3 * DAY;
+    let run = w.engine.start_test("leadzumptwo", "FIN", false, &flow, &json!({"visitAt": visit}), 142).await.unwrap().unwrap();
+    assert_eq!(run.waits["w"].until, Some(T0 + TEST_WAIT_SECONDS * 1000));
+    assert!(w.fire_next_timer().await);
+    assert_eq!(w.script.called(), vec!["Ns.remind"]);
+    let run = w.only_run();
+    assert_eq!(run.context["steps"]["w"], json!({"waited": true, "at": (visit - DAY) / 1000, "skipped": false}), "the time worked out, not the minute");
+    // A passed time still skips in a test run.
+    let w = world(vec![]);
+    w.engine.start_test("leadzumptwo", "FIN", false, &flow, &json!({"visitAt": T0 + 3_600_000}), 142).await.unwrap().unwrap();
+    assert_eq!(w.script.called(), vec!["Ns.late"]);
+}
+
+#[tokio::test]
+async fn other_steps_never_follow_a_missed_link() {
+    // A missed link drawn from an action (the check refuses it) is not a way on.
+    let w = world(vec![json!({
+        "name": "x", "trigger": {"key": "E"}, "start": "a",
+        "nodes": {"a": {"type": "ACTION", "action": "Ns.one"}, "b": {"type": "ACTION", "action": "Ns.two"}, "c": {"type": "ACTION", "action": "Ns.three"}},
+        "transitions": [{"from": "a", "to": "b"}, {"from": "a", "to": "c", "branch": "missed"}]
+    })]);
+    w.event("E", json!({})).await;
+    assert_eq!(w.script.called(), vec!["Ns.one", "Ns.two"]);
+}
