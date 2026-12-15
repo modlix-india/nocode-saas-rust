@@ -2190,6 +2190,33 @@ fn firebase_cfg(url: &str) -> EditorConfig {
     cfg
 }
 
+/// LZT-3033: the platform's Firebase project not found (a Google Cloud project that was never
+/// added to Firebase answers 404): the save is a plain 400 saying nothing was generated, the
+/// provider's answer only in `debugMessage`, and no app is stored.
+#[tokio::test]
+async fn a_push_app_whose_firebase_project_is_missing_is_refused_plainly_and_not_saved() {
+    async fn missing(axum::extract::Path(project): axum::extract::Path<String>) -> (StatusCode, Json<serde_json::Value>) {
+        let msg = format!("Firebase project {project} not found.");
+        (StatusCode::NOT_FOUND, Json(serde_json::json!({"error": {"code": 404, "message": msg, "status": "NOT_FOUND"}})))
+    }
+    let fake = Arc::new(FakeFirebase::default());
+    let app = Router::new()
+        .route("/token", axum::routing::post(fb_token))
+        .route("/v1beta1/projects/{project}/androidApps", get(missing))
+        .with_state(fake.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let e = env_with(firebase_cfg(&url));
+    let android = r#"{"details":{"name":"Shop App","android":true,"publishMode":"PLATFORM_ACCOUNT","pushNotifications":true}}"#;
+    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], android).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+    assert_eq!(path(&r.obj(), &["code"]), Some(&s("UI.MOBILE_APP_PUSH_SETUP_FAILED")));
+    assert!(r.text().contains("not found"), "the provider's answer is kept for support: {}", r.text());
+    let list = e.send("GET", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], "").await;
+    assert_eq!(list.text().replace(char::is_whitespace, ""), "[]", "nothing was saved: {}", list.text());
+}
+
 #[tokio::test]
 async fn an_android_app_with_push_is_registered_in_the_platform_firebase_project() {
     let (fake, url) = fake_firebase().await;

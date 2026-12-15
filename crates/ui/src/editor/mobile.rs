@@ -328,6 +328,9 @@ impl MobileApps {
             }
         };
         app.insert("status".into(), JValue::Str("PENDING".into()));
+        // A new build starts clean: the last run's error, sent back with the record, made a
+        // queued build read as failed (LZT-3032).
+        app.insert("errorMessage".into(), JValue::Null);
         let clock = Clock::now();
         let user = JValue::Str(ca.user.id.to_string());
         let is_new = app.get("id").is_none_or(JValue::is_null);
@@ -403,6 +406,13 @@ impl MobileApps {
 
     fn ios_failure(e: anyhow::Error, what: &str) -> AppError {
         AppError::Internal(anyhow::anyhow!("{what}: {e}"))
+    }
+
+    /// Push could not be set up (the platform's Firebase project or Apple refused): a plain
+    /// refusal saying nothing was generated, with the provider's answer kept for support in
+    /// `debugMessage`. It ran before the save, so the stored app is unchanged (LZT-3033).
+    fn push_failure(e: anyhow::Error, what: &str) -> AppError {
+        crate::catalogue::literal("UI.MOBILE_APP_PUSH_SETUP_FAILED", StatusCode::BAD_REQUEST, format!("{what}: {e}")).into()
     }
 
     /// `MobileAppService.update`: a keystore for a new app (or one without), the iOS
@@ -546,7 +556,7 @@ impl MobileApps {
                     .firebase
                     .android_config(&android_package(client, &name), &format!("{name} - {client}"))
                     .await
-                    .map_err(|e| Self::ios_failure(e, "Failed to register the mobile app with Firebase"))?;
+                    .map_err(|e| Self::push_failure(e, "Failed to register the mobile app with Firebase"))?;
                 let m: JMap = values.into_iter().map(|(k, v)| (k, JValue::Str(v.as_str().unwrap_or("").to_string()))).collect();
                 app.insert("firebaseAndroid".into(), JValue::Object(m));
             }
@@ -566,7 +576,7 @@ impl MobileApps {
                 self.apple.replace_profile(&apple_id, &format!("{name} - {client} - App Store")).await
             }
             .await
-            .map_err(|e| Self::ios_failure(e, "Failed to turn on push notifications for the iOS app"))?;
+            .map_err(|e| Self::push_failure(e, "Failed to turn on push notifications for the iOS app"))?;
             if !made.trim().is_empty() {
                 app.insert("iosProvisioningProfile".into(), JValue::Str(made));
             }
@@ -620,7 +630,9 @@ impl MobileApps {
             app.insert("errorMessage".into(), req["errorMessage"].clone());
         } else {
             app.insert("status".into(), req.get("status").cloned().unwrap_or_default());
-            if str_field(&req, "status") == Some("SUCCESS") {
+            // Only a FAILED report keeps an error: a build that starts or succeeds drops the
+            // previous run's message (LZT-3032).
+            if str_field(&req, "status") != Some("FAILED") {
                 app.insert("errorMessage".into(), JValue::Null);
             }
         }
@@ -833,5 +845,36 @@ mod tests {
         let child = victim(&backend, "shop", "CHILD");
         assert!(m.delete(&caller("PARENT"), "shop", &child).await.unwrap());
         assert!(backend.all(COLLECTION).is_empty());
+    }
+
+    /// LZT-3032: the last run's error must not ride on a new build. A re-save queues the app
+    /// clean (the form sends the old message back), a builder's IN_PROGRESS drops it, and
+    /// only a FAILED report keeps one.
+    #[tokio::test]
+    async fn a_new_build_drops_the_last_runs_error() {
+        let (m, backend) = service(isolated());
+        let id = victim(&backend, "shop", "OWNER");
+        let mut sys = caller("SYSTEM");
+        sys.client_type_code = Some("SYS".into());
+        let failed = br#"{"status":"FAILED","errorMessage":"iOS build failed: xcodebuild archive failed"}"#;
+        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(true));
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("status").unwrap(), "FAILED");
+        assert!(stored.get_str("errorMessage").is_ok(), "a failure keeps its message");
+
+        let mut b = body(&format!(
+            r#"{{"id":"{id}","errorMessage":"iOS build failed: xcodebuild archive failed","details":{{"name":"Y","version":4}}}}"#
+        ));
+        b.insert("appCode".into(), JValue::from("shop"));
+        m.update(&caller("OWNER"), b).await.unwrap().unwrap();
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("status").unwrap(), "PENDING");
+        assert!(stored.get_str("errorMessage").is_err(), "a queued build carries no old error");
+
+        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(true));
+        assert_eq!(m.update_status(&sys, &id, br#"{"status":"IN_PROGRESS"}"#).await.unwrap(), Some(true));
+        let stored = &backend.all(COLLECTION)[0];
+        assert_eq!(stored.get_str("status").unwrap(), "IN_PROGRESS");
+        assert!(stored.get_str("errorMessage").is_err(), "a started build carries no old error");
     }
 }
