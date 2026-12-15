@@ -196,6 +196,14 @@ java_text = "Android push on the client's own developer account needs the client
 when = "Saving an Android mobile app with push on, on the client's own developer accounts, without a complete set of Firebase values or with Modlix's project in them."
 audience = "signed-in"
 
+[UI.MOBILE_APP_PUSH_SETUP_FAILED]
+status = 400
+text = "Push notifications could not be set up for this app, so nothing was generated."
+action = "Try again later, or turn push notifications off to generate the app without them. If it keeps happening, tell support."
+java_text = "Push notifications could not be set up for the mobile app"
+when = "Saving a mobile app with push on fails while registering it with the platform's Firebase project or turning on push for its iOS bundle; nothing is saved."
+audience = "signed-in"
+
 [UI.INTERNAL_ONLY]
 status = 403
 text = "Only the platform's own organisation can do this."
