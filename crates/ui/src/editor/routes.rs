@@ -143,6 +143,7 @@ fn own_routes(st: St) -> Router {
     Router::new()
         .route("/api/ui/applications/{id}/mobileApps", get(list_mobile_apps).post(update_mobile_app))
         .route("/api/ui/applications/{id}/mobileApps/{mobile_id}", delete(delete_mobile_app))
+        .route("/api/ui/applications/{id}/mobileApps/{mobile_id}/cancel", post(cancel_mobile_app))
         .route("/api/ui/applications/apple/certificates", get(apple_certificates))
         .route("/api/ui/applications/mobileApps/next", get(next_mobile_app))
         .route("/api/ui/applications/mobileApps/status/{status_id}", post(mobile_app_status))
@@ -299,6 +300,19 @@ async fn delete_mobile_app(State(st): State<St>, Path((app, id)): Path<(String, 
     respond(R, st.mobile.delete(&ca, &app, &id).await.map(|b| json(JValue::Bool(b))))
 }
 
+/// Rust only (LZT-3043): cancels the app's queued or running build. Same access as a save.
+async fn cancel_mobile_app(State(st): State<St>, Path((app, id)): Path<(String, String)>, h: HeaderMap) -> Response {
+    const R: &str = "/api/ui/applications/{appCode}/mobileApps/{id}/cancel";
+    let ca = match caller(&st, &h, R).await {
+        Ok(ca) => ca,
+        Err(r) => return r,
+    };
+    if let Err(r) = pre_authorize(&ca, MOBILE_APP_CREATE) {
+        return with_route(r, R);
+    }
+    respond(R, st.mobile.cancel(&ca, &app, &id).await.map(json))
+}
+
 async fn apple_certificates(State(st): State<St>, h: HeaderMap) -> Response {
     const R: &str = "/api/ui/applications/apple/certificates";
     let ca = match caller(&st, &h, R).await {
@@ -352,7 +366,7 @@ async fn mobile_app_status(State(st): State<St>, Path(id): Path<String>, h: Head
     respond(
         R,
         st.mobile.update_status(&ca, &id, &body).await.map(|v| match v {
-            Some(b) => json(JValue::Bool(b)),
+            Some(v) => json(v),
             None => Reply::empty(StatusCode::OK),
         }),
     )
