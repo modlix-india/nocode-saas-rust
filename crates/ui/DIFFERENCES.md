@@ -476,3 +476,17 @@ The write path is the `overridable` crate's, so its differences hold here too
       `<indexnow_key_salt>:<app>`, 32 hex), so nothing is stored; the ping names
       `https://<host>/indexnow.txt` as `keyLocation`. `[aeo] indexnow_enabled` is off by default
       (and on local): the body is logged instead of sent.
+46. **One mobile app build at a time (Rust only, LZT-3043).** `status` also takes `CANCELLED`, and
+    the record gains `buildId`, `queuedAt`, `claimedAt` and `heartbeatAt`. A save queues a new
+    build (a new `buildId`, `queuedAt` now) and is refused with `UI.MOBILE_APP_BUILD_RUNNING`
+    (409, nothing saved) while the last build is PENDING or IN_PROGRESS; a save without an id
+    finds the app and client's record, and a new record's id is derived from the app and client,
+    so a double click makes one record. `GET mobileApps/next` takes the oldest PENDING build only
+    while it is still PENDING (a guarded write), sets it IN_PROGRESS with `claimedAt` and
+    `heartbeatAt`, and answers it. A builder's report naming another `buildId` answers
+    `{"stale": true}`, and any report on a CANCELLED record `{"cancelled": true}`, both changing
+    nothing; `{"buildId", "heartbeat": true}` only sets `heartbeatAt`. Reads of the apps, a save,
+    a cancel and `next` fail a build queued over 30 minutes or with no sign of life for 20
+    (`PENDING_TIMEOUT_SECS`, `RUNNING_TIMEOUT_SECS`), and store it. `POST
+    /api/ui/applications/{appCode}/mobileApps/{id}/cancel` cancels a queued or running build
+    (`UI.MOBILE_APP_NOTHING_BUILDING`, 409, when there is none).

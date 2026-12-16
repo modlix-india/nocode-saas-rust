@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use axum::http::StatusCode;
-use mongodb::bson::doc;
+use mongodb::bson::oid::ObjectId;
+use mongodb::bson::{doc, Bson, Document};
 use overridable::backend::{Backend, Directory, Find};
 use overridable::pojo::{convert_json, decode_bson, map_field, str_field, to_jackson, CloneRule as C, Field, Kind as K, Pojo};
 use overridable::write::messages::{self as msg, Messages};
@@ -63,6 +64,13 @@ pub const MOBILE_APP: Pojo = Pojo {
             Field::new("iosError", K::Str, C::Copy),
             Field::new("buildAndroid", K::BoxBool, C::Copy),
             Field::new("buildIos", K::BoxBool, C::Copy),
+            // Rust only (LZT-3043): the build a save queued, when it was queued, when a builder
+            // took it and when that builder last said it is alive. A report naming another build
+            // is from an older run and changes nothing.
+            Field::new("buildId", K::Str, C::Copy),
+            Field::new("queuedAt", K::DateTime, C::Copy),
+            Field::new("claimedAt", K::DateTime, C::Copy),
+            Field::new("heartbeatAt", K::DateTime, C::Copy),
         ],
     ],
 };
@@ -116,6 +124,9 @@ pub const STATUS_UPDATE: Pojo = Pojo {
         Field::new("iosStatus", K::Str, C::Copy),
         Field::new("androidError", K::Str, C::Copy),
         Field::new("iosError", K::Str, C::Copy),
+        // Rust only (LZT-3043): the build this report is about, and a heartbeat (alive, no news).
+        Field::new("buildId", K::Str, C::Copy),
+        Field::new("heartbeat", K::BoxBool, C::Copy),
     ]],
 };
 
@@ -125,7 +136,17 @@ const PLATFORMS: [(&str, &str, &str, &str, &str); 2] = [
     ("ios", "buildIos", "iosStatus", "iosError", "iosAppURL"),
 ];
 
-const STATUSES: [&str; 4] = ["PENDING", "IN_PROGRESS", "SUCCESS", "FAILED"];
+const STATUSES: [&str; 5] = ["PENDING", "IN_PROGRESS", "SUCCESS", "FAILED", "CANCELLED"];
+
+/// A queued build no builder took within this long has failed (LZT-3043).
+pub const PENDING_TIMEOUT_SECS: i64 = 30 * 60;
+/// A taken build with no report or heartbeat within this long has failed (LZT-3043).
+pub const RUNNING_TIMEOUT_SECS: i64 = 20 * 60;
+pub const PENDING_TIMEOUT_MESSAGE: &str = "Timed out waiting for the builder. Start it again.";
+pub const RUNNING_TIMEOUT_MESSAGE: &str = "The build stopped responding. Start it again.";
+pub const CANCELLED_MESSAGE: &str = "Cancelled.";
+/// How many times a write that lost a race reads the record again before it gives up.
+const ATTEMPTS: usize = 5;
 const PUBLISH_MODES: [&str; 2] = ["TENANT_ACCOUNT", "PLATFORM_ACCOUNT"];
 
 fn bad_body() -> AppError {
@@ -321,6 +342,78 @@ fn local_now(clock: &Clock) -> JValue {
     JValue::Int(clock.secs() + overridable::pojo::java_zone_offset_seconds() as i64)
 }
 
+/// Now, in the seconds the record's dates read as (see [`local_now`]).
+fn now_secs() -> i64 {
+    Clock::now().secs() + overridable::pojo::java_zone_offset_seconds() as i64
+}
+
+/// Queued or building: a save waits for it, a cancel stops it (LZT-3043).
+pub fn is_running(app: &JMap) -> bool {
+    matches!(str_field(app, "status"), Some("PENDING" | "IN_PROGRESS"))
+}
+
+/// Why a queued or taken build is over by the clock at `now`, or `None` while it is in time
+/// (LZT-3043). Queued: since `queuedAt` (else `updatedAt`). Taken: since the last sign of life,
+/// `heartbeatAt` (else `claimedAt`, else `updatedAt`). A record with none of them is over.
+pub fn timed_out(app: &JMap, now: i64) -> Option<&'static str> {
+    let since = |fields: &[&str]| fields.iter().find_map(|f| app.get(*f).and_then(JValue::as_i64));
+    let (at, limit, message) = match str_field(app, "status") {
+        Some("PENDING") => (since(&["queuedAt", "updatedAt"]), PENDING_TIMEOUT_SECS, PENDING_TIMEOUT_MESSAGE),
+        Some("IN_PROGRESS") => (since(&["heartbeatAt", "claimedAt", "updatedAt"]), RUNNING_TIMEOUT_SECS, RUNNING_TIMEOUT_MESSAGE),
+        _ => return None,
+    };
+    at.is_none_or(|t| now - t > limit).then_some(message)
+}
+
+/// Ends a queued or running build as `status` (FAILED or CANCELLED) with `message`: the whole
+/// record, and each platform still queued or building.
+pub fn end_build(app: &mut JMap, status: &str, message: &str, now: i64) {
+    app.insert("status".into(), JValue::Str(status.into()));
+    app.insert("errorMessage".into(), JValue::Str(message.into()));
+    app.insert("updatedAt".into(), JValue::Int(now));
+    for (_, _, st, error, _) in PLATFORMS {
+        if matches!(str_field(app, st), Some("PENDING" | "IN_PROGRESS")) {
+            app.insert(st.into(), JValue::Str(status.into()));
+            app.insert(error.into(), JValue::Str(message.into()));
+        }
+    }
+}
+
+/// The state a record was read in: a write guarded by it lands only when no other write (a
+/// save, a builder, a cancel, a timeout) changed the record's build or status meanwhile.
+fn read_state(app: &JMap) -> Document {
+    let v = |f: &str| str_field(app, f).map(|s| Bson::String(s.to_string())).unwrap_or(Bson::Null);
+    doc! {"status": v("status"), "buildId": v("buildId")}
+}
+
+/// A new build's id: a random (version 4) UUID.
+pub fn new_build_id() -> String {
+    use rand::RngCore;
+    let mut b = [0u8; 16];
+    rand::thread_rng().fill_bytes(&mut b);
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// The id a new record of an app and client gets: the same for both of a double click's saves,
+/// so the second insert is refused as a duplicate and only one record is made (LZT-3043).
+pub fn pair_id(app_code: &str, client_code: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let h = Sha256::digest(format!("mobileApp\u{0}{app_code}\u{0}{client_code}").as_bytes());
+    let mut b = [0u8; 12];
+    b.copy_from_slice(&h[..12]);
+    ObjectId::from_bytes(b).to_hex()
+}
+
+/// What a builder hears about a report it should drop: `{"<key>": true}`.
+fn flag(key: &str) -> JValue {
+    let mut m = JMap::new();
+    m.insert(key.into(), JValue::Bool(true));
+    JValue::Object(m)
+}
+
 /// `MobileAppService` and the access rules `ApplicationService` puts around it.
 pub struct MobileApps {
     pub backend: Arc<dyn Backend>,
@@ -344,30 +437,95 @@ impl MobileApps {
         crate::catalogue::error_as("UI.APP_PERMISSION_REQUIRED", StatusCode::FORBIDDEN, msg::FORBIDDEN_PERMISSION, &["Authorities.Application_CREATE"])
     }
 
+    /// A save while a build is queued or running (LZT-3043).
+    fn build_running(&self) -> AppError {
+        crate::catalogue::literal("UI.MOBILE_APP_BUILD_RUNNING", StatusCode::CONFLICT, "A build is running. Cancel it or wait for it to finish.").into()
+    }
+
+    /// A cancel with no build queued or running (LZT-3043).
+    fn nothing_building(&self) -> AppError {
+        crate::catalogue::literal("UI.MOBILE_APP_NOTHING_BUILDING", StatusCode::CONFLICT, "Nothing is building.").into()
+    }
+
     async fn find_by_id(&self, id: &str) -> AppResult<Option<JMap>> {
         let d = self.backend.find_one(COLLECTION, overridable::Store::id_filter(id), None).await?;
         Ok(d.as_ref().map(decode))
     }
 
-    async fn save(&self, app: &mut JMap) -> AppResult<()> {
+    /// The stored record of an app and client, the newest if an older double click left two.
+    async fn find_by_pair(&self, app_code: &str, client_code: &str) -> AppResult<Option<JMap>> {
+        let d = self.backend.find_one(COLLECTION, doc! {"appCode": app_code, "clientCode": client_code}, Some(doc! {"updatedAt": -1})).await?;
+        Ok(d.as_ref().map(decode))
+    }
+
+    /// A new record is inserted under [`pair_id`]: a second insert of the same app and client
+    /// (a double click) is refused as a build already running. A stored record is written only
+    /// while it is still in `guard`'s state (see [`Self::write_if`]); otherwise refused the same.
+    async fn save(&self, app: &mut JMap, guard: Option<Document>) -> AppResult<()> {
+        match str_field(app, "id").map(str::to_string) {
+            Some(_) => {
+                if !self.write_if(app, guard.unwrap_or_default()).await? {
+                    return Err(self.build_running());
+                }
+            }
+            None => {
+                let id = pair_id(str_field(app, "appCode").unwrap_or(""), str_field(app, "clientCode").unwrap_or(""));
+                let mut stored = app.clone();
+                if let Some(JValue::Object(d)) = app.get("details") {
+                    stored.insert("details".into(), JValue::Object(stored_nested(&APP_DETAILS, d)));
+                }
+                stored.insert("id".into(), JValue::Str(id.clone()));
+                let d = to_document(&MOBILE_APP, &stored, None, &[]);
+                match self.backend.insert(COLLECTION, d).await {
+                    Ok(_) => {}
+                    Err(e) if overridable::backend::is_duplicate_key(&e) => return Err(self.build_running()),
+                    Err(e) => return Err(e.into()),
+                }
+                app.insert("id".into(), JValue::Str(id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Writes the stored record `app` (every field but its creation, a field the app does not
+    /// have cleared) only while it is in `guard`'s state (`{status, buildId}` of the copy the
+    /// write was made from). `false` when it was not written: another write came first, or
+    /// (Mongo counts only changed documents) the write changed nothing.
+    async fn write_if(&self, app: &JMap, guard: Document) -> AppResult<bool> {
+        let Some(id) = str_field(app, "id") else { return Ok(false) };
         let mut stored = app.clone();
         if let Some(JValue::Object(d)) = app.get("details") {
             stored.insert("details".into(), JValue::Object(stored_nested(&APP_DETAILS, d)));
         }
-        match str_field(app, "id").map(str::to_string) {
-            Some(id) => {
-                let prior = self.backend.find_one(COLLECTION, overridable::Store::id_filter(&id), None).await?;
-                let priors: Vec<&mongodb::bson::Document> = prior.iter().collect();
-                let d = to_document(&MOBILE_APP, &stored, None, &priors);
-                self.backend.replace(COLLECTION, overridable::write::persist::id_bson(&id), d).await?;
-            }
-            None => {
-                let d = to_document(&MOBILE_APP, &stored, None, &[]);
-                let id = self.backend.insert(COLLECTION, d).await?;
-                app.insert("id".into(), JValue::Str(overridable::write::transport::id_string(&id)));
+        let mut set = to_document(&MOBILE_APP, &stored, None, &[]);
+        set.remove("_id");
+        for f in MOBILE_APP.fields() {
+            if matches!(f.name, "id" | "createdAt" | "createdBy") {
+                set.remove(f.name);
+            } else if !set.contains_key(f.name) {
+                set.insert(f.name, Bson::Null);
             }
         }
-        Ok(())
+        let mut filter = overridable::Store::id_filter(id);
+        filter.extend(guard);
+        Ok(self.backend.update_many(COLLECTION, filter, set).await? > 0)
+    }
+
+    /// The record as it stands at `now`: a queued or taken build past its time is failed, and
+    /// that is stored (LZT-3043). Lazy: every read for the page, a save, a cancel and `next`
+    /// run it, so no job is needed.
+    async fn expire(&self, app: JMap, now: i64) -> AppResult<JMap> {
+        let Some(message) = timed_out(&app, now) else { return Ok(app) };
+        let mut ended = app.clone();
+        end_build(&mut ended, "FAILED", message, now);
+        if self.write_if(&ended, read_state(&app)).await? {
+            return Ok(ended);
+        }
+        // Another write came first: what it left.
+        Ok(match str_field(&app, "id") {
+            Some(id) => self.find_by_id(id).await?.unwrap_or(app),
+            None => app,
+        })
     }
 
     /// `listMobileApps`: the caller's own client's apps (Java's `nonNullValue` picks the
@@ -380,7 +538,12 @@ impl MobileApps {
         }
         let cc = ca.client_code.as_deref().or(client).unwrap_or("");
         let docs = self.backend.find(COLLECTION, Find::new(doc! {"appCode": app, "clientCode": cc})).await?;
-        Ok(JValue::Array(docs.iter().map(|d| to_reply(&decode(d))).collect()))
+        let now = now_secs();
+        let mut out = Vec::with_capacity(docs.len());
+        for d in &docs {
+            out.push(to_reply(&self.expire(decode(d), now).await?));
+        }
+        Ok(JValue::Array(out))
     }
 
     /// `updateMobileApp` and `MobileAppService.update`.
@@ -397,27 +560,53 @@ impl MobileApps {
         // An edit by id: the stored record must be this client's app of this path app (the
         // client is the caller's or one it manages, checked above). Without it any holder of
         // the authority took over another tenant's record and its signing keys (XCLIENT-AUDIT C1).
+        // Without an id, the app and client's stored record if there is one: one record per
+        // app and client, so a page that lost the id cannot queue a second build (LZT-3043).
         let existing = match str_field(&app, "id").map(str::to_string) {
-            None => None,
+            None => {
+                let (a, c) = (str_field(&app, "appCode").unwrap_or("").to_string(), str_field(&app, "clientCode").unwrap_or("").to_string());
+                let found = self.find_by_pair(&a, &c).await?;
+                if let Some(id) = found.as_ref().and_then(|e| str_field(e, "id")) {
+                    app.insert("id".into(), JValue::Str(id.to_string()));
+                }
+                found
+            }
             Some(id) => {
                 let Some(existing) = self.find_by_id(&id).await? else { return Ok(None) };
                 if str_field(&existing, "clientCode") != str_field(&app, "clientCode") || str_field(&existing, "appCode") != str_field(&app, "appCode") {
                     return Err(self.forbidden());
                 }
-                // A masked secret sent back means "keep the stored one".
-                for f in SECRET_FIELDS {
-                    if str_field(&app, f) == Some(SECRET_MASK) {
-                        app.insert(f.into(), existing.get(f).cloned().unwrap_or_default());
-                    }
-                }
                 Some(existing)
             }
         };
+        if let Some(existing) = &existing {
+            // A masked secret sent back means "keep the stored one".
+            for f in SECRET_FIELDS {
+                if str_field(&app, f) == Some(SECRET_MASK) {
+                    app.insert(f.into(), existing.get(f).cloned().unwrap_or_default());
+                }
+            }
+        }
+        // A build still queued or running is not replaced: the save would reset it, and the old
+        // run's late report would overwrite the new one (LZT-3043). One past its time has failed.
+        let now = now_secs();
+        let existing = match existing {
+            Some(e) => Some(self.expire(e, now).await?),
+            None => None,
+        };
+        if existing.as_ref().is_some_and(is_running) {
+            return Err(self.build_running());
+        }
         app.insert("status".into(), JValue::Str("PENDING".into()));
         // A new build starts clean: the last run's error, sent back with the record, made a
         // queued build read as failed (LZT-3032).
         app.insert("errorMessage".into(), JValue::Null);
         plan_build(&mut app, existing.as_ref());
+        // The build this save queues (LZT-3043): only reports naming it count.
+        app.insert("buildId".into(), JValue::Str(new_build_id()));
+        app.insert("queuedAt".into(), JValue::Int(now));
+        app.insert("claimedAt".into(), JValue::Null);
+        app.insert("heartbeatAt".into(), JValue::Null);
         let clock = Clock::now();
         let user = JValue::Str(ca.user.id.to_string());
         let is_new = app.get("id").is_none_or(JValue::is_null);
@@ -522,9 +711,11 @@ impl MobileApps {
                 }
             }
             self.prepare_push(&mut app, None, &client).await?;
-            self.save(&mut app).await?;
+            self.save(&mut app, None).await?;
             return Ok(Some(app));
         };
+        // Written only while the record is as the save read it (LZT-3043).
+        let guard = read_state(&existing);
         if existing.get("androidKeystore").is_none_or(JValue::is_null) {
             self.keystore(&mut app)?;
         } else {
@@ -548,7 +739,7 @@ impl MobileApps {
                 app.insert("iosProvisioningProfile".into(), JValue::Str(profile));
             }
             self.prepare_push(&mut app, Some(&existing), &client).await?;
-            self.save(&mut app).await?;
+            self.save(&mut app, Some(guard)).await?;
             return Ok(Some(app));
         }
         if platform && has(&existing, "iosBundleId") && !has(&existing, "iosProvisioningProfile") && configured {
@@ -571,7 +762,7 @@ impl MobileApps {
                 app.insert("iosProvisioningProfile".into(), JValue::Str(made));
             }
             self.prepare_push(&mut app, Some(&existing), &client).await?;
-            self.save(&mut app).await?;
+            self.save(&mut app, Some(guard)).await?;
             return Ok(Some(app));
         }
         if Self::platform_account(&app) {
@@ -603,7 +794,7 @@ impl MobileApps {
         }
         Self::set_details_version(&mut app, &existing)?;
         self.prepare_push(&mut app, Some(&existing), &client).await?;
-        self.save(&mut app).await?;
+        self.save(&mut app, Some(guard)).await?;
         Ok(Some(app))
     }
 
@@ -694,16 +885,51 @@ impl MobileApps {
     }
 
     /// `findNextAppToGenerate`: the oldest pending request, for the SYSTEM client's builders.
+    /// Taking it is atomic (LZT-3043): it is written IN_PROGRESS with `claimedAt` and
+    /// `heartbeatAt` only while it is still PENDING with the same build, so two builders asking
+    /// at once never get the same build; the loser takes the next one. Builds past their time
+    /// are failed first. The record is answered as written, `buildId` included (one queued
+    /// before builds had ids gets one now).
     pub async fn next(&self, ca: &ContextAuthentication) -> AppResult<Option<JValue>> {
         if !ca.is_system_client() {
             return Err(self.err(StatusCode::FORBIDDEN, INTERNAL_ONLY, &[]));
         }
-        let d = self.backend.find_one(COLLECTION, doc! {"status": "PENDING"}, Some(doc! {"updatedAt": 1})).await?;
-        Ok(d.as_ref().map(|d| to_json(&decode(d))))
+        let now = now_secs();
+        let open = self.backend.find(COLLECTION, Find::new(doc! {"status": {"$in": ["PENDING", "IN_PROGRESS"]}})).await?;
+        for d in &open {
+            self.expire(decode(d), now).await?;
+        }
+        for _ in 0..ATTEMPTS {
+            let Some(d) = self.backend.find_one(COLLECTION, doc! {"status": "PENDING"}, Some(doc! {"updatedAt": 1})).await? else {
+                return Ok(None);
+            };
+            let read = decode(&d);
+            let mut app = read.clone();
+            app.insert("status".into(), JValue::Str("IN_PROGRESS".into()));
+            app.insert("errorMessage".into(), JValue::Null);
+            app.insert("claimedAt".into(), JValue::Int(now));
+            app.insert("heartbeatAt".into(), JValue::Int(now));
+            if str_field(&app, "buildId").is_none_or(str::is_empty) {
+                app.insert("buildId".into(), JValue::Str(new_build_id()));
+            }
+            let mut started = JMap::new();
+            started.insert("status".into(), JValue::Str("IN_PROGRESS".into()));
+            apply_report(&mut app, &started);
+            if self.write_if(&app, read_state(&read)).await? {
+                return Ok(Some(to_json(&app)));
+            }
+        }
+        Ok(None)
     }
 
     /// `updateStatus`: a builder's report. `None` for an unknown id (an empty 200).
-    pub async fn update_status(&self, ca: &ContextAuthentication, id: &str, body: &[u8]) -> AppResult<Option<bool>> {
+    ///
+    /// LZT-3043: the record CANCELLED answers `{"cancelled": true}` and a report naming another
+    /// `buildId` (an older run's) `{"stale": true}`, both changing nothing. A report without
+    /// `buildId` (an older builder) counts unless the build was cancelled. `{"buildId",
+    /// "heartbeat": true}` only says the builder is alive. Every report that counts sets
+    /// `heartbeatAt`, and answers `true`.
+    pub async fn update_status(&self, ca: &ContextAuthentication, id: &str, body: &[u8]) -> AppResult<Option<JValue>> {
         let Ok(JValue::Object(m)) = overridable::json::parse(body) else { return Err(bad_body()) };
         let req = convert_json(&STATUS_UPDATE, &m);
         check_enum(&req, "status", &STATUSES)?;
@@ -712,22 +938,77 @@ impl MobileApps {
         if !ca.is_system_client() {
             return Err(self.err(StatusCode::FORBIDDEN, INTERNAL_ONLY, &[]));
         }
-        let Some(mut app) = self.find_by_id(id).await? else { return Ok(None) };
-        app.insert("updatedAt".into(), local_now(&Clock::now()));
-        if str_field(&req, "errorMessage").is_some_and(|e| !e.trim().is_empty()) {
-            app.insert("status".into(), JValue::Str("FAILED".into()));
-            app.insert("errorMessage".into(), req["errorMessage"].clone());
-        } else {
-            app.insert("status".into(), req.get("status").cloned().unwrap_or_default());
-            // Only a FAILED report keeps an error: a build that starts or succeeds drops the
-            // previous run's message (LZT-3032).
-            if str_field(&req, "status") != Some("FAILED") {
-                app.insert("errorMessage".into(), JValue::Null);
+        let build = str_field(&req, "buildId").filter(|b| !b.trim().is_empty()).map(str::to_string);
+        let heartbeat = req.get("heartbeat") == Some(&JValue::Bool(true));
+        let dropped = |app: &JMap| {
+            if str_field(app, "status") == Some("CANCELLED") {
+                Some(flag("cancelled"))
+            } else if build.as_deref().is_some_and(|b| str_field(app, "buildId") != Some(b)) {
+                Some(flag("stale"))
+            } else {
+                None
+            }
+        };
+        for _ in 0..ATTEMPTS {
+            let Some(read) = self.find_by_id(id).await? else { return Ok(None) };
+            if let Some(answer) = dropped(&read) {
+                return Ok(Some(answer));
+            }
+            let now = now_secs();
+            let mut app = read.clone();
+            app.insert("heartbeatAt".into(), JValue::Int(now));
+            if !heartbeat {
+                app.insert("updatedAt".into(), JValue::Int(now));
+                if str_field(&req, "errorMessage").is_some_and(|e| !e.trim().is_empty()) {
+                    app.insert("status".into(), JValue::Str("FAILED".into()));
+                    app.insert("errorMessage".into(), req["errorMessage"].clone());
+                } else {
+                    app.insert("status".into(), req.get("status").cloned().unwrap_or_default());
+                    // Only a FAILED report keeps an error: a build that starts or succeeds drops
+                    // the previous run's message (LZT-3032).
+                    if str_field(&req, "status") != Some("FAILED") {
+                        app.insert("errorMessage".into(), JValue::Null);
+                    }
+                }
+                apply_report(&mut app, &req);
+            }
+            if self.write_if(&app, read_state(&read)).await? {
+                return Ok(Some(JValue::Bool(true)));
             }
         }
-        apply_report(&mut app, &req);
-        self.save(&mut app).await?;
-        Ok(Some(true))
+        // Every try lost a race or changed nothing: say what stands now.
+        let Some(now) = self.find_by_id(id).await? else { return Ok(None) };
+        Ok(Some(dropped(&now).unwrap_or(JValue::Bool(true))))
+    }
+
+    /// Cancels the app's queued or running build (LZT-3043): CANCELLED with `errorMessage`
+    /// "Cancelled.", so a builder that reports on it hears `{"cancelled": true}`. The record
+    /// must be of the path's app and of the caller's client or one it manages (as a save);
+    /// one with no build queued or running is refused with a 409. Answers the record as a save
+    /// does.
+    pub async fn cancel(&self, ca: &ContextAuthentication, path_app: &str, id: &str) -> AppResult<JValue> {
+        let Some(mut read) = self.find_by_id(id).await? else { return Err(self.forbidden()) };
+        let (a, c) = (str_field(&read, "appCode").unwrap_or("").to_string(), str_field(&read, "clientCode").unwrap_or("").to_string());
+        let mine = ca.client_code();
+        if a != path_app || c.is_empty() || mine.is_empty() || (c != mine && !self.directory.does_client_manage_client_code(mine, &c).await?) {
+            return Err(self.forbidden());
+        }
+        for _ in 0..ATTEMPTS {
+            let now = now_secs();
+            let current = self.expire(read, now).await?;
+            if !is_running(&current) {
+                return Err(self.nothing_building());
+            }
+            let mut cancelled = current.clone();
+            end_build(&mut cancelled, "CANCELLED", CANCELLED_MESSAGE, now);
+            cancelled.insert("updatedBy".into(), JValue::Str(ca.user.id.to_string()));
+            if self.write_if(&cancelled, read_state(&current)).await? {
+                return Ok(to_reply(&cancelled));
+            }
+            let Some(again) = self.find_by_id(id).await? else { return Err(self.forbidden()) };
+            read = again;
+        }
+        Err(self.build_running())
     }
 }
 
@@ -945,7 +1226,7 @@ mod tests {
         let mut sys = caller("SYSTEM");
         sys.client_type_code = Some("SYS".into());
         let failed = br#"{"status":"FAILED","errorMessage":"iOS build failed: xcodebuild archive failed"}"#;
-        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(true));
+        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(JValue::Bool(true)));
         let stored = &backend.all(COLLECTION)[0];
         assert_eq!(stored.get_str("status").unwrap(), "FAILED");
         assert!(stored.get_str("errorMessage").is_ok(), "a failure keeps its message");
@@ -959,8 +1240,8 @@ mod tests {
         assert_eq!(stored.get_str("status").unwrap(), "PENDING");
         assert!(stored.get_str("errorMessage").is_err(), "a queued build carries no old error");
 
-        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(true));
-        assert_eq!(m.update_status(&sys, &id, br#"{"status":"IN_PROGRESS"}"#).await.unwrap(), Some(true));
+        assert_eq!(m.update_status(&sys, &id, failed).await.unwrap(), Some(JValue::Bool(true)));
+        assert_eq!(m.update_status(&sys, &id, br#"{"status":"IN_PROGRESS"}"#).await.unwrap(), Some(JValue::Bool(true)));
         let stored = &backend.all(COLLECTION)[0];
         assert_eq!(stored.get_str("status").unwrap(), "IN_PROGRESS");
         assert!(stored.get_str("errorMessage").is_err(), "a started build carries no old error");
@@ -1035,4 +1316,257 @@ mod tests {
         apply_report(&mut app, &app_of(r#"{"status":"FAILED","androidAppURL":""}"#));
         assert_eq!(st(&app, "androidAppURL"), Some("a1"));
     }
+
+    // ── LZT-3043: one build at a time, reported by id, timed out, cancelled ──
+
+    fn system() -> ContextAuthentication {
+        let mut sys = caller("SYSTEM");
+        sys.client_type_code = Some("SYS".into());
+        sys
+    }
+
+    /// A stored app of OWNER in `shop` in `status` with build `build`; `dates` are minutes ago.
+    fn stored(backend: &MemBackend, status: &str, build: &str, dates: &[(&str, i64)]) -> String {
+        let mut d = doc! {"appCode": "shop", "clientCode": "OWNER", "status": status, "buildId": build, "androidStatus": status,
+            "androidKeystore": "JKS", "androidStorePass": "sp", "androidKeyPass": "kp", "androidAlias": "a",
+            "buildAndroid": true, "details": {"name": "V", "android": true, "version": 3}};
+        let now = chrono::Utc::now().timestamp_millis();
+        for (f, minutes) in dates {
+            d.insert(*f, mongodb::bson::DateTime::from_millis(now - minutes * 60_000));
+        }
+        overridable::write::transport::id_string(&backend.put_raw(COLLECTION, d))
+    }
+
+    fn row(backend: &MemBackend) -> JMap {
+        decode(&backend.all(COLLECTION)[0])
+    }
+
+    fn resave(id: &str) -> JMap {
+        let mut b = body(&format!(r#"{{"id":"{id}","details":{{"name":"Y","android":true,"version":3}}}}"#));
+        b.insert("appCode".into(), JValue::from("shop"));
+        b
+    }
+
+    #[tokio::test]
+    async fn a_save_while_a_build_is_queued_or_running_is_refused_and_changes_nothing() {
+        for status in ["PENDING", "IN_PROGRESS"] {
+            let (m, backend) = service(isolated());
+            let id = stored(&backend, status, "b1", &[("queuedAt", 2), ("claimedAt", 1), ("heartbeatAt", 1), ("updatedAt", 1)]);
+            let before = backend.all(COLLECTION);
+            let e = m.update(&caller("OWNER"), resave(&id)).await.unwrap_err();
+            assert_eq!(e.status(), StatusCode::CONFLICT, "{status}");
+            assert_eq!(backend.all(COLLECTION), before, "{status}: nothing changed");
+            // Without the id too: the app and client's record is found.
+            let mut b = body(r#"{"details":{"name":"Y","android":true}}"#);
+            b.insert("appCode".into(), JValue::from("shop"));
+            assert_eq!(m.update(&caller("OWNER"), b).await.unwrap_err().status(), StatusCode::CONFLICT);
+            assert_eq!(backend.all(COLLECTION).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_save_after_a_finished_or_cancelled_build_queues_a_new_one() {
+        for status in ["SUCCESS", "FAILED", "CANCELLED"] {
+            let (m, backend) = service(isolated());
+            let id = stored(&backend, status, "b1", &[("updatedAt", 1), ("heartbeatAt", 1)]);
+            m.update(&caller("OWNER"), resave(&id)).await.unwrap().unwrap();
+            let r = row(&backend);
+            assert_eq!(st(&r, "status"), Some("PENDING"));
+            let build = st(&r, "buildId").unwrap();
+            assert!(build != "b1" && build.len() == 36, "{build}");
+            assert!(r.get("queuedAt").and_then(JValue::as_i64).is_some_and(|t| (now_secs() - t).abs() < 5));
+            assert_eq!((r.get("claimedAt"), r.get("heartbeatAt"), r.get("errorMessage")), (Some(&JValue::Null), Some(&JValue::Null), Some(&JValue::Null)));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_double_click_on_a_new_app_makes_one_record() {
+        let (m, backend) = service(isolated());
+        let new = || {
+            let mut b = body(r#"{"details":{"name":"N","android":true}}"#);
+            b.insert("appCode".into(), JValue::from("shop"));
+            b
+        };
+        let owner = caller("OWNER");
+        let (a, b) = tokio::join!(m.update(&owner, new()), m.update(&owner, new()));
+        assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1);
+        assert_eq!(a.err().or(b.err()).unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(backend.all(COLLECTION).len(), 1);
+        assert_eq!(pair_id("shop", "OWNER"), pair_id("shop", "OWNER"));
+        assert_ne!(pair_id("shop", "OWNER"), pair_id("shop", "OTHER"));
+    }
+
+    #[tokio::test]
+    async fn a_save_is_allowed_once_the_running_build_timed_out() {
+        // Queued 31 minutes ago and never taken.
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "PENDING", "b1", &[("queuedAt", 31), ("updatedAt", 31)]);
+        m.update(&caller("OWNER"), resave(&id)).await.unwrap().unwrap();
+        assert_eq!(st(&row(&backend), "status"), Some("PENDING"));
+        assert_ne!(st(&row(&backend), "buildId"), Some("b1"));
+        // Taken, last heard of 21 minutes ago.
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "IN_PROGRESS", "b1", &[("queuedAt", 40), ("claimedAt", 39), ("heartbeatAt", 21)]);
+        m.update(&caller("OWNER"), resave(&id)).await.unwrap().unwrap();
+        assert_eq!(st(&row(&backend), "status"), Some("PENDING"));
+    }
+
+    #[tokio::test]
+    async fn reading_the_apps_fails_builds_past_their_time_and_stores_it() {
+        let (m, backend) = service(isolated());
+        stored(&backend, "PENDING", "b1", &[("queuedAt", 31), ("updatedAt", 1)]);
+        let list = m.list(&caller("OWNER"), "shop", None).await.unwrap();
+        let JValue::Array(list) = list else { panic!("a list") };
+        let r = list[0].as_object().unwrap();
+        assert_eq!((st(r, "status"), st(r, "errorMessage")), (Some("FAILED"), Some(PENDING_TIMEOUT_MESSAGE)));
+        let stored_row = row(&backend);
+        assert_eq!((st(&stored_row, "status"), st(&stored_row, "androidStatus")), (Some("FAILED"), Some("FAILED")));
+        assert_eq!(st(&stored_row, "androidError"), Some(PENDING_TIMEOUT_MESSAGE));
+
+        // A queue without queuedAt (saved before it existed) counts from updatedAt.
+        let (m, backend) = service(isolated());
+        stored(&backend, "PENDING", "b1", &[("updatedAt", 29)]);
+        m.list(&caller("OWNER"), "shop", None).await.unwrap();
+        assert_eq!(st(&row(&backend), "status"), Some("PENDING"), "in time");
+
+        // Running: the heartbeat counts, else the claim, else the last update.
+        for (dates, failed) in [
+            (vec![("claimedAt", 25), ("heartbeatAt", 19)], false),
+            (vec![("claimedAt", 25), ("heartbeatAt", 21)], true),
+            (vec![("claimedAt", 21), ("updatedAt", 1)], true),
+            (vec![("updatedAt", 19)], false),
+        ] {
+            let (m, backend) = service(isolated());
+            stored(&backend, "IN_PROGRESS", "b1", &dates);
+            m.list(&caller("OWNER"), "shop", None).await.unwrap();
+            let r = row(&backend);
+            if failed {
+                assert_eq!((st(&r, "status"), st(&r, "errorMessage")), (Some("FAILED"), Some(RUNNING_TIMEOUT_MESSAGE)), "{dates:?}");
+            } else {
+                assert_eq!(st(&r, "status"), Some("IN_PROGRESS"), "{dates:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_time_limits() {
+        let at = |status: &str, f: &str, t: i64| app_of(&format!(r#"{{"status":"{status}","{f}":{t}}}"#));
+        assert_eq!(timed_out(&at("PENDING", "queuedAt", 0), PENDING_TIMEOUT_SECS), None);
+        assert_eq!(timed_out(&at("PENDING", "queuedAt", 0), PENDING_TIMEOUT_SECS + 1), Some(PENDING_TIMEOUT_MESSAGE));
+        assert_eq!(timed_out(&at("IN_PROGRESS", "heartbeatAt", 0), RUNNING_TIMEOUT_SECS + 1), Some(RUNNING_TIMEOUT_MESSAGE));
+        assert_eq!(timed_out(&at("SUCCESS", "updatedAt", 0), i64::MAX / 2), None);
+    }
+
+    #[tokio::test]
+    async fn next_takes_a_build_once_and_answers_its_id() {
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "PENDING", "b1", &[("queuedAt", 1), ("updatedAt", 1)]);
+        let sys = system();
+        let (a, b) = tokio::join!(m.next(&sys), m.next(&sys));
+        let taken: Vec<JValue> = [a.unwrap(), b.unwrap()].into_iter().flatten().collect();
+        assert_eq!(taken.len(), 1, "two builders asking at once: one gets it");
+        let t = taken[0].as_object().unwrap();
+        assert_eq!((st(t, "id"), st(t, "status"), st(t, "buildId")), (Some(id.as_str()), Some("IN_PROGRESS"), Some("b1")));
+        assert!(t.get("claimedAt").is_some() && t.get("heartbeatAt").is_some());
+        assert_eq!(st(t, "androidKeystore"), Some("JKS"), "the builders get the real keystore");
+        let r = row(&backend);
+        assert_eq!((st(&r, "status"), st(&r, "androidStatus")), (Some("IN_PROGRESS"), Some("IN_PROGRESS")));
+        assert!(m.next(&system()).await.unwrap().is_none());
+
+        // The take is guarded: a write from the PENDING copy no longer lands.
+        let mut late = r.clone();
+        late.insert("status".into(), JValue::from("IN_PROGRESS"));
+        let pending = app_of(r#"{"status":"PENDING","buildId":"b1"}"#);
+        assert!(!m.write_if(&late, read_state(&pending)).await.unwrap());
+
+        // A stale queue is failed, not handed out; one queued before ids gets one.
+        let (m, backend) = service(isolated());
+        stored(&backend, "PENDING", "b1", &[("queuedAt", 31), ("updatedAt", 31)]);
+        assert!(m.next(&system()).await.unwrap().is_none());
+        assert_eq!(st(&row(&backend), "status"), Some("FAILED"));
+        let (m, backend) = service(isolated());
+        backend.put_raw(COLLECTION, doc! {"appCode": "shop", "clientCode": "OWNER", "status": "PENDING", "updatedAt": mongodb::bson::DateTime::now()});
+        let t = m.next(&system()).await.unwrap().unwrap();
+        assert_eq!(st(t.as_object().unwrap(), "buildId").map(str::len), Some(36));
+        assert_eq!(st(&row(&backend), "buildId").map(str::len), Some(36));
+    }
+
+    #[tokio::test]
+    async fn reports_of_another_build_are_stale_and_change_nothing() {
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "IN_PROGRESS", "b2", &[("claimedAt", 1), ("heartbeatAt", 1)]);
+        let before = backend.all(COLLECTION);
+        let r = m.update_status(&system(), &id, br#"{"buildId":"b1","status":"FAILED","errorMessage":"old run"}"#).await.unwrap();
+        assert_eq!(r, Some(flag("stale")));
+        assert_eq!(backend.all(COLLECTION), before);
+        // Its own build's reports count, and say it is alive.
+        let r = m.update_status(&system(), &id, br#"{"buildId":"b2","status":"IN_PROGRESS"}"#).await.unwrap();
+        assert_eq!(r, Some(JValue::Bool(true)));
+        let r = m.update_status(&system(), &id, br#"{"buildId":"b2","status":"SUCCESS","androidAppURL":"u"}"#).await.unwrap();
+        assert_eq!(r, Some(JValue::Bool(true)));
+        let after = row(&backend);
+        assert_eq!((st(&after, "status"), st(&after, "androidAppURL")), (Some("SUCCESS"), Some("u")));
+        assert!(after.get("heartbeatAt").and_then(JValue::as_i64).is_some_and(|t| (now_secs() - t).abs() < 5));
+        // An older builder (no id) still counts.
+        let r = m.update_status(&system(), &id, br#"{"status":"FAILED","errorMessage":"x"}"#).await.unwrap();
+        assert_eq!(r, Some(JValue::Bool(true)));
+        assert_eq!(st(&row(&backend), "status"), Some("FAILED"));
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_only_says_the_builder_is_alive() {
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "IN_PROGRESS", "b1", &[("claimedAt", 19), ("heartbeatAt", 19), ("updatedAt", 19)]);
+        let r = m.update_status(&system(), &id, br#"{"buildId":"b1","heartbeat":true}"#).await.unwrap();
+        assert_eq!(r, Some(JValue::Bool(true)));
+        let after = row(&backend);
+        assert_eq!((st(&after, "status"), st(&after, "androidStatus")), (Some("IN_PROGRESS"), Some("IN_PROGRESS")));
+        assert!(after.get("heartbeatAt").and_then(JValue::as_i64).is_some_and(|t| (now_secs() - t).abs() < 5));
+        assert!(after.get("updatedAt").and_then(JValue::as_i64).is_some_and(|t| now_secs() - t > 18 * 60), "only the heartbeat moves");
+        // And keeps it alive past the 20 minutes from the claim.
+        m.list(&caller("OWNER"), "shop", None).await.unwrap();
+        assert_eq!(st(&row(&backend), "status"), Some("IN_PROGRESS"));
+    }
+
+    #[tokio::test]
+    async fn cancel_stops_the_build_and_the_builder_hears_it() {
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "IN_PROGRESS", "b1", &[("claimedAt", 1), ("heartbeatAt", 1)]);
+        // Only the app's own client (or its manager), under the path's app.
+        assert_eq!(m.cancel(&caller("ATTACK"), "shop", &id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(m.cancel(&caller("OWNER"), "other", &id).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(m.cancel(&caller("OWNER"), "shop", "000000000000000000000000").await.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert_eq!(st(&row(&backend), "status"), Some("IN_PROGRESS"));
+
+        let r = m.cancel(&caller("OWNER"), "shop", &id).await.unwrap();
+        let r = r.as_object().unwrap();
+        assert_eq!((st(r, "status"), st(r, "errorMessage")), (Some("CANCELLED"), Some(CANCELLED_MESSAGE)));
+        assert_eq!(st(r, "androidKeystore"), Some(SECRET_MASK));
+        let stored_row = row(&backend);
+        assert_eq!((st(&stored_row, "status"), st(&stored_row, "androidStatus")), (Some("CANCELLED"), Some("CANCELLED")));
+        assert_eq!(m.cancel(&caller("OWNER"), "shop", &id).await.unwrap_err().status(), StatusCode::CONFLICT, "nothing is building");
+
+        // Every report on it, with its id, without one, or a heartbeat, hears it and changes nothing.
+        let before = backend.all(COLLECTION);
+        for report in [&br#"{"buildId":"b1","status":"SUCCESS","androidAppURL":"u"}"#[..], br#"{"status":"SUCCESS"}"#, br#"{"buildId":"b1","heartbeat":true}"#, br#"{"buildId":"b0","status":"SUCCESS"}"#] {
+            assert_eq!(m.update_status(&system(), &id, report).await.unwrap(), Some(flag("cancelled")));
+        }
+        assert_eq!(backend.all(COLLECTION), before);
+        assert!(m.next(&system()).await.unwrap().is_none());
+
+        // A queued build is cancelled the same; a finished one is not.
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "PENDING", "b1", &[("queuedAt", 1)]);
+        m.cancel(&caller("OWNER"), "shop", &id).await.unwrap();
+        assert_eq!(st(&row(&backend), "status"), Some("CANCELLED"));
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "SUCCESS", "b1", &[("updatedAt", 1)]);
+        assert_eq!(m.cancel(&caller("OWNER"), "shop", &id).await.unwrap_err().status(), StatusCode::CONFLICT);
+        // One past its time has already failed: nothing to cancel.
+        let (m, backend) = service(isolated());
+        let id = stored(&backend, "IN_PROGRESS", "b1", &[("heartbeatAt", 25)]);
+        assert_eq!(m.cancel(&caller("OWNER"), "shop", &id).await.unwrap_err().status(), StatusCode::CONFLICT);
+        assert_eq!(st(&row(&backend), "status"), Some("FAILED"));
+    }
+
 }

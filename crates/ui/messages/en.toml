@@ -196,6 +196,22 @@ java_text = "Android push on the client's own developer account needs the client
 when = "Saving an Android mobile app with push on, on the client's own developer accounts, without a complete set of Firebase values or with Modlix's project in them."
 audience = "signed-in"
 
+[UI.MOBILE_APP_BUILD_RUNNING]
+status = 409
+text = "A build is running. Cancel it or wait for it to finish."
+action = "Cancel the build, or wait until it finishes and save again."
+java_text = "A build is running. Cancel it or wait for it to finish."
+when = "Saving a mobile app while its last build is still queued or building (LZT-3043); nothing is saved."
+audience = "signed-in"
+
+[UI.MOBILE_APP_NOTHING_BUILDING]
+status = 409
+text = "Nothing is building."
+action = "Save the app to start a new build."
+java_text = "Nothing is building."
+when = "Cancelling a mobile app build when the app has no queued or running build (LZT-3043)."
+audience = "signed-in"
+
 [UI.MOBILE_APP_PUSH_SETUP_FAILED]
 status = 400
 text = "Push notifications could not be set up for this app, so nothing was generated."
