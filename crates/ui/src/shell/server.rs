@@ -943,6 +943,11 @@ fn logout_script(return_url: &str) -> String {
     )
 }
 
+/// The beacon's answer to a cold start on another app: a one-time token into it, made from the
+/// session the beacon holds. It asks for `rememberMe` so the other app's sign-in is as long as
+/// the beacon's: the security service grants it only when the beacon's own token is a Remember
+/// me one, so a normal sign-in stays normal length. Without it every app reached through the
+/// beacon got the client's token time even under a year-long sign-in (PLAT-1779).
 fn bounce_script(return_url: &str, target_app: &str, target_client: &str) -> String {
     format!(
         "var back={};var targetAppCode={};var targetClientCode={};\
@@ -954,7 +959,7 @@ if(!lsToken||lsExpiry<Date.now()){{leave('sso','none');}}\
 else{{\
 var bearer;try{{bearer=JSON.parse(lsToken);}}catch(e){{bearer=lsToken;}}\
 fetch('/api/security/makeOneTimeToken',{{method:'POST',credentials:'omit',headers:{{'Content-Type':'application/json','Authorization':bearer,'appCode':'authzump','clientCode':'SYSTEM'}},\
-body:JSON.stringify({{targetAppCode:targetAppCode,targetClientCode:targetClientCode,authMode:'COOKIE'}})}})\
+body:JSON.stringify({{targetAppCode:targetAppCode,targetClientCode:targetClientCode,authMode:'COOKIE',rememberMe:true}})}})\
 .then(function(r){{if(!r.ok){{if(r.status===401||r.status===403){{forget();}}return null;}}return r.json();}})\
 .then(function(d){{if(d&&d.token){{leave('ott',d.token);}}else{{leave('sso','none');}}}})\
 .catch(function(){{leave('sso','none');}});\
@@ -1351,5 +1356,13 @@ mod tests {
         let mut anon = ca(true, &[NEW_DEPLOYMENT_AUTHORITY]);
         anon.authenticated = false;
         assert!(!may_flush_deployment(&anon));
+    }
+
+    // PLAT-1779: the app reached through the beacon keeps a Remember me session's length.
+    #[test]
+    fn the_beacon_asks_for_remember_me_on_the_one_time_token() {
+        let s = bounce_script("https://app.example/x", "leadzumptwo", "SYSTEM");
+        assert!(s.contains("authMode:'COOKIE',rememberMe:true"), "{s}");
+        assert!(s.contains("var targetAppCode='leadzumptwo';"), "{s}");
     }
 }
