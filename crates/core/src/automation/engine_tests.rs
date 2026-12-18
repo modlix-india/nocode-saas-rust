@@ -15,14 +15,14 @@ impl Automations for MemAutomations {
     async fn triggered_by(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Vec<Value>, CoreError> {
         Ok(self.0.iter().filter(|a| a.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str) == Some(event)).cloned().collect())
     }
-    /// The catalog of these tests: only `DEAL_MOVED` declares a subject path.
+    /// The catalog of these tests: only `DEAL_MOVED`, `WA_REPLY` and `AD_CHAT` declare a subject path.
     async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
-        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY").then(|| "dealId".to_string()))
+        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT").then(|| "dealId".to_string()))
     }
-    /// `DEAL_MOVED` and `WA_REPLY` are about a deal; `TASK_DONE` about a task (LZT-2908).
+    /// `DEAL_MOVED`, `WA_REPLY` and `AD_CHAT` are about a deal; `TASK_DONE` about a task (LZT-2908).
     async fn subject_kind(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
         Ok(match event {
-            "DEAL_MOVED" | "WA_REPLY" => Some("deal".into()),
+            "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" => Some("deal".into()),
             "TASK_DONE" => Some("task".into()),
             _ => None,
         })
@@ -1084,4 +1084,203 @@ async fn a_test_run_tells_nothing() {
     assert!(w.script.raised.lock().is_empty(), "a test must not change the record's state");
     // And a test on another product's deal does not start, as a real one would not.
     assert!(w.engine.start_test("leadzumptwo", "FIN", false, &flow, &json!({"dealId": "d1", "productId": "p2"}), 142).await.unwrap().is_none());
+}
+
+// ---------------------------------------------------------------- questions (LZT-3075, LZT-3079)
+
+fn reply_spec() -> Value {
+    json!({"event": "WA_REPLY", "question": "questionOutboxId", "row": "answerRow", "label": "buttonText", "text": "text",
+           "at": "receivedAt", "asked": "outboxId", "answered": "QUAL_ANSWER"})
+}
+
+/// Budget (three buttons: a low budget gets a note, a high one goes straight on, "just looking"
+/// finishes), then the visit day (typed), then a thank you that names the day.
+fn two_questions() -> Value {
+    json!({
+        "name": "qualify", "title": "Qualify the lead", "trigger": {"key": "AD_CHAT"}, "entry": {"subjectPath": "dealId"},
+        "start": "q1",
+        "nodes": {
+            "q1": {"type": "ASK", "title": "Budget", "action": "Lz.ask", "params": {"dealId": "{{trigger.dealId}}", "messageTemplateId": "m1"},
+                   "reply": reply_spec(),
+                   "rows": [{"id": "b0", "index": 0, "text": "Under 1 Cr"}, {"id": "b1", "index": 1, "text": "1 Cr plus"}, {"id": "b2", "index": 2, "text": "Just looking"}],
+                   "stage": {"id": "stg_budget", "name": "Budget", "counts": true}},
+            "low": {"type": "ACTION", "action": "Lz.note", "params": {"text": "Low budget: {{answers.stg_budget}}"}},
+            "bye": {"type": "ACTION", "action": "Lz.send", "params": {"text": "bye"}},
+            "byeEnd": {"type": "END"},
+            "q2": {"type": "ASK", "title": "Visit day", "action": "Lz.ask", "params": {"messageTemplateId": "m2"}, "reply": reply_spec(),
+                   "rows": [{"id": "any", "text": "Any answer", "any": true}], "stage": {"id": "stg_day", "name": "Visit day", "counts": false}},
+            "thanks": {"type": "ACTION", "action": "Lz.send", "params": {"text": "You picked {{answers.stg_day}}"}},
+            "end": {"type": "END"}
+        },
+        "transitions": [
+            {"from": "q1", "to": "low", "branch": "b0"}, {"from": "low", "to": "q2"},
+            {"from": "q1", "to": "q2", "branch": "b1"},
+            {"from": "q1", "to": "bye", "branch": "b2"}, {"from": "bye", "to": "byeEnd"},
+            {"from": "q1", "to": "q2", "branch": "next"},
+            {"from": "q2", "to": "thanks", "branch": "any"}, {"from": "q2", "to": "thanks", "branch": "next"},
+            {"from": "thanks", "to": "end"}
+        ]
+    })
+}
+
+fn tap(deal: i64, question: &str, row: Value, label: &str) -> Value {
+    json!({"dealId": deal, "questionOutboxId": question, "answerRow": row, "buttonText": label, "text": label, "receivedAt": T0 + 1000})
+}
+
+fn answers_raised(w: &World) -> Vec<String> {
+    w.script
+        .raised
+        .lock()
+        .iter()
+        .filter(|(e, _)| e == "QUAL_ANSWER")
+        .map(|(_, d)| format!("{}:{}:{}:{}", d["stage"]["name"].as_str().unwrap(), d["row"].as_str().unwrap(), d["answer"].as_str().unwrap(), d["changed"]))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_question_waits_for_its_answer_and_leaves_by_its_row() {
+    let w = world(vec![two_questions()]);
+    w.script.answer("Lz.ask", Ok(json!({"queued": true, "outboxId": "o1", "messageId": "wamid.q1", "question": "Your budget?"})));
+    w.script.answer("Lz.ask", Ok(json!({"queued": true, "outboxId": "o2", "messageId": "wamid.q2", "question": "Which day?"})));
+    assert_eq!(w.event("AD_CHAT", json!({"dealId": 42, "firstText": "Hi"})).await.started, 1);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert!(run.waits.contains_key("q1"));
+    assert_eq!(run.asks["q1"].question, "o1");
+    assert_eq!(run.asks["q1"].message_id.as_deref(), Some("wamid.q1"));
+    assert_eq!(run.context["steps"]["q1"]["question"], json!("Your budget?"));
+    assert_eq!(w.script.calls.lock()[0].1["dealId"], json!(42));
+
+    // The ad chat's first Hi (it came before the question), typed words no row has (LZT-3077), and
+    // another deal's tap are not answers.
+    let hi = json!({"dealId": 42, "questionOutboxId": "", "answerRow": "", "text": "Hi", "receivedAt": T0 - 5000});
+    assert_eq!(w.event("WA_REPLY", hi).await.resumed, 0);
+    let no_time = json!({"dealId": 42, "text": "Under 1 Cr"});
+    assert_eq!(w.event("WA_REPLY", no_time).await.resumed, 0, "typed text without its time is never taken");
+    let maybe = json!({"dealId": 42, "text": "maybe", "receivedAt": T0 + 1000});
+    assert_eq!(w.event("WA_REPLY", maybe).await.resumed, 0);
+    assert_eq!(w.event("WA_REPLY", tap(43, "o1", json!(0), "Under 1 Cr")).await.resumed, 0);
+    assert_eq!(w.event("WA_REPLY", tap(42, "o9", json!(0), "Under 1 Cr")).await.resumed, 0, "a tap on another question");
+    assert!(w.only_run().waits.contains_key("q1"));
+
+    // The tap: the low budget row, then the second question.
+    w.now.store(T0 + 60_000, Ordering::SeqCst);
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!("0"), "Under 1 Cr")).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(w.script.called(), vec!["Lz.ask", "Lz.note", "Lz.ask"]);
+    assert_eq!(w.script.calls.lock()[1].1["text"], json!("Low budget: Under 1 Cr"));
+    assert_eq!(run.context["answers"]["stg_budget"], json!("Under 1 Cr"));
+    assert_eq!(run.context["steps"]["q1"]["answer"], json!("Under 1 Cr"));
+    assert_eq!(run.context["steps"]["q1"]["row"], json!("b0"));
+    assert_eq!(run.context["steps"]["q1"]["question"], json!("Your budget?"), "the action's output is kept");
+    assert!(!run.waits.contains_key("q1") && run.waits.contains_key("q2"));
+    let answered = run.log.iter().find(|l| l.status == "ANSWERED").unwrap();
+    assert_eq!((answered.branch.as_deref(), answered.answer.as_deref()), (Some("b0"), Some("Under 1 Cr")));
+    assert_eq!(answers_raised(&w), vec!["Budget:b0:Under 1 Cr:false"]);
+    let told = w.script.raised.lock()[0].1.clone();
+    assert_eq!(told["subject"], json!("42"));
+    assert_eq!(told["questionId"], json!("o1"));
+    assert_eq!(told["rowIndex"], json!("0"));
+    assert_eq!(told["askedAt"], json!(T0));
+    assert_eq!(told["at"], json!(T0 + 60_000));
+    assert_eq!(told["typed"], json!(false));
+    assert_eq!(told["stage"]["counts"], json!(true));
+
+    // The same button again sends nothing.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(0), "Under 1 Cr")).await.resumed, 0);
+    assert_eq!(w.script.called().len(), 3);
+    assert_eq!(answers_raised(&w).len(), 1);
+
+    // A later tap on the first question's "Finish here" row: only its steps, and the chat goes on.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(2), "Just looking")).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(w.script.called(), vec!["Lz.ask", "Lz.note", "Lz.ask", "Lz.send"]);
+    assert_eq!(run.status, RunStatus::Waiting, "the open question stays open");
+    assert!(run.waits.contains_key("q2"));
+    assert_eq!(run.context["answers"]["stg_budget"], json!("Just looking"));
+    assert_eq!(answers_raised(&w), vec!["Budget:b0:Under 1 Cr:false", "Budget:b2:Just looking:true"]);
+
+    // Back to the low budget by its words (no index): its note again, and it stops before the open question.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(""), " under 1 cr ")).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(w.script.called(), vec!["Lz.ask", "Lz.note", "Lz.ask", "Lz.send", "Lz.note"], "the second question is not asked again");
+    assert!(run.fences.is_empty(), "the fence is spent");
+    assert_eq!(run.status, RunStatus::Waiting);
+
+    // Typed text answers the open question, and the next message reads it.
+    w.now.store(T0 + 120_000, Ordering::SeqCst);
+    let early = json!({"dealId": 42, "text": "Sunday", "receivedAt": T0 + 30_000});
+    assert_eq!(w.event("WA_REPLY", early).await.resumed, 0, "sent before the second question was asked");
+    let day = json!({"dealId": 42, "questionOutboxId": "", "answerRow": "", "text": " Saturday ", "receivedAt": T0 + 120_000});
+    assert_eq!(w.event("WA_REPLY", day).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(w.script.calls.lock().last().unwrap().1["text"], json!("You picked Saturday"));
+    assert_eq!(run.context["answers"]["stg_day"], json!("Saturday"));
+    assert!(run.listen.is_empty());
+    let last = w.script.raised.lock().last().unwrap().1.clone();
+    assert_eq!((last["row"].clone(), last["typed"].clone(), last["stage"]["counts"].clone()), (json!("any"), json!(true), json!(false)));
+    // The run has ended: a tap now is not heard.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(1), "1 Cr plus")).await.resumed, 0);
+}
+
+#[tokio::test]
+async fn an_answered_question_does_not_keep_the_run_open() {
+    // Finish here on the first answer: done, though the question still listened.
+    let w = world(vec![two_questions()]);
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("AD_CHAT", json!({"dealId": 42})).await;
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(2), "Just looking")).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(w.script.called(), vec!["Lz.ask", "Lz.send"]);
+    assert_eq!(
+        w.statuses(),
+        vec![":STARTED", "q1:WAITING", "q1:ANSWERED", "bye:DONE", "byeEnd:DONE", ":DONE"]
+    );
+}
+
+#[tokio::test]
+async fn a_question_that_could_not_be_asked() {
+    // Nothing sent (the lead opted out): the run fails with why.
+    let w = world(vec![two_questions()]);
+    w.script.answer("Lz.ask", Ok(json!({"queued": false, "reason": "OPTED_OUT"})));
+    w.event("AD_CHAT", json!({"dealId": 42})).await;
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("\"Budget\" asked nothing: OPTED_OUT"));
+    assert!(run.asks.is_empty());
+
+    // With "If it fails: go on", it goes on by what follows the question, no row.
+    let mut a = two_questions();
+    a["nodes"]["q1"]["onFail"] = json!("CONTINUE");
+    let w = world(vec![a]);
+    w.script.answer("Lz.ask", Ok(json!({"queued": false, "reason": "OPTED_OUT"})));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o2"})));
+    w.event("AD_CHAT", json!({"dealId": 42})).await;
+    let run = w.only_run();
+    assert_eq!(w.script.called(), vec!["Lz.ask", "Lz.ask"]);
+    assert!(run.waits.contains_key("q2"));
+
+    // An action that fails is retried as any action's.
+    let w = world(vec![two_questions()]);
+    w.script.answer("Lz.ask", Err("timeout"));
+    w.event("AD_CHAT", json!({"dealId": 42})).await;
+    assert_eq!(w.only_run().waits["q1"].kind, WaitKind::Retry);
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    assert!(w.fire_next_timer().await);
+    let run = w.only_run();
+    assert_eq!(run.waits["q1"].kind, WaitKind::Event);
+    assert_eq!(run.asks["q1"].question, "o1");
+}
+
+#[tokio::test]
+async fn a_test_run_keeps_its_answers_to_itself() {
+    let w = world(vec![]);
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    let run = w.engine.start_test("leadzumptwo", "FIN", false, &two_questions(), &json!({"dealId": 42}), 142).await.unwrap().unwrap();
+    assert!(run.waits.contains_key("q1"));
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(1), "1 Cr plus")).await.resumed, 1);
+    assert_eq!(w.only_run().context["answers"]["stg_budget"], json!("1 Cr plus"));
+    assert!(w.script.raised.lock().is_empty(), "a test raises no answer");
 }

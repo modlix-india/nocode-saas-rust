@@ -28,6 +28,16 @@
 //! automation picks in `trigger.params`, which narrow when a run starts, and a `runEvent` the engine
 //! raises when a run starts ([`RUN_STARTED`]) and once when it ends ([`RUN_ENDED`]), so the app can
 //! keep the run's state on its record. A trigger whose block says none of this runs as before.
+//!
+//! **An `ASK` asks one question and waits for its answer** (LZT-3075). It runs its action as an
+//! `ACTION` does; the action's output names the question (`reply.asked`, the outbox row). The run
+//! then listens for the `reply.event` about its record and leaves by the answered row's link. A tap
+//! names its question (`reply.question`) and goes to that question, answered or not; typed text
+//! answers only the open question, and only when it came after the question was asked (so the
+//! message that started the chat is never an answer). A later tap on an answered question replaces
+//! its answer and runs only that row's steps, up to the question's `next` step (a fence); the
+//! same row tapped again does nothing. The answer is kept as `answers.<stage id>` for later steps
+//! (LZT-3079), and each answer raises `reply.answered` so the app can keep it on its record.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -38,7 +48,9 @@ use serde_json::{json, Map, Value};
 
 use super::catalog::{TriggerRules, START_AUTOMATION, START_TARGET};
 use super::expr::{holds, instant, lookup, render, render_map, text_of};
-use super::{period_seconds, work_out_time, TimeParts, ACTION, BRANCH_MISSED, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_SKIP, JOIN, SPLIT, WAIT};
+use super::{
+    period_seconds, work_out_time, TimeParts, ACTION, ANY_ROW, ASK, BRANCH_MISSED, BRANCH_NEXT, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_SKIP, JOIN, SPLIT, WAIT,
+};
 use crate::error::CoreError;
 
 /// The one-off event a parked run is woken by. core-events hands it to the engine instead of
@@ -130,6 +142,10 @@ pub struct Listen {
     /// from another deal never stops or moves on this deal's run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_path: Option<String>,
+    /// An `ASK`'s listen for its answer (LZT-3075). Kept after the question is answered, so a later
+    /// tap on it is heard while the run is open; it never keeps the run alive.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ask: bool,
 }
 
 impl Listen {
@@ -143,13 +159,14 @@ impl Listen {
 }
 
 /// One line of a run's history, as the run view draws it on the cards.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node: Option<String>,
     /// DONE, FAILED, WAITING, RETRY, TIMED_OUT, HAPPENED, STARTED, STOPPED, CANCELLED, SKIPPED
-    /// (a wait whose time had passed, `branch` "missed" and [`SKIPPED_NOTE`] in `error`).
+    /// (a wait whose time had passed, `branch` "missed" and [`SKIPPED_NOTE`] in `error`), ANSWERED
+    /// (a question's answer: `branch` the row, `answer` its text).
     pub status: String,
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -158,6 +175,30 @@ pub struct LogEntry {
     pub branch: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// An ANSWERED line's answer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<String>,
+}
+
+/// A question an `ASK` asked (LZT-3075): the id its action's output gave it, and its answer.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Asked {
+    pub question: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<String>,
+    pub asked_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<Answer>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Answer {
+    /// The row's id: its branch.
+    pub row: String,
+    pub text: String,
+    pub at: i64,
 }
 
 /// One run of one automation, as `automation_run` keeps it.
@@ -223,6 +264,12 @@ pub struct Run {
     /// What stopped the run, when a "Stop when" event did: `{ event, data }`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_by: Option<Value>,
+    /// The questions the run's `ASK` steps asked, by step (LZT-3075).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asks: BTreeMap<String, Asked>,
+    /// Steps a later answer's row stops before: the question's `next` step, once per such row.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fences: Vec<String>,
 }
 
 impl Run {
@@ -270,6 +317,23 @@ impl Run {
             }
         }
         out
+    }
+
+    /// Whether `to` can be reached from `from` (itself included), by any link.
+    fn reaches(&self, from: &str, to: &str) -> bool {
+        let Some(Value::Array(ts)) = self.flow.get("transitions") else { return from == to };
+        let mut seen = std::collections::BTreeSet::new();
+        let mut todo = vec![from.to_string()];
+        while let Some(k) = todo.pop() {
+            if k == to {
+                return true;
+            }
+            if !seen.insert(k.clone()) {
+                continue;
+            }
+            todo.extend(ts.iter().filter(|t| t.get("from").and_then(Value::as_str) == Some(k.as_str())).filter_map(|t| t.get("to").and_then(Value::as_str)).map(str::to_string));
+        }
+        false
     }
 
     fn incoming(&self, key: &str) -> u32 {
@@ -609,7 +673,7 @@ impl Engine {
             status: RunStatus::Running,
             ready: automation.get("start").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default(),
             context: json!({ "trigger": trigger, "steps": {} }),
-            log: vec![LogEntry { node: None, status: "STARTED".into(), at: now, until: None, branch: None, error: None }],
+            log: vec![LogEntry { node: None, status: "STARTED".into(), at: now, until: None, branch: None, error: None, answer: None }],
             test,
             test_user: test_user.filter(|_| test),
             version: 0,
@@ -625,7 +689,7 @@ impl Engine {
                 let Some(event) = x.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) else { continue };
                 let any = x.get("anyRecord").and_then(Value::as_bool).unwrap_or(false);
                 let subject_path = self.record_path(&run, event, any).await;
-                run.listen.push(Listen { event: event.to_string(), node: None, filter: x.get("filter").cloned(), early: false, subject_path });
+                run.listen.push(Listen { event: event.to_string(), node: None, filter: x.get("filter").cloned(), early: false, subject_path, ask: false });
             }
         }
         if !self.runs.insert(&run).await? {
@@ -726,7 +790,7 @@ impl Engine {
         let early: Vec<String> = run
             .listen
             .iter()
-            .filter(|l| l.event == event)
+            .filter(|l| l.event == event && !l.ask)
             .filter_map(|l| l.node.clone())
             .filter(|n| !run.waits.contains_key(n))
             .collect();
@@ -752,6 +816,17 @@ impl Engine {
                     return Ok(true);
                 }
                 continue;
+            }
+            // An answer to one of the run's questions (LZT-3075).
+            if let Some(reply) = ask_reply(&run, event, data) {
+                let Some(told) = self.answer(&mut run, &reply, now) else { return Ok(false) };
+                run.status = RunStatus::Running;
+                if !self.save(&mut run).await? {
+                    continue;
+                }
+                self.tell_answer(&run, &reply.node, told).await;
+                self.walk(&mut run).await?;
+                return Ok(true);
             }
             let parked: Option<String> = run
                 .listen
@@ -779,7 +854,118 @@ impl Engine {
         let scope = run.scope(Some(data));
         run.listen
             .iter()
-            .any(|l| l.node.as_deref() == Some(node) && !l.early && l.same_record(run.subject.as_deref(), data) && holds(l.filter.as_ref(), &scope))
+            .any(|l| l.node.as_deref() == Some(node) && !l.early && !l.ask && l.same_record(run.subject.as_deref(), data) && holds(l.filter.as_ref(), &scope))
+    }
+
+    /// The action of an `ASK` ran (LZT-3075): its output names the question, and the step parks
+    /// until it is answered. False when the run was stopped and the walk must end.
+    async fn asked(&self, run: &mut Run, node: &str, n: &Map<String, Value>, output: Value, now: i64) -> Result<bool, CoreError> {
+        let reply = n.get("reply").and_then(Value::as_object).cloned().unwrap_or_default();
+        let field = |k: &str| reply.get(k).map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let Some(event) = field("event") else {
+            run.set_output(node, output);
+            return self.broken(run, node, "it does not say which reply answers it".into(), now).await;
+        };
+        let question = field("asked").and_then(|f| lookup(&output, &f).map(text_of)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let Some(question) = question else {
+            // The action ran but sent nothing to answer (opted out, no number, the message missing).
+            let why = ["reason", "message", "error"]
+                .iter()
+                .find_map(|k| output.get(*k).map(text_of).filter(|t| !t.trim().is_empty()))
+                .unwrap_or_else(|| "the message was not sent".into());
+            run.set_output(node, output);
+            self.log(run, node, "FAILED", now, None, Some(why.clone()));
+            if n.get("onFail").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("CONTINUE")) {
+                let next = run.next(node, Some(BRANCH_NEXT));
+                run.ready.extend(next);
+                return Ok(true);
+            }
+            self.stop(run, RunStatus::Failed, Some(format!("\"{}\" asked nothing: {why}", step_title(n, node))), now).await;
+            self.save(run).await?;
+            return Ok(false);
+        };
+        let message_id = output.get("messageId").map(text_of).filter(|t| !t.trim().is_empty());
+        run.set_output(node, output);
+        let subject_path = self.record_path(run, &event, false).await;
+        run.listen.retain(|l| l.node.as_deref() != Some(node));
+        run.listen.push(Listen { event, node: Some(node.to_string()), filter: None, early: false, subject_path, ask: true });
+        run.asks.insert(node.to_string(), Asked { question, message_id, asked_at: now, answer: None });
+        run.waits.insert(node.to_string(), Wait { kind: WaitKind::Event, until: None, timer: None, attempt: 0 });
+        self.log(run, node, "WAITING", now, None, None);
+        Ok(true)
+    }
+
+    /// Takes an answer to a question of the run: the step's output, `answers.<stage>`, the log and
+    /// the row's steps. `None` when it changes nothing (the same row again). Otherwise the data of
+    /// the `reply.answered` event, to raise once the run is saved.
+    fn answer(&self, run: &mut Run, r: &Reply, now: i64) -> Option<Map<String, Value>> {
+        let asked = run.asks.get(&r.node)?.clone();
+        let open = run.waits.contains_key(&r.node);
+        if !open && asked.answer.as_ref().is_some_and(|a| a.row == r.row) {
+            return None;
+        }
+        let n = run.node(&r.node).cloned().unwrap_or_default();
+        let changed = asked.answer.is_some();
+        if let Some(a) = run.asks.get_mut(&r.node) {
+            a.answer = Some(Answer { row: r.row.clone(), text: r.text.clone(), at: now });
+        }
+        let mut out = run.context.get("steps").and_then(|s| s.get(&r.node)).and_then(Value::as_object).cloned().unwrap_or_default();
+        out.insert("answered".into(), json!(true));
+        out.insert("row".into(), json!(r.row));
+        out.insert("answer".into(), json!(r.text));
+        out.insert("answeredAt".into(), json!(now));
+        run.set_output(&r.node, Value::Object(out));
+        let stage = n.get("stage").cloned().unwrap_or(Value::Null);
+        if let Some(id) = stage.get("id").map(text_of).filter(|s| !s.trim().is_empty()) {
+            set_answer(&mut run.context, &id, &r.text);
+        }
+        run.log.push(LogEntry {
+            node: Some(r.node.clone()),
+            status: "ANSWERED".into(),
+            at: now,
+            branch: Some(r.row.clone()),
+            answer: Some(r.text.clone()),
+            ..Default::default()
+        });
+        let lane = run.next(&r.node, Some(&r.row));
+        if open {
+            run.waits.remove(&r.node);
+        } else if let Some(after) = run.next(&r.node, Some(BRANCH_NEXT)).into_iter().next() {
+            // A later answer runs only its row: the walk stops where the rows meet again.
+            if lane.iter().any(|l| run.reaches(l, &after)) {
+                run.fences.push(after);
+            }
+        }
+        run.ready.extend(lane);
+        let mut d = Map::new();
+        d.insert("runId".into(), json!(run.id));
+        d.insert("automation".into(), json!(run.automation));
+        d.insert("title".into(), json!(run.title.as_deref().unwrap_or(&run.automation)));
+        d.insert("subject".into(), json!(run.subject));
+        d.insert("subjectKind".into(), json!(run.subject_kind));
+        d.insert("node".into(), json!(r.node));
+        d.insert("stage".into(), stage);
+        d.insert("row".into(), json!(r.row));
+        d.insert("rowIndex".into(), r.index.clone().unwrap_or(Value::Null));
+        d.insert("answer".into(), json!(r.text));
+        d.insert("typed".into(), json!(r.typed));
+        d.insert("questionId".into(), json!(asked.question));
+        d.insert("messageId".into(), json!(asked.message_id));
+        d.insert("askedAt".into(), json!(asked.asked_at));
+        d.insert("at".into(), json!(now));
+        d.insert("changed".into(), json!(changed));
+        d.insert("trigger".into(), run.context.get("trigger").cloned().unwrap_or(Value::Null));
+        Some(d)
+    }
+
+    /// Raises the question's `reply.answered` event (LZ_QUAL_ANSWER), unless it names none or the
+    /// run is a test run. A failure is logged: the run goes on.
+    async fn tell_answer(&self, run: &Run, node: &str, data: Map<String, Value>) {
+        let event = run.node(node).and_then(|n| n.get("reply")).and_then(|r| r.get("answered")).map(text_of).filter(|e| !e.trim().is_empty());
+        let Some(event) = event.filter(|_| !run.test) else { return };
+        if let Err(e) = self.actions.raise(run, event.trim(), data).await {
+            tracing::warn!("Automation run {}: {event} could not be raised: {}", run.id, e.text());
+        }
     }
 
     /// The step's event came: its time limit cancelled, the steps after it ready.
@@ -798,7 +984,7 @@ impl Engine {
     }
 
     fn log(&self, run: &mut Run, node: &str, status: &str, at: i64, until: Option<i64>, error: Option<String>) {
-        run.log.push(LogEntry { node: Some(node.to_string()), status: status.to_string(), at, until, branch: None, error });
+        run.log.push(LogEntry { node: Some(node.to_string()), status: status.to_string(), at, until, branch: None, error, answer: None });
     }
 
     /// Saves the run, version checked. False when another delivery moved it on first. The save
@@ -837,7 +1023,7 @@ impl Engine {
         run.status = status;
         run.finished_at = Some(now);
         run.error = error.clone();
-        run.log.push(LogEntry { node: None, status: format!("{status:?}").to_uppercase(), at: now, until: None, branch: None, error });
+        run.log.push(LogEntry { node: None, status: format!("{status:?}").to_uppercase(), at: now, until: None, branch: None, error, answer: None });
     }
 
     /// Parks a step: a wake-up at `at`, saved before the one-off exists, so a wake-up never
@@ -874,15 +1060,31 @@ impl Engine {
             }
             budget -= 1;
             let node = run.ready[0].clone();
+            // A later answer's row ends where the rows meet again (LZT-3075).
+            if let Some(i) = run.fences.iter().position(|f| *f == node) {
+                run.fences.remove(i);
+                run.ready.remove(0);
+                continue;
+            }
             let now = self.now();
             let kind = run.node_type(&node).to_string();
             match kind.as_str() {
+                ASK => {
+                    // As an action: claimed by a save, so no other delivery asks the same question.
+                    if !self.save(run).await? {
+                        return Ok(());
+                    }
+                    run.ready.remove(0);
+                    if !self.act(run, &node, now).await? {
+                        return Ok(());
+                    }
+                }
                 ACTION => {
                     // Listen for what the waits right after this action wait for, before it
                     // runs: the action may cause the event, and it may come back at once.
                     for (wait, event) in run.event_waits_after(&node) {
                         if !run.listen.iter().any(|l| l.node.as_deref() == Some(wait.as_str())) {
-                            run.listen.push(Listen { event, node: Some(wait), filter: None, early: true, subject_path: None });
+                            run.listen.push(Listen { event, node: Some(wait), filter: None, early: true, subject_path: None, ask: false });
                         }
                     }
                     // The claim: no other delivery can run this step from the same version.
@@ -906,7 +1108,7 @@ impl Engine {
                     let yes = holds(run.node(&node).and_then(|n| n.get("condition")), &scope);
                     let branch = if yes { BRANCH_YES } else { BRANCH_OTHERWISE };
                     run.set_output(&node, json!({ "result": yes }));
-                    run.log.push(LogEntry { node: Some(node.clone()), status: "DONE".into(), at: now, until: None, branch: Some(branch.into()), error: None });
+                    run.log.push(LogEntry { node: Some(node.clone()), status: "DONE".into(), at: now, until: None, branch: Some(branch.into()), error: None, answer: None });
                     let next = run.next(&node, Some(branch));
                     run.ready.extend(next);
                 }
@@ -945,7 +1147,7 @@ impl Engine {
                 run.status = RunStatus::Done;
                 run.finished_at = Some(now);
                 run.listen.clear();
-                run.log.push(LogEntry { node: None, status: "DONE".into(), at: now, until: None, branch: None, error: None });
+                run.log.push(LogEntry { node: None, status: "DONE".into(), at: now, until: None, branch: None, error: None, answer: None });
             }
         } else {
             run.status = RunStatus::Waiting;
@@ -964,7 +1166,12 @@ impl Engine {
         };
         let attempt = run.attempts.get(node).copied().unwrap_or(0);
         let ran = if action == START_AUTOMATION { self.start_other(run, &params).await } else { self.actions.run(&action, node, params, run).await };
+        let ask = n.get("type").and_then(Value::as_str) == Some(ASK);
         match ran {
+            Ok(output) if ask => {
+                run.attempts.remove(node);
+                self.asked(run, node, &n, output, now).await
+            }
             Ok(output) => {
                 run.attempts.remove(node);
                 run.set_output(node, output);
@@ -990,7 +1197,8 @@ impl Engine {
                 let go_on = n.get("onFail").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("CONTINUE"));
                 if go_on {
                     run.set_output(node, json!({ "failed": true, "error": error }));
-                    let next = run.next(node, None);
+                    // A question that could not be asked goes on to what follows it, by no row.
+                    let next = if ask { run.next(node, Some(BRANCH_NEXT)) } else { run.next(node, None) };
                     run.ready.extend(next);
                     return Ok(true);
                 }
@@ -1036,7 +1244,7 @@ impl Engine {
             let any = e.get("anyRecord").and_then(Value::as_bool).unwrap_or(false);
             let subject_path = self.record_path(run, event, any).await;
             run.listen.retain(|l| l.node.as_deref() != Some(node));
-            run.listen.push(Listen { event: event.to_string(), node: Some(node.to_string()), filter, early: false, subject_path });
+            run.listen.push(Listen { event: event.to_string(), node: Some(node.to_string()), filter, early: false, subject_path, ask: false });
             let limit = n.get("timeout").and_then(Value::as_str).and_then(period_seconds).map(|s| now + self.wait_ms(run, s as i64));
             self.log(run, node, "WAITING", now, limit, None);
             let parked = match limit {
@@ -1074,6 +1282,7 @@ impl Engine {
                     until: Some(at),
                     branch: Some(BRANCH_MISSED.into()),
                     error: Some(SKIPPED_NOTE.into()),
+                    answer: None,
                 });
                 let next = run.next(node, Some(BRANCH_MISSED));
                 run.ready.extend(next);
@@ -1122,6 +1331,110 @@ fn params_hold(rules: Option<&TriggerRules>, automation: &Value, trigger: &Value
         }
     }
     true
+}
+
+/// A reply that answers one of a run's questions (LZT-3075).
+#[derive(Debug, Clone, PartialEq)]
+struct Reply {
+    node: String,
+    /// The row's id, its branch.
+    row: String,
+    /// The answer: the row's text for a tap, what was typed for a typed answer.
+    text: String,
+    /// The tapped button's index, as the event gave it.
+    index: Option<Value>,
+    typed: bool,
+}
+
+/// A value of the reply event, at the field the question's `reply` names; blank is none.
+fn reply_field(reply: &Map<String, Value>, data: &Value, key: &str) -> Option<Value> {
+    let path = reply.get(key).map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+    lookup(data, &path).filter(|v| !v.is_null() && !text_of(v).trim().is_empty()).cloned()
+}
+
+/// The rows of an `ASK`: `(id, index, text, any)`.
+fn ask_rows(n: &Map<String, Value>) -> Vec<(String, Option<String>, String, bool)> {
+    let Some(Value::Array(rows)) = n.get("rows") else { return vec![] };
+    rows.iter()
+        .filter_map(|r| {
+            let id = r.get("id").map(text_of).filter(|s| !s.trim().is_empty())?;
+            let index = r.get("index").filter(|v| !v.is_null()).map(text_of);
+            let text = r.get("text").map(text_of).unwrap_or_default();
+            let any = r.get("any").and_then(Value::as_bool).unwrap_or(false) || id == ANY_ROW;
+            Some((id, index, text, any))
+        })
+        .collect()
+}
+
+fn same_words(a: &str, b: &str) -> bool {
+    let a = a.trim();
+    !a.is_empty() && a.to_lowercase() == b.trim().to_lowercase()
+}
+
+/// Which question of the run `data` answers, and by which row (LZT-3075):
+///
+/// - a **tap** names its question (`reply.question`): that question, open or answered; the row by
+///   the button's index (`reply.row`), else by its words (`reply.label`);
+/// - **typed text** answers only the open question (the newest, if several are open), and only
+///   when it came (`reply.at`) after the question was asked: the message that started the chat is
+///   never an answer. Its row is "Any answer", else the row whose words it is; otherwise it is left
+///   alone (typed replies to buttons are LZT-3077).
+fn ask_reply(run: &Run, event: &str, data: &Value) -> Option<Reply> {
+    let subject = run.subject.as_deref();
+    let asks: Vec<(&str, Map<String, Value>, &Asked)> = run
+        .listen
+        .iter()
+        .filter(|l| l.ask && l.event == event && l.same_record(subject, data))
+        .filter_map(|l| {
+            let node = l.node.as_deref()?;
+            Some((node, run.node(node)?.clone(), run.asks.get(node)?))
+        })
+        .collect();
+    let reply_of = |n: &Map<String, Value>| n.get("reply").and_then(Value::as_object).cloned().unwrap_or_default();
+    // A tap: the question it names, or none of this run's.
+    let mut tapped = false;
+    for (node, n, asked) in &asks {
+        let reply = reply_of(n);
+        let Some(q) = reply_field(&reply, data, "question") else { continue };
+        tapped = true;
+        if text_of(&q).trim() != asked.question {
+            continue;
+        }
+        let index = reply_field(&reply, data, "row");
+        let label = reply_field(&reply, data, "label").map(|v| text_of(&v)).unwrap_or_default();
+        let rows = ask_rows(n);
+        let row = index
+            .as_ref()
+            .and_then(|i| rows.iter().find(|r| r.1.as_deref() == Some(text_of(i).trim())))
+            .or_else(|| rows.iter().find(|r| !r.3 && same_words(&label, &r.2)))?;
+        return Some(Reply { node: node.to_string(), row: row.0.clone(), text: row.2.clone(), index, typed: false });
+    }
+    if tapped {
+        return None;
+    }
+    let (node, n, _) = asks.iter().filter(|(node, _, _)| run.waits.contains_key(*node)).max_by_key(|(_, _, a)| a.asked_at)?;
+    let reply = reply_of(n);
+    let at = reply_field(&reply, data, "at").and_then(|v| instant(&v))?;
+    if at < run.asks.get(*node)?.asked_at {
+        return None;
+    }
+    let text = reply_field(&reply, data, "text").map(|v| text_of(&v).trim().to_string())?;
+    let rows = ask_rows(n);
+    let row = rows.iter().find(|r| r.3).or_else(|| rows.iter().find(|r| same_words(&text, &r.2)))?;
+    Some(Reply { node: node.to_string(), row: row.0.clone(), text: if row.3 { text } else { row.2.clone() }, index: None, typed: true })
+}
+
+/// `answers.<stage>` in the run's context: what later steps read (LZT-3079).
+fn set_answer(context: &mut Value, stage: &str, text: &str) {
+    if !context.is_object() {
+        *context = json!({});
+    }
+    let ctx = context.as_object_mut().expect("just made an object");
+    let answers = ctx.entry("answers").or_insert_with(|| json!({}));
+    if !answers.is_object() {
+        *answers = json!({});
+    }
+    answers.as_object_mut().expect("just made an object").insert(stage.to_string(), json!(text));
 }
 
 /// A `runEvent`'s data: which run, of which automation, about which record, in what phase and
