@@ -183,7 +183,31 @@ pub fn check_with(doc: &JMap, rules: Option<&TriggerRules>) -> Report {
     if let Some(rules) = rules {
         for p in rules.params.iter().filter(|p| p.required) {
             if picked(doc, &p.name).is_none() {
-                r.error("TRIGGER_PARAM_MISSING", None, format!("Choose the {} in \"What starts this\".", p.label.to_lowercase()));
+                let words = p.required_message.clone().unwrap_or_else(|| format!("Choose the {} in \"What starts this\".", p.label.to_lowercase()));
+                r.error("TRIGGER_PARAM_MISSING", None, words);
+            }
+        }
+        // LZT-3082: a setting that picks one of the automation's question stages names one still there
+        // (and, for "counting", one that counts as a qualification stage).
+        for p in rules.params.iter().filter(|p| p.stages.is_some()) {
+            let Some(id) = picked(doc, &p.name) else { continue };
+            let counting = p.stages.as_deref() == Some("counting");
+            let there = map_field(doc, "nodes").is_some_and(|nodes| {
+                nodes.values().filter_map(JValue::as_object).filter(|n| str_field(n, "type") == Some(ASK)).filter_map(|n| map_field(n, "stage")).any(|st| {
+                    str_field(st, "id").map(str::trim) == Some(id.as_str()) && (!counting || st.get("counts").and_then(JValue::as_bool) != Some(false))
+                })
+            });
+            if !there {
+                let words = p.gone_message.clone().unwrap_or_else(|| "The stage chosen in \"What starts this\" is no longer in this automation.".to_string());
+                r.error("TRIGGER_STAGE_GONE", None, words);
+            }
+        }
+        // "Finish after ... without an answer" (LZT-3078), when the trigger has it and the automation sets it.
+        if rules.finish_after.is_some() {
+            let own = map_field(doc, "trigger").and_then(|t| str_field(t, "finishAfter")).map(str::trim).filter(|t| !t.is_empty());
+            if let Some(t) = own.filter(|t| period_seconds(t).is_none()) {
+                let why = if period_is_zero(t) { "is no time. Set at least 1 minute" } else { "is not a length of time" };
+                r.error("FINISH_AFTER", None, format!("\"Finish after\" in \"What starts this\" {why}."));
             }
         }
     }
@@ -359,6 +383,13 @@ fn ask_rules(key: &str, title: &str, n: &JMap, out: &[Edge], g: &Graph, r: &mut 
     }
     if out.iter().any(|e| !e.branch.is_some_and(|b| b == BRANCH_NEXT || rows.contains(&b))) {
         r.error("ASK_BRANCH", Some(key), format!("A path out of \"{title}\" is not one of its answers. Choose the message again, or remove that path."));
+    }
+    // "No answer after" (LZT-3078): a length of time when set.
+    match n.get("remindAfter") {
+        None | Some(JValue::Null) => {}
+        Some(JValue::Str(t)) if t.trim().is_empty() || period_seconds(t).is_some() => {}
+        Some(JValue::Str(t)) if period_is_zero(t) => r.error("ASK_REMIND", Some(key), format!("\"No answer after\" of \"{title}\" is no time. Set at least 1 minute.")),
+        Some(_) => r.error("ASK_REMIND", Some(key), format!("\"No answer after\" of \"{title}\" is not a length of time.")),
     }
     let stage = map_field(n, "stage");
     if !filled(stage.and_then(|s| s.get("id"))) || !filled(stage.and_then(|s| s.get("name"))) {
@@ -731,6 +762,37 @@ mod tests {
         // Without the trigger's rules (any other app, or a trigger that declares none) it is the plain check.
         assert_eq!(check_with(&flow(""), None), check(&flow("")));
         assert_eq!(check_with(&doc(FOLLOW_UP), None), check(&doc(FOLLOW_UP)));
+
+        // LZT-3082: a stage setting, with the trigger's own words.
+        let stage_rules = super::super::catalog::trigger_rules(&doc(
+            r#"{"name":"LZ_WA_AD_CHAT","automation":{"params":[{"name":"leadStageId","label":"Lead stage","required":true,"stages":"counting",
+                "requiredMessage":"Choose the stage that sends the lead event.","goneMessage":"That stage is gone."}]}}"#,
+        ))
+        .unwrap();
+        let staged = |pick: &str, counts: &str| {
+            doc(&format!(
+                r#"{{"trigger":{{"key":"LZ_WA_AD_CHAT"{pick}}},"start":"q","nodes":{{"q":{{"type":"ASK","title":"Day","action":"Lz.ask","reply":{{"event":"R"}},
+                    "rows":[{{"id":"any","text":"Any answer","any":true}}],"stage":{{"id":"stg_day","name":"Visit day"{counts}}}}},"e":{{"type":"END"}}}},
+                    "transitions":[{{"from":"q","to":"e","branch":"any"}}]}}"#
+            ))
+        };
+        let missing = check_with(&staged("", ""), Some(&stage_rules));
+        assert_eq!(codes(&missing.errors), vec!["TRIGGER_PARAM_MISSING"]);
+        assert_eq!(missing.errors[0].message, "Choose the stage that sends the lead event.");
+        assert!(check_with(&staged(r#","params":{"leadStageId":"stg_day"}"#, ""), Some(&stage_rules)).ok());
+        let gone = check_with(&staged(r#","params":{"leadStageId":"stg_budget"}"#, ""), Some(&stage_rules));
+        assert_eq!(codes(&gone.errors), vec!["TRIGGER_STAGE_GONE"]);
+        assert_eq!(gone.errors[0].message, "That stage is gone.");
+        assert_eq!(codes(&check_with(&staged(r#","params":{"leadStageId":"stg_day"}"#, r#","counts":false"#), Some(&stage_rules)).errors), vec!["TRIGGER_STAGE_GONE"]);
+
+        // LZT-3078: the automation's own "Finish after" is a length of time, when the trigger has one.
+        let mut rules = rules;
+        rules.finish_after = Some("P1D".into());
+        let finish = |after: &str| check_with(&flow(&format!(r#","params":{{"productId":"p1"}},"finishAfter":{after}"#)), Some(&rules));
+        assert!(finish("\"PT12H\"").ok());
+        assert!(finish("\"\"").ok());
+        assert_eq!(codes(&finish("\"a day\"").errors), vec!["FINISH_AFTER"]);
+        assert_eq!(finish("\"P0D\"").errors[0].message, "\"Finish after\" in \"What starts this\" is no time. Set at least 1 minute.");
     }
 
     #[test]
@@ -804,6 +866,11 @@ mod tests {
         // Nothing chosen yet: no message, no reply, no rows, no stage.
         let r = check(&doc(r#"{"trigger":{"key":"E"},"start":"q","nodes":{"q":{"type":"ASK","title":"Budget"}}}"#));
         assert_eq!(codes(&r.errors), vec!["ASK_ACTION", "ASK_REPLY", "ASK_ROWS", "STAGE_MISSING"]);
+        // LZT-3078: "No answer after" is a length of time.
+        for (after, bad) in [("\"PT30M\"", false), ("\"\"", false), ("null", false), ("\"PT0M\"", true), ("\"half an hour\"", true), ("30", true)] {
+            let text = format!(r#"{{"trigger":{{"key":"E"}},"start":"q","nodes":{{"q":{{"type":"ASK","title":"Budget","remindAfter":{after}}}}}}}"#);
+            assert_eq!(codes(&check(&doc(&text)).errors).contains(&"ASK_REMIND"), bad, "{after}");
+        }
         assert!(r.errors[3].message.contains("Give \"Budget\" a stage name"), "{}", r.errors[3].message);
 
         // A path that is no answer, two ways for one answer, two next steps.

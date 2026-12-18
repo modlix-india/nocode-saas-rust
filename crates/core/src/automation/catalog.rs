@@ -14,7 +14,9 @@
 //! ```text
 //! title, sentence, description, category
 //! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ],
-//!               params [ { name, label, type, required, options, match } ], oneLivePer, oneLiveMessage, runEvent
+//!               params [ { name, label, type, required, options, match } ], oneLivePer, oneLiveMessage, runEvent,
+//!               finishAfter, stopWhen [ { event, outcome, words, by } ], holds { flag, match, messaging, drop,
+//!               fresh, waiting, safety }
 //! action only:  params [ { name, label, type, required, options, variables, keys, keysFrom } ],
 //!               outputs [ { name, label, type } ], idempotent, ask
 //! ```
@@ -27,6 +29,12 @@
 //! with `oneLiveMessage` (`{value}` is the picked value's label, `{automation}` the other one's name).
 //! `runEvent` is an event the engine raises when a run of an automation on this trigger starts and
 //! when it ends ([`crate::automation::engine`]). An app whose blocks say none of these runs as before.
+//!
+//! The ad chat's trigger says more (each only for a block that declares it): `finishAfter` (LZT-3078),
+//! how long a run may wait for answers before it ends as "No answer" (an automation's own
+//! `trigger.finishAfter` wins); `stopWhen` (LZT-3081), events that stop every run of the trigger with
+//! an outcome ("Taken over by {userName}"); `holds` (LZT-3080, [`HoldRule`]), other automations that
+//! message the same person wait while its run goes on.
 //!
 //! An action with an `ask` block (LZT-3075) is one an "Ask a question" step (`ASK`) runs:
 //! `{ event, question, row, label, text, at, asked, answered, rows, rowsFrom }` names the reply
@@ -252,12 +260,19 @@ pub fn trigger(def: &JMap) -> Option<JValue> {
     if let Some(JValue::Array(p)) = b.get("params") {
         out.insert("params".into(), JValue::Array(p.clone()));
     }
-    copy(&mut out, b, &["oneLivePer"]);
+    copy(&mut out, b, &["oneLivePer", "finishAfter"]);
+    // The words a stop and a hold show (LZT-3081, LZT-3080), for the editor.
+    if let Some(JValue::Array(l)) = b.get("stopWhen") {
+        out.insert("stopWhen".into(), JValue::Array(l.clone()));
+    }
+    if let Some(w) = map_field(b, "holds").and_then(|h| text(h, "waiting")) {
+        out.insert("holdsWaiting".into(), s(w));
+    }
     Some(JValue::Object(out))
 }
 
 /// One setting a trigger declares in its block's `params` (LZT-3074).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TriggerParam {
     pub name: String,
     pub label: String,
@@ -266,6 +281,13 @@ pub struct TriggerParam {
     pub matches: Option<String>,
     /// The function a picker asks for the choices (`{namespace, name}`), as `namespace.name`.
     pub options: Option<(String, String)>,
+    /// LZT-3082: the setting picks one of the automation's own question stages: "all", or "counting"
+    /// (only a stage that counts as a qualification stage). The check refuses one no longer there.
+    pub stages: Option<String>,
+    /// LZT-3082: the check's words when a required setting is not picked (else the plain words).
+    pub required_message: Option<String>,
+    /// LZT-3082: the check's words when the picked stage is gone or no longer counts.
+    pub gone_message: Option<String>,
 }
 
 /// What a trigger's block says beyond its words (LZT-3074): its settings, the one of them only one
@@ -277,11 +299,58 @@ pub struct TriggerRules {
     pub one_live_per: Option<String>,
     pub one_live_message: Option<String>,
     pub run_event: Option<String>,
+    /// `finishAfter` (LZT-3078): the period a run of this trigger may wait for an answer to its
+    /// questions before it ends as "No answer". An automation's own `trigger.finishAfter` wins.
+    pub finish_after: Option<String>,
+    /// `stopWhen` (LZT-3081): events that stop every run of this trigger, whatever its own "Stop
+    /// when" says, and the outcome and words each ends it with.
+    pub stops: Vec<TriggerStop>,
+    /// `holds` (LZT-3080): while a run of this trigger goes on, other automations that message the
+    /// record's person wait for it.
+    pub holds: Option<HoldRule>,
+}
+
+/// One event of a trigger's `stopWhen` (LZT-3081): `{ event, outcome, words, by, subjectPath }`. `words` may
+/// name the event's fields in braces ("Taken over by {userName}"); `by` is the field that names who.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TriggerStop {
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Where the event names its record (`dealId`): only a stop about the run's own record ends it.
+    /// Without it, the event's own catalog entry says, as for a "Stop when".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_path: Option<String>,
+}
+
+/// A trigger's `holds` (LZT-3080): `{ flag, match, messaging, drop, fresh, waiting, safety }`.
+///
+/// An event about a record whose data carries `flag` (true) is held when a live automation on this
+/// trigger would start for it (its settings `match` the event, as a run's start asks): then any
+/// other automation with a step whose action is in `messaging` waits until this trigger's run on
+/// the record ends. One that starts on a trigger in `drop` (a reply, a message status) does not
+/// start at all. A held one starts once when the run ends, with the latest data it was triggered
+/// with, read fresh by `fresh` (a function given the record's id at the trigger's subject path),
+/// if its "Only when" still holds. `waiting` is what its run shows meanwhile. `safety` (a period,
+/// default ten minutes) lets the held ones go when no run of this trigger started on the record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HoldRule {
+    pub flag: String,
+    pub matches: Option<String>,
+    pub messaging: Vec<String>,
+    pub drop: Vec<String>,
+    pub fresh: Option<(String, String)>,
+    pub waiting: Option<String>,
+    pub safety: Option<String>,
 }
 
 impl TriggerRules {
     pub fn is_empty(&self) -> bool {
-        self.params.is_empty() && self.one_live_per.is_none() && self.run_event.is_none()
+        self.params.is_empty() && self.one_live_per.is_none() && self.run_event.is_none() && self.finish_after.is_none() && self.stops.is_empty() && self.holds.is_none()
     }
 
     pub fn param(&self, name: &str) -> Option<&TriggerParam> {
@@ -306,17 +375,54 @@ pub fn trigger_rules(def: &JMap) -> Option<TriggerRules> {
                     required: p.get("required").and_then(JValue::as_bool).unwrap_or(false),
                     matches: text(p, "match").map(str::to_string),
                     options,
+                    stages: text(p, "stages").map(str::to_string),
+                    required_message: text(p, "requiredMessage").map(str::to_string),
+                    gone_message: text(p, "goneMessage").map(str::to_string),
                     name,
                 })
             })
             .collect(),
         _ => vec![],
     };
+    let stops = match b.get("stopWhen") {
+        Some(JValue::Array(list)) => list
+            .iter()
+            .filter_map(JValue::as_object)
+            .filter_map(|x| {
+                Some(TriggerStop {
+                    event: text(x, "event")?.to_string(),
+                    outcome: text(x, "outcome").map(str::to_string),
+                    words: text(x, "words").map(str::to_string),
+                    by: text(x, "by").map(str::to_string),
+                    subject_path: text(x, "subjectPath").map(str::to_string),
+                })
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let list = |h: &JMap, k: &str| match h.get(k) {
+        Some(JValue::Array(a)) => a.iter().filter_map(JValue::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect(),
+        _ => vec![],
+    };
+    let holds = map_field(b, "holds").and_then(|h| {
+        Some(HoldRule {
+            flag: text(h, "flag")?.to_string(),
+            matches: text(h, "match").map(str::to_string),
+            messaging: list(h, "messaging"),
+            drop: list(h, "drop"),
+            fresh: map_field(h, "fresh").and_then(|o| Some((text(o, "namespace")?.to_string(), text(o, "name")?.to_string()))),
+            waiting: text(h, "waiting").map(str::to_string),
+            safety: text(h, "safety").map(str::to_string),
+        })
+    });
     let rules = TriggerRules {
         params,
         one_live_per: text(b, "oneLivePer").map(str::to_string),
         one_live_message: text(b, "oneLiveMessage").map(str::to_string),
         run_event: text(b, "runEvent").map(str::to_string),
+        finish_after: text(b, "finishAfter").map(str::to_string),
+        stops,
+        holds,
     };
     (!rules.is_empty()).then_some(rules)
 }
@@ -536,8 +642,15 @@ mod tests {
                 required: true,
                 matches: Some("productId".into()),
                 options: Some(("LeadZumpV2".into(), "autoOptProducts".into())),
+                ..Default::default()
             }
         );
+        // LZT-3082: a setting that picks one of the automation's stages, with its own words.
+        let st = trigger_rules(&doc(
+            r#"{"name":"E","automation":{"params":[{"name":"leadStageId","label":"Stage","required":true,"stages":"counting","requiredMessage":"Pick it.","goneMessage":"Gone."}]}}"#,
+        ))
+        .unwrap();
+        assert_eq!((st.params[0].stages.as_deref(), st.params[0].required_message.as_deref(), st.params[0].gone_message.as_deref()), (Some("counting"), Some("Pick it."), Some("Gone.")));
         assert_eq!(r.one_live_per.as_deref(), Some("productId"));
         assert_eq!(r.one_live_message.as_deref(), Some("{value} is taken by {automation}."));
         assert_eq!(r.run_event.as_deref(), Some("LZ_QUAL_RUN"));
@@ -560,6 +673,41 @@ mod tests {
         assert_eq!(picked(&a, "blank"), None);
         assert_eq!(picked(&a, "missing"), None);
         assert_eq!(picked(&doc(r#"{"trigger":{"key":"E"}}"#), "productId"), None);
+    }
+
+    #[test]
+    fn a_trigger_that_finishes_stops_and_holds() {
+        let def = doc(
+            r#"{"name":"LZ_WA_AD_CHAT","automation":{"finishAfter":"P1D",
+                "stopWhen":[{"event":"LZ_WA_TAKEOVER","outcome":"TAKEN_OVER","words":"Taken over by {userName}","by":"userName","subjectPath":"dealId"},{"outcome":"NO_EVENT"}],
+                "holds":{"flag":"waAdLead","match":"productId","messaging":["Ns.send"," ",7],"drop":["WA_REPLY"],
+                         "fresh":{"namespace":"Ns","name":"latest"},"waiting":"Waiting for the questions","safety":"PT10M"}}}"#,
+        );
+        let r = trigger_rules(&def).unwrap();
+        assert_eq!(r.finish_after.as_deref(), Some("P1D"));
+        assert_eq!(
+            r.stops,
+            vec![TriggerStop {
+                event: "LZ_WA_TAKEOVER".into(),
+                outcome: Some("TAKEN_OVER".into()),
+                words: Some("Taken over by {userName}".into()),
+                by: Some("userName".into()),
+                subject_path: Some("dealId".into())
+            }],
+            "a stop without an event is left out"
+        );
+        let h = r.holds.clone().unwrap();
+        assert_eq!((h.flag.as_str(), h.matches.as_deref()), ("waAdLead", Some("productId")));
+        assert_eq!(h.messaging, vec!["Ns.send"]);
+        assert_eq!(h.drop, vec!["WA_REPLY"]);
+        assert_eq!(h.fresh, Some(("Ns".into(), "latest".into())));
+        assert_eq!((h.waiting.as_deref(), h.safety.as_deref()), (Some("Waiting for the questions"), Some("PT10M")));
+        let t = trigger(&def).unwrap();
+        assert_eq!(get(&t, "finishAfter").as_str(), Some("P1D"));
+        assert_eq!(get(&t, "holdsWaiting").as_str(), Some("Waiting for the questions"));
+        // A hold without its flag says nothing; each part alone is enough to make rules.
+        assert!(trigger_rules(&doc(r#"{"name":"E","automation":{"holds":{"match":"productId"}}}"#)).is_none());
+        assert!(trigger_rules(&doc(r#"{"name":"E","automation":{"finishAfter":"PT1H"}}"#)).is_some());
     }
 
     #[test]
