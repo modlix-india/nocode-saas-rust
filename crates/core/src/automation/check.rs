@@ -11,8 +11,8 @@ use overridable::{JMap, JValue};
 
 use super::catalog::{picked, TriggerRules, START_AUTOMATION, START_TARGET};
 use super::{
-    clock_time, offset_seconds, period_is_zero, period_seconds, time_zone, ACTION, BRANCH_MISSED, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_NOW,
-    IF_PASSED_SKIP, JOIN, NODE_TYPES, SPLIT, WAIT,
+    clock_time, offset_seconds, period_is_zero, period_seconds, time_zone, ACTION, ASK, BRANCH_MISSED, BRANCH_NEXT, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END,
+    IF_PASSED_NOW, IF_PASSED_SKIP, JOIN, NODE_TYPES, SPLIT, WAIT,
 };
 
 /// One thing wrong, or worth a second look.
@@ -158,6 +158,7 @@ pub fn check(doc: &JMap) -> Report {
         }
     }
     exit_rules(doc, &mut r);
+    stage_rules(nodes, &g, &mut r);
 
     match str_field(doc, "start") {
         Some(s) if g.kinds.contains_key(s) => {
@@ -310,6 +311,7 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
                 r.warning("JOIN_ONE_LANE", Some(key), format!("\"{title}\" brings only one path together."));
             }
         }
+        ASK => ask_rules(key, &title, n, out, g, r),
         END => {
             if !out.is_empty() {
                 r.error("END_CONTINUES", Some(key), format!("\"{title}\" ends the automation, so nothing can follow it."));
@@ -328,6 +330,69 @@ fn node_rules(key: &str, kind: &str, n: &JMap, g: &Graph, r: &mut Report) {
     // A skipping wait's `missed` path is its second way out, not a second step at the same time.
     if matches!(kind, ACTION | WAIT | JOIN) && out.iter().filter(|e| e.branch != Some(BRANCH_MISSED)).count() > 1 {
         r.error("TOO_MANY_PATHS", Some(key), format!("\"{title}\" leads to more than one step. To do things at the same time, add \"At the same time\"."));
+    }
+}
+
+/// An `ASK` (LZT-3075): what it sends, which reply answers it, its rows and one way out per row,
+/// and its stage (LZT-3079).
+fn ask_rules(key: &str, title: &str, n: &JMap, out: &[Edge], g: &Graph, r: &mut Report) {
+    if !filled(n.get("action")) {
+        r.error("ASK_ACTION", Some(key), format!("Choose how \"{title}\" asks its question."));
+    }
+    if !filled(map_field(n, "reply").and_then(|x| x.get("event"))) {
+        r.error("ASK_REPLY", Some(key), format!("\"{title}\" does not say which reply answers it. Choose its message again."));
+    }
+    let rows: Vec<&str> = match n.get("rows") {
+        Some(JValue::Array(a)) => a.iter().filter_map(|x| x.as_object().and_then(|m| str_field(m, "id"))).filter(|id| !id.trim().is_empty()).collect(),
+        _ => vec![],
+    };
+    if rows.is_empty() {
+        r.error("ASK_ROWS", Some(key), format!("Choose the message \"{title}\" asks, so it has answers to wait for."));
+    }
+    for row in &rows {
+        if out.iter().filter(|e| e.branch == Some(*row)).count() > 1 {
+            r.error("ASK_BRANCH", Some(key), format!("An answer of \"{title}\" leads two ways. Keep one."));
+        }
+    }
+    if out.iter().filter(|e| e.branch == Some(BRANCH_NEXT)).count() > 1 {
+        r.error("ASK_BRANCH", Some(key), format!("\"{title}\" has two next steps. Keep one."));
+    }
+    if out.iter().any(|e| !e.branch.is_some_and(|b| b == BRANCH_NEXT || rows.contains(&b))) {
+        r.error("ASK_BRANCH", Some(key), format!("A path out of \"{title}\" is not one of its answers. Choose the message again, or remove that path."));
+    }
+    let stage = map_field(n, "stage");
+    if !filled(stage.and_then(|s| s.get("id"))) || !filled(stage.and_then(|s| s.get("name"))) {
+        r.error("STAGE_MISSING", Some(key), format!("Give \"{title}\" a stage name."));
+    }
+    // Every answer finishes here, so what follows the question never runs.
+    if let Some(after) = out.iter().find(|e| e.branch == Some(BRANCH_NEXT)).map(|e| e.to) {
+        let rows_out: Vec<&str> = out.iter().filter(|e| e.branch.is_some_and(|b| b != BRANCH_NEXT)).map(|e| e.to).collect();
+        if !rows_out.is_empty() && !rows_out.iter().any(|to| g.reach(to, &[]).contains(after)) {
+            r.warning("ASK_ALL_FINISH", Some(key), format!("Every answer of \"{title}\" finishes here, so the steps after it never run."));
+        }
+    }
+}
+
+/// Two questions may share a stage (LZT-3079), but a stage has one name.
+fn stage_rules(nodes: &JMap, g: &Graph, r: &mut Report) {
+    let mut names: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for (key, node) in nodes {
+        let Some(n) = node.as_object().filter(|n| str_field(n, "type") == Some(ASK)) else { continue };
+        let Some(stage) = map_field(n, "stage") else { continue };
+        let (Some(id), Some(name)) = (str_field(stage, "id").map(str::trim).filter(|s| !s.is_empty()), str_field(stage, "name").map(str::trim).filter(|s| !s.is_empty())) else {
+            continue;
+        };
+        match names.get(id) {
+            Some((first, other)) if !other.eq_ignore_ascii_case(name) => r.error(
+                "STAGE_NAME_TWICE",
+                Some(key),
+                format!("\"{}\" and \"{}\" share a stage under two names, \"{other}\" and \"{name}\". Rename the stage so both use one name.", g.title(first), g.title(key)),
+            ),
+            Some(_) => {}
+            None => {
+                names.insert(id.to_string(), (key.clone(), name.to_string()));
+            }
+        }
     }
 }
 
@@ -409,14 +474,14 @@ fn loops(g: &Graph, r: &mut Report) {
     let mut state: BTreeMap<&str, u8> = BTreeMap::new();
     let mut reported: BTreeSet<&str> = BTreeSet::new();
     for start in g.kinds.keys().copied() {
-        if g.kinds[start] == WAIT || state.get(start).copied().unwrap_or(0) != 0 {
+        if matches!(g.kinds[start], WAIT | ASK) || state.get(start).copied().unwrap_or(0) != 0 {
             continue;
         }
         // (node, index of the next way out to try)
         let mut stack: Vec<(&str, usize)> = vec![(start, 0)];
         state.insert(start, 1);
         while let Some((k, i)) = stack.last().copied() {
-            let ways: Vec<&str> = g.next(k).filter(|n| g.kinds[*n] != WAIT).collect();
+            let ways: Vec<&str> = g.next(k).filter(|n| !matches!(g.kinds[*n], WAIT | ASK)).collect();
             if i >= ways.len() {
                 state.insert(k, 2);
                 stack.pop();
@@ -712,5 +777,56 @@ mod tests {
                 "transitions":[{"from":"s","to":"a"},{"from":"a","to":"e"},{"from":"a","to":"f"},{"from":"e","to":"f"}]}"#,
         ));
         assert_eq!(codes(&r.errors), vec!["SPLIT_LANES", "TOO_MANY_PATHS", "END_CONTINUES"]);
+    }
+
+    /// Two questions: Budget (a low budget gets a note, "just looking" finishes) and the visit day,
+    /// which loops back to itself after a wait-free path through the question (fine: it waits).
+    const QUESTIONS: &str = r#"{"trigger":{"key":"AD_CHAT"},"start":"q1","nodes":{
+        "q1":{"type":"ASK","title":"Budget","action":"Lz.ask","reply":{"event":"WA_REPLY"},
+              "rows":[{"id":"b0","text":"Low"},{"id":"b1","text":"Just looking"}],"stage":{"id":"stg_a","name":"Budget"}},
+        "low":{"type":"ACTION","action":"Lz.note"},
+        "bye":{"type":"END"},
+        "q2":{"type":"ASK","title":"Day","action":"Lz.ask","reply":{"event":"WA_REPLY"},
+              "rows":[{"id":"any","text":"Any answer","any":true}],"stage":{"id":"stg_b","name":"Visit day"}},
+        "again":{"type":"ACTION","action":"Lz.note"}
+    },"transitions":[
+        {"from":"q1","to":"low","branch":"b0"},{"from":"low","to":"q2"},{"from":"q1","to":"bye","branch":"b1"},
+        {"from":"q1","to":"q2","branch":"next"},
+        {"from":"q2","to":"again","branch":"any"},{"from":"again","to":"q2"}
+    ]}"#;
+
+    #[test]
+    fn questions() {
+        let r = check(&doc(QUESTIONS));
+        assert!(r.ok(), "{:?}", r.errors);
+        assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+
+        // Nothing chosen yet: no message, no reply, no rows, no stage.
+        let r = check(&doc(r#"{"trigger":{"key":"E"},"start":"q","nodes":{"q":{"type":"ASK","title":"Budget"}}}"#));
+        assert_eq!(codes(&r.errors), vec!["ASK_ACTION", "ASK_REPLY", "ASK_ROWS", "STAGE_MISSING"]);
+        assert!(r.errors[3].message.contains("Give \"Budget\" a stage name"), "{}", r.errors[3].message);
+
+        // A path that is no answer, two ways for one answer, two next steps.
+        let mut bad = doc(QUESTIONS);
+        if let Some(JValue::Array(ts)) = bad.get_mut("transitions") {
+            for t in [r#"{"from":"q1","to":"low","branch":"maybe"}"#, r#"{"from":"q1","to":"q2","branch":"b0"}"#, r#"{"from":"q1","to":"low","branch":"next"}"#] {
+                ts.push(overridable::json::parse(t.as_bytes()).unwrap());
+            }
+        }
+        let r = check(&bad);
+        assert_eq!(codes(&r.errors), vec!["ASK_BRANCH", "ASK_BRANCH", "ASK_BRANCH"]);
+
+        // Every answer finishes: what follows never runs.
+        let all_finish = QUESTIONS.replace(r#"{"from":"q1","to":"low","branch":"b0"}"#, r#"{"from":"q1","to":"bye","branch":"b0"}"#);
+        let r = check(&doc(&all_finish));
+        assert!(codes(&r.warnings).contains(&"ASK_ALL_FINISH"), "{:?}", r.warnings);
+
+        // One stage, two names.
+        let twice = QUESTIONS.replace(r#""id":"stg_b","name":"Visit day""#, r#""id":"stg_a","name":"Visit day""#);
+        let r = check(&doc(&twice));
+        assert_eq!(codes(&r.errors), vec!["STAGE_NAME_TWICE"]);
+        // The same stage under the same name is fine: two questions count as one stage.
+        let shared = QUESTIONS.replace(r#""id":"stg_b","name":"Visit day""#, r#""id":"stg_a","name":"budget""#);
+        assert!(check(&doc(&shared)).ok());
     }
 }
