@@ -23,6 +23,11 @@
 //! **Actions run as the client's event runner** (`Authorities._Event_Runner`), whatever started
 //! the run, so an action that works before a two-day wait also works after it. core-events
 //! sets that context before calling in; the engine itself never builds one.
+//!
+//! **A trigger's block may say more** (LZT-3074, [`super::catalog::TriggerRules`]): settings the
+//! automation picks in `trigger.params`, which narrow when a run starts, and a `runEvent` the engine
+//! raises when a run starts ([`RUN_STARTED`]) and once when it ends ([`RUN_ENDED`]), so the app can
+//! keep the run's state on its record. A trigger whose block says none of this runs as before.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -31,7 +36,7 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::catalog::{START_AUTOMATION, START_TARGET};
+use super::catalog::{TriggerRules, START_AUTOMATION, START_TARGET};
 use super::expr::{holds, instant, lookup, render, render_map, text_of};
 use super::{period_seconds, work_out_time, TimeParts, ACTION, BRANCH_MISSED, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_SKIP, JOIN, SPLIT, WAIT};
 use crate::error::CoreError;
@@ -45,6 +50,10 @@ pub const WAKE_EVENT: &str = "_AUTOMATION_WAKE";
 pub const STARTED_BY: &str = "startedBy";
 /// How many automations may start one another in a row.
 pub const MAX_START_CHAIN: usize = 5;
+
+/// The `phase` of a trigger's `runEvent` (LZT-3074): a run of the automation started, or ended.
+pub const RUN_STARTED: &str = "STARTED";
+pub const RUN_ENDED: &str = "ENDED";
 
 /// How many times a failed action is tried again before its `onFail` applies.
 pub const MAX_RETRIES: u32 = 3;
@@ -204,6 +213,16 @@ pub struct Run {
     pub finished_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The event the run's trigger declares as its `runEvent` (LZT-3074), raised as the run starts
+    /// and once as it ends. Kept with the run, so a run ends as it started even after the block changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_event: Option<String>,
+    /// Set by the save that ends a run with a `runEvent`, so only one delivery raises the end.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub end_told: bool,
+    /// What stopped the run, when a "Stop when" event did: `{ event, data }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_by: Option<Value>,
 }
 
 impl Run {
@@ -313,6 +332,12 @@ pub trait Automations: Send + Sync {
     async fn named(&self, _app: &str, _client: &str, _draft: bool, _name: &str) -> Result<Option<Value>, CoreError> {
         Ok(None)
     }
+
+    /// What the trigger `event`'s block says beyond its words (LZT-3074): settings that narrow
+    /// it, and the event raised as runs start and end. `None` for a block that says none of it.
+    async fn trigger_rules(&self, _app: &str, _client: &str, _draft: bool, _event: &str) -> Result<Option<TriggerRules>, CoreError> {
+        Ok(None)
+    }
 }
 
 /// `automation_run`.
@@ -336,6 +361,12 @@ pub trait RunStore: Send + Sync {
 #[async_trait]
 pub trait Actions: Send + Sync {
     async fn run(&self, action: &str, node: &str, params: Map<String, Value>, run: &Run) -> Result<Value, CoreError>;
+
+    /// Raises `event` with `data` for the run's app, client and surface: a trigger's `runEvent`
+    /// (LZT-3074).
+    async fn raise(&self, _run: &Run, _event: &str, _data: Map<String, Value>) -> Result<(), CoreError> {
+        Ok(())
+    }
 }
 
 /// The one-offs that wake parked runs.
@@ -527,6 +558,24 @@ impl Engine {
         if check_filter && !holds(filter, &ctx) {
             return Ok(None);
         }
+        let trigger_key = automation.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str).filter(|k| !k.trim().is_empty());
+        // The trigger's block, read only when there is a trigger. An unreadable one stops the start
+        // of an automation that picked settings (a setting that narrows the trigger must never be
+        // skipped); any other starts as it always did, without them.
+        let rules = match trigger_key {
+            Some(k) => match self.automations.trigger_rules(app, client, draft, k).await {
+                Ok(r) => r,
+                Err(e) if automation.get("trigger").and_then(|t| t.get("params")).is_some_and(|p| !p.is_null()) => return Err(e),
+                Err(e) => {
+                    tracing::warn!("The block of trigger {k} in {app} for {client} could not be read: {}", e.text());
+                    None
+                }
+            },
+            None => None,
+        };
+        if check_filter && !params_hold(rules.as_ref(), automation, trigger) {
+            return Ok(None);
+        }
         let entry = automation.get("entry");
         let subject_path = match entry.and_then(|e| e.get("subjectPath")).and_then(Value::as_str).filter(|p| !p.trim().is_empty()) {
             Some(p) => Some(p.to_string()),
@@ -539,7 +588,6 @@ impl Engine {
         for f in ["start", "nodes", "transitions", "exitWhen"] {
             flow.insert(f.into(), automation.get(f).cloned().unwrap_or(Value::Null));
         }
-        let trigger_key = automation.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str).filter(|k| !k.trim().is_empty());
         let subject_kind = match (trigger_key, &subject) {
             (Some(k), Some(_)) => self.automations.subject_kind(app, client, draft, k).await.unwrap_or_else(|e| {
                 tracing::warn!("Subject of trigger {k} in {app} for {client} could not be read: {}", e.text());
@@ -567,6 +615,7 @@ impl Engine {
             version: 0,
             created_at: now,
             updated_at: now,
+            run_event: rules.and_then(|r| r.run_event),
             ..Default::default()
         };
         // What stops the run: each event, about this run's own record when it is about the same
@@ -582,8 +631,18 @@ impl Engine {
         if !self.runs.insert(&run).await? {
             return Ok(None);
         }
+        self.tell(&run, RUN_STARTED).await;
         self.walk(&mut run).await?;
         Ok(Some(run))
+    }
+
+    /// Raises the run's `runEvent` (LZT-3074) for `phase`, unless the run has none or is a test
+    /// run (a test must not change the record's state). A failure is logged: the run goes on.
+    async fn tell(&self, run: &Run, phase: &str) {
+        let Some(event) = run.run_event.as_deref().filter(|_| !run.test) else { return };
+        if let Err(e) = self.actions.raise(run, event, run_event_data(run, phase, self.now())).await {
+            tracing::warn!("Automation run {}: {event} ({phase}) could not be raised: {}", run.id, e.text());
+        }
     }
 
     /// Stops a run by hand. `None` when it had already finished, or another delivery moved it
@@ -687,6 +746,7 @@ impl Engine {
             let scope = run.scope(Some(data));
             let subject = run.subject.clone();
             if run.listen.iter().any(|l| l.event == event && l.node.is_none() && l.same_record(subject.as_deref(), data) && holds(l.filter.as_ref(), &scope)) {
+                run.stopped_by = Some(json!({ "event": event, "data": data }));
                 self.stop(&mut run, RunStatus::Cancelled, Some(format!("Stopped: {event} happened.")), now).await;
                 if self.save(&mut run).await? {
                     return Ok(true);
@@ -741,14 +801,24 @@ impl Engine {
         run.log.push(LogEntry { node: Some(node.to_string()), status: status.to_string(), at, until, branch: None, error });
     }
 
-    /// Saves the run, version checked. False when another delivery moved it on first.
+    /// Saves the run, version checked. False when another delivery moved it on first. The save
+    /// that ends a run with a `runEvent` marks it told, and only when it wins is the end raised.
     async fn save(&self, run: &mut Run) -> Result<bool, CoreError> {
         let expected = run.version;
         run.version += 1;
         run.updated_at = self.now();
+        let ending = run.status.finished() && run.run_event.is_some() && !run.end_told;
+        if ending {
+            run.end_told = true;
+        }
         let saved = self.runs.save(run, expected).await?;
         if !saved {
+            if ending {
+                run.end_told = false;
+            }
             tracing::info!("Automation run {} was moved on by another delivery; this one stops", run.id);
+        } else if ending {
+            self.tell(run, RUN_ENDED).await;
         }
         Ok(saved)
     }
@@ -1029,6 +1099,49 @@ impl Engine {
         self.save(run).await?;
         Ok(false)
     }
+}
+
+/// Whether the event's data holds every setting of the trigger that narrows it (LZT-3074): a
+/// setting with `match` that the automation picked must be the event's value there, and one that
+/// is `required` but not picked starts nothing. Without rules, always.
+fn params_hold(rules: Option<&TriggerRules>, automation: &Value, trigger: &Value) -> bool {
+    let Some(rules) = rules else { return true };
+    let picked = automation.get("trigger").and_then(|t| t.get("params"));
+    for p in &rules.params {
+        let Some(path) = p.matches.as_deref() else { continue };
+        let value = picked.and_then(|v| v.get(&p.name)).filter(|v| !v.is_null()).map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        match value {
+            None if p.required => return false,
+            None => {}
+            Some(v) => {
+                let theirs = lookup(trigger, path).filter(|x| !x.is_null()).map(text_of).map(|s| s.trim().to_string());
+                if theirs.as_deref() != Some(v.as_str()) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// A `runEvent`'s data: which run, of which automation, about which record, in what phase and
+/// state, with the trigger's values (LZT-3074). Times in epoch milliseconds.
+fn run_event_data(run: &Run, phase: &str, now: i64) -> Map<String, Value> {
+    let mut d = Map::new();
+    d.insert("phase".into(), json!(phase));
+    d.insert("runId".into(), json!(run.id));
+    d.insert("automation".into(), json!(run.automation));
+    d.insert("title".into(), json!(run.title.as_deref().unwrap_or(&run.automation)));
+    d.insert("subject".into(), json!(run.subject));
+    d.insert("subjectKind".into(), json!(run.subject_kind));
+    d.insert("status".into(), serde_json::to_value(run.status).unwrap_or(Value::Null));
+    d.insert("startedAt".into(), json!(run.created_at));
+    d.insert("endedAt".into(), json!(run.finished_at));
+    d.insert("at".into(), json!(now));
+    d.insert("error".into(), json!(run.error));
+    d.insert("stoppedBy".into(), run.stopped_by.clone().unwrap_or(Value::Null));
+    d.insert("trigger".into(), run.context.get("trigger").cloned().unwrap_or(Value::Null));
+    d
 }
 
 /// A filter's `value`s rendered against the run, its `field`s left as paths.
