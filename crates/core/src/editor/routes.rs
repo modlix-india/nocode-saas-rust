@@ -391,7 +391,27 @@ async fn automation_check(State(st): State<St>, h: HeaderMap, body: Bytes) -> Re
     if let Err(r) = pre_authorize(&ca, AUTOMATION_READ) {
         return with_route(r, R);
     }
-    respond(R, Ok(json(crate::automation::check::check(&doc).to_json())))
+    // The trigger's settings (LZT-3074), when its block declares any: read live as the
+    // automation's client sees it; a definition that cannot be read leaves them out.
+    let rules = automation_trigger_rules(&st, &ca, &doc).await;
+    respond(R, Ok(json(crate::automation::check::check_with(&doc, rules.as_ref()).to_json())))
+}
+
+/// The rules of the automation's trigger ([`crate::automation::catalog::trigger_rules`]), as
+/// the automation's client sees its EventDefinition live.
+async fn automation_trigger_rules(st: &St, ca: &ContextAuthentication, doc: &JMap) -> Option<crate::automation::catalog::TriggerRules> {
+    let text = |m: &JMap, f: &str| overridable::pojo::str_field(m, f).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let key = overridable::pojo::map_field(doc, "trigger").and_then(|t| text(t, "key"))?;
+    let app = text(doc, "appCode").or_else(|| ca.url_app_code.clone())?;
+    let client = text(doc, "clientCode").unwrap_or_else(|| ca.client_code().to_string());
+    match st.event_definitions.read_resolved(ca, &key, &app, &client, false).await {
+        Ok(Some(r)) => crate::automation::catalog::trigger_rules(&r.entity),
+        Ok(None) => None,
+        Err(e) => {
+            tracing::info!("The trigger {key} of {app} could not be read for the check: {e}");
+            None
+        }
+    }
 }
 
 /// The documents of `svc` in `app` that carry an automation block, as `client` sees them on
