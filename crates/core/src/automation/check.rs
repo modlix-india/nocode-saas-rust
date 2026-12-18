@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use overridable::pojo::{map_field, str_field};
 use overridable::{JMap, JValue};
 
-use super::catalog::{START_AUTOMATION, START_TARGET};
+use super::catalog::{picked, TriggerRules, START_AUTOMATION, START_TARGET};
 use super::{
     clock_time, offset_seconds, period_is_zero, period_seconds, time_zone, ACTION, BRANCH_MISSED, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_NOW,
     IF_PASSED_SKIP, JOIN, NODE_TYPES, SPLIT, WAIT,
@@ -171,6 +171,21 @@ pub fn check(doc: &JMap) -> Report {
 
     loops(&g, &mut r);
     lanes(&g, &mut r);
+    r
+}
+
+/// [`check`], and the settings the trigger's block declares (LZT-3074): each required one has to
+/// be picked. `rules` are the trigger's ([`super::catalog::trigger_rules`]); without them this is
+/// [`check`] alone.
+pub fn check_with(doc: &JMap, rules: Option<&TriggerRules>) -> Report {
+    let mut r = check(doc);
+    if let Some(rules) = rules {
+        for p in rules.params.iter().filter(|p| p.required) {
+            if picked(doc, &p.name).is_none() {
+                r.error("TRIGGER_PARAM_MISSING", None, format!("Choose the {} in \"What starts this\".", p.label.to_lowercase()));
+            }
+        }
+    }
     r
 }
 
@@ -633,6 +648,24 @@ mod tests {
                 "transitions":[{"from":"c","to":"a","branch":"missed"}]}"#,
         ));
         assert_eq!(codes(&r.errors), vec!["MISSED_PATH"]);
+    }
+
+    #[test]
+    fn a_required_trigger_setting_has_to_be_picked() {
+        let rules = super::super::catalog::trigger_rules(&doc(
+            r#"{"name":"LZ_WA_AD_CHAT","automation":{"params":[{"name":"productId","label":"Product","required":true,"match":"productId"},{"name":"note","label":"Note"}]}}"#,
+        ))
+        .unwrap();
+        let flow = |params: &str| doc(&format!(r#"{{"trigger":{{"key":"LZ_WA_AD_CHAT"{params}}},"start":"e","nodes":{{"e":{{"type":"END"}}}}}}"#));
+        let r = check_with(&flow(""), Some(&rules));
+        assert_eq!(codes(&r.errors), vec!["TRIGGER_PARAM_MISSING"]);
+        assert_eq!(r.errors[0].message, "Choose the product in \"What starts this\".");
+        assert_eq!(codes(&check_with(&flow(r#","params":{"productId":" "}"#), Some(&rules)).errors), vec!["TRIGGER_PARAM_MISSING"]);
+        assert!(check_with(&flow(r#","params":{"productId":"p1"}"#), Some(&rules)).ok());
+        assert!(check_with(&flow(r#","params":{"productId":7}"#), Some(&rules)).ok());
+        // Without the trigger's rules (any other app, or a trigger that declares none) it is the plain check.
+        assert_eq!(check_with(&flow(""), None), check(&flow("")));
+        assert_eq!(check_with(&doc(FOLLOW_UP), None), check(&doc(FOLLOW_UP)));
     }
 
     #[test]

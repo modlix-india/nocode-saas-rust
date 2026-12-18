@@ -407,6 +407,9 @@ impl Kind for CoreKind {
         if self.object == CoreObject::Automation {
             crate::automation::guard::check_steps(self.storage.functions.get(), ca, e).await?;
             crate::automation::storage_trigger::ensure(self.storage.storages.get(), self.storage.event_definitions.get(), ca, e).await?;
+            // Publishing and resuming are both a live update: one live automation per value of a
+            // trigger setting that says so (LZT-3074).
+            crate::automation::one_live::ensure(cx, Some(self.storage.triggers.as_ref()), ca, e).await?;
         }
         if self.object == CoreObject::Configuration {
             crate::editor::configuration::before_update(cx, self, e).await?;

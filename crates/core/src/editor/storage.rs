@@ -136,6 +136,13 @@ pub trait DataStores: Send + Sync {
 #[async_trait]
 pub trait Triggers: Send + Sync {
     async fn run(&self, namespace: &str, name: &str, app_code: &str, client_code: &str, args: kirun::Map<serde_json::Value>) -> AppResult<()>;
+
+    /// Runs a core function as the caller and answers its `output` event's values (else its first
+    /// event's), `None` when there is no such function. For words only (an options function's
+    /// label of a value, LZT-3074): a caller may treat a failure as "not known".
+    async fn call(&self, _namespace: &str, _name: &str, _app_code: &str, _client_code: &str, _args: kirun::Map<serde_json::Value>) -> AppResult<Option<serde_json::Value>> {
+        Ok(None)
+    }
 }
 
 /// What the storage and schema hooks share.
