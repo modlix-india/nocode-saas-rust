@@ -28,6 +28,13 @@
 //! question, where the rows that go on meet; a later answer to an answered question runs only that
 //! row's steps, up to there. Each ASK has a `stage` (LZT-3079) whose answer later steps read as
 //! `answers.<stage id>`. See [`engine`].
+//!
+//! The ad chat (LZT-3076 to LZT-3081) adds, each switched on only by an app's blocks: a reminder
+//! when a question has no answer for its `remindAfter`, a finish time for the whole chat
+//! (`finishAfter`, the run ends with the outcome `NO_ANSWER`), an end at once when a question is
+//! not delivered (`SEND_FAILED`), stop events every run of a trigger hears (`TAKEN_OVER`), an
+//! "Other answer" row and a nudge for a reply that is not an answer, and a hold on other
+//! automations that message the same person while the chat runs.
 
 pub mod catalog;
 pub mod check;
@@ -54,6 +61,12 @@ pub const NODE_TYPES: &[&str] = &[ACTION, WAIT, CHECK, SPLIT, JOIN, END, ASK];
 pub const BRANCH_NEXT: &str = "next";
 /// The one row of a question answered by typing (a message without quick reply buttons).
 pub const ANY_ROW: &str = "any";
+/// The row of a question with buttons that takes a real answer fitting no button (LZT-3077); its
+/// answer is the text as typed.
+pub const OTHER_ROW: &str = "other";
+/// What a reply's row says when it is not an answer at all (LZT-3077): a question back, a voice
+/// note, a picture. The question stays open.
+pub const NONE_ROW: &str = "none";
 
 /// A `CHECK`'s two ways out.
 pub const BRANCH_YES: &str = "yes";

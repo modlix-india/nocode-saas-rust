@@ -15,14 +15,15 @@ impl Automations for MemAutomations {
     async fn triggered_by(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Vec<Value>, CoreError> {
         Ok(self.0.iter().filter(|a| a.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str) == Some(event)).cloned().collect())
     }
-    /// The catalog of these tests: only `DEAL_MOVED`, `WA_REPLY` and `AD_CHAT` declare a subject path.
+    /// The catalog of these tests: only `DEAL_MOVED`, `WA_REPLY`, `AD_CHAT`, `WA_AD_CHAT` and
+    /// `WA_STATUS` declare a subject path.
     async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
-        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT").then(|| "dealId".to_string()))
+        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" | "WA_AD_CHAT" | "WA_STATUS").then(|| "dealId".to_string()))
     }
-    /// `DEAL_MOVED`, `WA_REPLY` and `AD_CHAT` are about a deal; `TASK_DONE` about a task (LZT-2908).
+    /// Those are about a deal; `TASK_DONE` about a task (LZT-2908).
     async fn subject_kind(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
         Ok(match event {
-            "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" => Some("deal".into()),
+            "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" | "WA_AD_CHAT" | "WA_STATUS" => Some("deal".into()),
             "TASK_DONE" => Some("task".into()),
             _ => None,
         })
@@ -33,6 +34,9 @@ impl Automations for MemAutomations {
     async fn trigger_rules(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<TriggerRules>, CoreError> {
         Ok(self.1.get(event).cloned())
     }
+    async fn holders(&self, _app: &str, _client: &str, _draft: bool) -> Result<Vec<(String, TriggerRules)>, CoreError> {
+        Ok(self.1.iter().filter(|(_, r)| r.holds.is_some()).map(|(k, r)| (k.clone(), r.clone())).collect())
+    }
 }
 
 #[derive(Default)]
@@ -42,6 +46,7 @@ struct MemRuns {
     once: Mutex<HashSet<String>>,
     /// Bumps the stored version once, before the next save, as another delivery would.
     race_next_save: Mutex<bool>,
+    holds: Mutex<HashMap<String, Hold>>,
 }
 
 #[async_trait]
@@ -83,6 +88,33 @@ impl RunStore for MemRuns {
         *inbox = kept;
         Ok(taken.into_iter().map(|(_, _, d)| d).collect())
     }
+    async fn hold_get(&self, _app: &str, _client: &str, _draft: bool, subject: &str) -> Result<Option<Hold>, CoreError> {
+        Ok(self.holds.lock().get(subject).cloned())
+    }
+    async fn hold_insert(&self, hold: &Hold) -> Result<bool, CoreError> {
+        let mut holds = self.holds.lock();
+        if holds.contains_key(&hold.subject) {
+            return Ok(false);
+        }
+        holds.insert(hold.subject.clone(), hold.clone());
+        Ok(true)
+    }
+    async fn hold_save(&self, hold: &Hold, expected: i64) -> Result<bool, CoreError> {
+        let mut holds = self.holds.lock();
+        match holds.get(&hold.subject) {
+            Some(h) if h.version == expected => {
+                holds.insert(hold.subject.clone(), hold.clone());
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+    async fn held(&self, _app: &str, _client: &str, _draft: bool, subject: &str) -> Result<Vec<Run>, CoreError> {
+        let mut out: Vec<Run> =
+            self.runs.lock().values().filter(|r| r.subject.as_deref() == Some(subject) && r.held.is_some() && r.status == RunStatus::Waiting).cloned().collect();
+        out.sort_by(|a, b| (a.created_at, &a.id).cmp(&(b.created_at, &b.id)));
+        Ok(out)
+    }
 }
 
 #[derive(Default)]
@@ -94,6 +126,8 @@ struct Script {
     answers: Mutex<HashMap<String, VecDeque<Result<Value, String>>>>,
     /// The events raised for a trigger's `runEvent` (LZT-3074).
     raised: Mutex<Vec<(String, Map<String, Value>)>>,
+    /// How each action's walk came about (LZT-3076), in call order.
+    causes: Mutex<Vec<String>>,
 }
 
 impl Script {
@@ -107,8 +141,9 @@ impl Script {
 
 #[async_trait]
 impl Actions for Script {
-    async fn run(&self, action: &str, _node: &str, params: Map<String, Value>, _run: &Run) -> Result<Value, CoreError> {
+    async fn run(&self, action: &str, _node: &str, params: Map<String, Value>, run: &Run) -> Result<Value, CoreError> {
         self.calls.lock().push((action.to_string(), params.clone()));
+        self.causes.lock().push(format!("{action}:{}", run.cause.as_deref().unwrap_or("-")));
         if action == "Ns.echo" {
             let engine = self.engine.get().expect("set by the test").clone();
             let data = json!({ "n": params.get("n").cloned().unwrap_or(Value::Null) });
@@ -940,8 +975,9 @@ fn ad_chat_rules() -> HashMap<String, TriggerRules> {
         required: true,
         matches: Some("productId".into()),
         options: Some(("LeadZumpV2".into(), "autoOptProducts".into())),
+        ..Default::default()
     };
-    let rules = TriggerRules { params: vec![product], one_live_per: Some("productId".into()), one_live_message: None, run_event: Some("QUAL_RUN".into()) };
+    let rules = TriggerRules { params: vec![product], one_live_per: Some("productId".into()), one_live_message: None, run_event: Some("QUAL_RUN".into()), ..Default::default() };
     HashMap::from([("WA_AD_CHAT".to_string(), rules)])
 }
 
@@ -1283,4 +1319,469 @@ async fn a_test_run_keeps_its_answers_to_itself() {
     assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(1), "1 Cr plus")).await.resumed, 1);
     assert_eq!(w.only_run().context["answers"]["stg_budget"], json!("1 Cr plus"));
     assert!(w.script.raised.lock().is_empty(), "a test raises no answer");
+}
+
+// ---------------------------------------------------------------- the ad chat (LZT-3076 to LZT-3081)
+
+const MIN: i64 = 60_000;
+const HOUR: i64 = 3_600_000;
+
+/// The ad chat's trigger: a product, a run event, a finish time, a takeover stop and a hold.
+fn chat_rules(finish: Option<&str>) -> HashMap<String, TriggerRules> {
+    let mut rules = ad_chat_rules();
+    let r = rules.get_mut("WA_AD_CHAT").unwrap();
+    r.finish_after = finish.map(str::to_string);
+    r.stops = vec![super::super::catalog::TriggerStop {
+        event: "TAKEOVER".into(),
+        outcome: Some("TAKEN_OVER".into()),
+        words: Some("Taken over by {userName}".into()),
+        by: Some("userName".into()),
+        subject_path: Some("dealId".into()),
+    }];
+    r.holds = Some(HoldRule {
+        flag: "waAdLead".into(),
+        matches: Some("productId".into()),
+        messaging: vec!["Lz.send".into(), "Lz.ask".into()],
+        drop: vec!["WA_REPLY".into()],
+        fresh: Some(("Lz".into(), "latest".into())),
+        waiting: Some("Waiting for the questions".into()),
+        safety: Some("PT10M".into()),
+    });
+    rules
+}
+
+fn chat_reply() -> Value {
+    let mut r = reply_spec();
+    r["remind"] = json!("Lz.remind");
+    r["remindAfter"] = json!("PT30M");
+    r["failed"] = json!("sendFailed");
+    r["status"] = json!({"event": "WA_STATUS", "message": "outboxId", "field": "status", "failed": ["failed"]});
+    r["onFailed"] = json!("Lz.notDelivered");
+    r["notAnswer"] = json!("Lz.nudge");
+    r
+}
+
+/// One question with two buttons and "Other answer", then a thank you.
+fn chat(product: &str) -> Value {
+    json!({
+        "name": format!("chat{product}"), "title": "Qualify", "trigger": {"key": "WA_AD_CHAT", "params": {"productId": product}},
+        "entry": {"subjectPath": "dealId"}, "start": "q1",
+        "nodes": {
+            "q1": {"type": "ASK", "title": "Visit day", "action": "Lz.ask", "params": {"dealId": "{{trigger.dealId}}", "messageTemplateId": "m1"},
+                   "reply": chat_reply(),
+                   "rows": [{"id": "b0", "index": 0, "text": "Saturday"}, {"id": "b1", "index": 1, "text": "Sunday"}, {"id": "other", "text": "Other answer", "other": true}],
+                   "stage": {"id": "stg_day", "name": "Visit day", "counts": true}},
+            "thanks": {"type": "ACTION", "action": "Lz.thanks", "params": {"text": "{{answers.stg_day}}"}},
+            "end": {"type": "END"}
+        },
+        "transitions": [
+            {"from": "q1", "to": "thanks", "branch": "b0"}, {"from": "q1", "to": "thanks", "branch": "b1"}, {"from": "q1", "to": "thanks", "branch": "other"},
+            {"from": "q1", "to": "thanks", "branch": "next"}, {"from": "thanks", "to": "end"}
+        ]
+    })
+}
+
+fn ad_lead(deal: i64) -> Value {
+    json!({"dealId": deal, "productId": "p1", "waAdLead": true})
+}
+
+fn typed(deal: i64, text: &str, row: Option<&str>, at: i64) -> Value {
+    let mut d = json!({"dealId": deal, "text": text, "receivedAt": at});
+    if let Some(r) = row {
+        d["answerRow"] = json!(r);
+    }
+    d
+}
+
+fn runs_of(w: &World, name: &str) -> Vec<Run> {
+    let mut v: Vec<Run> = w.runs.runs.lock().values().filter(|r| r.automation == name).cloned().collect();
+    v.sort_by_key(|r| r.created_at);
+    v
+}
+
+fn timers_at(w: &World) -> Vec<i64> {
+    let mut v: Vec<i64> = w.timers.0.lock().values().map(|(at, _)| *at).collect();
+    v.sort();
+    v
+}
+
+#[tokio::test]
+async fn an_unanswered_question_reminds_once_and_stays_open() {
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1", "messageId": "wamid.1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert_eq!(timers_at(&w), vec![T0 + 30 * MIN], "the reminder is set for 30 minutes after the question");
+
+    // The lead writes at minute 20 (not an answer the app could read): the reminder counts from there.
+    w.now.store(T0 + 20 * MIN, Ordering::SeqCst);
+    w.event("WA_REPLY", typed(42, "hmm", None, T0 + 20 * MIN)).await;
+    assert_eq!(w.only_run().heard_at, Some(T0 + 20 * MIN));
+    assert!(w.fire_next_timer().await, "early: set again");
+    assert!(!w.script.called().contains(&"Lz.remind".to_string()));
+    assert_eq!(timers_at(&w), vec![T0 + 50 * MIN]);
+
+    // Due: the reminder runs once, with the question's stage, and the question stays open.
+    assert!(w.fire_next_timer().await);
+    let calls = w.script.calls.lock().clone();
+    let (_, remind) = calls.iter().find(|(a, _)| a == "Lz.remind").unwrap().clone();
+    assert_eq!(remind["stage"]["name"], json!("Visit day"));
+    assert_eq!(remind["dealId"], json!(42));
+    assert_eq!(remind["question"], json!("o1"));
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert!(run.waits.contains_key("q1") && run.asks["q1"].reminded);
+    assert!(run.log.iter().any(|l| l.status == "REMINDED"));
+    assert!(timers_at(&w).is_empty(), "once per question");
+
+    // A later answer carries the chat on from that question.
+    w.now.store(T0 + 2 * HOUR, Ordering::SeqCst);
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(1), "Sunday")).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(w.script.calls.lock().last().unwrap().1["text"], json!("Sunday"));
+    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.remind").count(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_in_time_cancels_the_reminder() {
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.event("WA_REPLY", tap(42, "o1", json!(0), "Saturday")).await;
+    assert_eq!(w.only_run().status, RunStatus::Done);
+    assert!(timers_at(&w).is_empty());
+    assert!(!w.script.called().contains(&"Lz.remind".to_string()));
+}
+
+#[tokio::test]
+async fn a_chat_without_an_answer_finishes_as_no_answer() {
+    let w = world_with(vec![chat("p1")], chat_rules(Some("P1D")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert_eq!(timers_at(&w), vec![T0 + 30 * MIN, T0 + DAY]);
+    assert!(w.fire_next_timer().await, "the reminder");
+    // The lead writes at hour 20: the finish moves to hour 44.
+    w.now.store(T0 + 20 * HOUR, Ordering::SeqCst);
+    w.event("WA_REPLY", typed(42, "?", None, T0 + 20 * HOUR)).await;
+    assert!(w.fire_next_timer().await, "early: set again");
+    assert_eq!(w.only_run().status, RunStatus::Waiting);
+    assert_eq!(timers_at(&w), vec![T0 + 44 * HOUR]);
+    assert!(w.fire_next_timer().await);
+    let run = w.only_run();
+    assert_eq!((run.status, run.outcome.as_deref(), run.error.as_deref()), (RunStatus::Done, Some(OUTCOME_NO_ANSWER), Some(NO_ANSWER_WORDS)));
+    assert!(run.listen.is_empty() && run.waits.is_empty());
+    let end = w.script.raised.lock().iter().find(|(_, d)| d["phase"] == json!("ENDED")).unwrap().1.clone();
+    assert_eq!(end["outcome"], json!("NO_ANSWER"));
+    // A reply after the end is a normal message: nothing restarts.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(0), "Saturday")).await.resumed, 0);
+    assert!(!w.script.called().contains(&"Lz.thanks".to_string()));
+
+    // The automation's own finish time wins over the block's.
+    let mut a = chat("p1");
+    a["trigger"]["finishAfter"] = json!("PT2H");
+    let w = world_with(vec![a], chat_rules(Some("P1D")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert_eq!(timers_at(&w), vec![T0 + 30 * MIN, T0 + 2 * HOUR]);
+    // A test run cuts both to a minute.
+    let w = world_with(vec![], chat_rules(Some("P1D")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.engine.start_test("leadzumptwo", "FIN", false, &chat("p1"), &ad_lead(42), 142).await.unwrap().unwrap();
+    assert_eq!(timers_at(&w), vec![T0 + MIN, T0 + MIN]);
+}
+
+#[tokio::test]
+async fn a_question_not_delivered_ends_the_chat() {
+    // Refused at once.
+    let w = world_with(vec![chat("p1")], chat_rules(Some("P1D")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1", "sendFailed": true, "reason": "131026: not a WhatsApp number"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    let run = w.only_run();
+    assert_eq!((run.status, run.outcome.as_deref()), (RunStatus::Failed, Some(OUTCOME_SEND_FAILED)));
+    assert_eq!(run.error.as_deref(), Some("\"Visit day\" was not delivered: 131026: not a WhatsApp number"));
+    let calls = w.script.calls.lock().clone();
+    let (_, failed) = calls.iter().find(|(a, _)| a == "Lz.notDelivered").unwrap().clone();
+    assert_eq!(failed["reason"], json!("131026: not a WhatsApp number"));
+    assert_eq!(failed["dealId"], json!(42));
+    assert!(timers_at(&w).is_empty());
+
+    // A failed status later; sent or delivered is not a failure, nor another deal's or another message's.
+    let w = world_with(vec![chat("p1")], chat_rules(Some("P1D")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1", "messageId": "wamid.1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    for quiet in [
+        json!({"dealId": 42, "outboxId": "o1", "status": "sent"}),
+        json!({"dealId": 42, "outboxId": "o1", "status": "delivered"}),
+        json!({"dealId": 43, "outboxId": "o1", "status": "failed"}),
+        json!({"dealId": 42, "outboxId": "o9", "status": "failed"}),
+    ] {
+        w.event("WA_STATUS", quiet).await;
+        assert_eq!(w.only_run().status, RunStatus::Waiting);
+    }
+    w.event("WA_STATUS", json!({"dealId": 42, "outboxId": "o1", "status": "failed", "failureReason": "Re-engagement message"})).await;
+    let run = w.only_run();
+    assert_eq!((run.status, run.outcome.as_deref()), (RunStatus::Failed, Some(OUTCOME_SEND_FAILED)));
+    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.notDelivered").count(), 1);
+    assert!(timers_at(&w).is_empty(), "the reminder and the finish are cancelled");
+    let end = w.script.raised.lock().iter().find(|(_, d)| d["phase"] == json!("ENDED")).unwrap().1.clone();
+    assert_eq!((end["status"].clone(), end["outcome"].clone()), (json!("FAILED"), json!("SEND_FAILED")));
+}
+
+#[tokio::test]
+async fn a_trigger_stop_ends_every_run_with_its_outcome() {
+    let w = world_with(vec![chat("p1")], chat_rules(Some("P1D")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    // The automation has no "Stop when" of its own: the trigger's stop is heard anyway, only for its deal.
+    assert_eq!(w.event("TAKEOVER", json!({"dealId": 43, "userName": "Ravi"})).await.resumed, 0);
+    assert_eq!(w.event("TAKEOVER", json!({"dealId": 42, "userId": 7, "userName": "Asha Rao"})).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert_eq!((run.outcome.as_deref(), run.by.as_deref(), run.error.as_deref()), (Some("TAKEN_OVER"), Some("Asha Rao"), Some("Taken over by Asha Rao")));
+    assert!(timers_at(&w).is_empty());
+    let end = w.script.raised.lock().iter().find(|(_, d)| d["phase"] == json!("ENDED")).unwrap().1.clone();
+    assert_eq!((end["outcome"].clone(), end["by"].clone()), (json!("TAKEN_OVER"), json!("Asha Rao")));
+    // No more questions: a later tap is a normal reply.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1", json!(0), "Saturday")).await.resumed, 0);
+    // Words with a field the event lacks read on without it.
+    assert_eq!(fill_words("Taken over by {userName}", &json!({})), "Taken over by");
+    assert_eq!(fill_words("{a} and {b.c}", &json!({"a": 1, "b": {"c": "x"}})), "1 and x");
+}
+
+#[tokio::test]
+async fn a_reply_that_is_not_an_answer_nudges_once() {
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.script.answer("Lz.nudge", Ok(json!({"outboxId": "o1b"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    // "is it near the metro?" (the app read it as no answer): the nudge, and the question stays open.
+    assert_eq!(w.event("WA_REPLY", typed(42, "is it near the metro?", Some("none"), T0 + 1000)).await.resumed, 1);
+    let run = w.only_run();
+    assert!(run.waits.contains_key("q1"));
+    assert_eq!(run.asks["q1"].copies, vec!["o1b"]);
+    assert_eq!(run.asks["q1"].not_answers, 1);
+    assert_eq!(run.log.last().unwrap().answer.as_deref(), Some("is it near the metro?"));
+    // A voice note: counted, no second nudge.
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 42, "type": "audio", "answerRow": "none", "receivedAt": T0 + 2000})).await.resumed, 1);
+    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.nudge").count(), 1);
+    assert_eq!(w.only_run().asks["q1"].not_answers, 2);
+    // A tap on the copy answers the question.
+    assert_eq!(w.event("WA_REPLY", tap(42, "o1b", json!(1), "Sunday")).await.resumed, 1);
+    assert_eq!(w.only_run().status, RunStatus::Done);
+    assert_eq!(w.only_run().context["answers"]["stg_day"], json!("Sunday"));
+}
+
+#[tokio::test]
+async fn typed_text_the_app_read_as_a_button_or_another_answer() {
+    // "sunday works", read as the second button: counts as that button.
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert_eq!(w.event("WA_REPLY", typed(42, "sunday works", Some("1"), T0 + 1000)).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!((run.context["steps"]["q1"]["row"].clone(), run.context["answers"]["stg_day"].clone()), (json!("b1"), json!("Sunday")));
+    let told = w.script.raised.lock().iter().find(|(e, _)| e == "QUAL_ANSWER").unwrap().1.clone();
+    assert_eq!((told["typed"].clone(), told["rowIndex"].clone()), (json!(true), json!("1")));
+
+    // "only next month": the Other answer row, with the text as typed.
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert_eq!(w.event("WA_REPLY", typed(42, " only next month ", Some("other"), T0 + 1000)).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!((run.context["steps"]["q1"]["row"].clone(), run.context["answers"]["stg_day"].clone()), (json!("other"), json!("only next month")));
+
+    // A typed question: any text is an answer, a picture is not.
+    let w = world(vec![two_questions()]);
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o2"})));
+    w.event("AD_CHAT", json!({"dealId": 42})).await;
+    w.event("WA_REPLY", tap(42, "o1", json!(1), "1 Cr plus")).await;
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 42, "type": "image", "answerRow": "none", "receivedAt": T0 + 2000})).await.resumed, 1);
+    assert!(w.only_run().waits.contains_key("q2"));
+    assert_eq!(w.event("WA_REPLY", typed(42, "Saturday", Some("any"), T0 + 3000)).await.resumed, 1);
+    assert_eq!(w.only_run().status, RunStatus::Done);
+    // "other" on a question without that row is no answer either (no nudge action here: just counted).
+    let mut a = chat("p1");
+    a["nodes"]["q1"]["rows"] = json!([{"id": "b0", "index": 0, "text": "Saturday"}]);
+    let w = world_with(vec![a], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.event("WA_REPLY", typed(42, "next month", Some("other"), T0 + 1000)).await;
+    assert_eq!(w.only_run().asks["q1"].not_answers, 1);
+}
+
+#[tokio::test]
+async fn each_step_is_told_how_its_walk_came_about() {
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.event("WA_REPLY", tap(42, "o1", json!(0), "Saturday")).await;
+    assert_eq!(w.script.causes.lock().clone(), vec!["Lz.ask:start", "Lz.thanks:event"]);
+    assert_eq!(w.only_run().trigger_key.as_deref(), Some("WA_AD_CHAT"));
+    // After a timed wait, and on a retry.
+    let w = world(vec![follow_up()]);
+    w.script.answer("Lz.waSend", Err("timeout"));
+    w.event("DEAL_CREATED", json!({"dealId": 42, "source": "WEB"})).await;
+    assert!(w.fire_next_timer().await);
+    assert!(w.fire_next_timer().await, "the read never came: timed out");
+    assert_eq!(w.script.causes.lock().clone(), vec!["Lz.waSend:start", "Lz.waSend:retry", "Lz.waSend:wake"]);
+}
+
+// ---------------------------------------------------------------- holds (LZT-3080)
+
+fn other(name: &str, key: &str, action: &str, filter: Option<Value>) -> Value {
+    let mut trigger = json!({"key": key});
+    if let Some(f) = filter {
+        trigger["filter"] = f;
+    }
+    json!({"name": name, "title": name, "trigger": trigger, "entry": {"subjectPath": "dealId"}, "start": "s",
+           "nodes": {"s": {"type": "ACTION", "action": action, "params": {"stage": "{{trigger.stage}}"}}}, "transitions": []})
+}
+
+fn hold_world() -> World {
+    world_with(
+        vec![
+            chat("p1"),
+            other("welcome", "DEAL_CREATED", "Lz.send", None),
+            other("replyBot", "WA_REPLY", "Lz.send", None),
+            other("assign", "DEAL_CREATED", "Lz.assign", None),
+            other("stageMsg", "DEAL_MOVED", "Lz.send", Some(json!({"field": "trigger.stage", "operator": "NOT_EQUALS", "value": "Lost"}))),
+        ],
+        chat_rules(Some("P1D")),
+    )
+}
+
+#[tokio::test]
+async fn held_automations_wait_for_the_chat_and_start_once() {
+    let w = hold_world();
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    // Deal created for an ad lead of a product with a live chat: the welcome is held, the assignment runs.
+    w.event("DEAL_CREATED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "New"})).await;
+    let welcome = runs_of(&w, "welcome");
+    assert_eq!((welcome.len(), welcome[0].status, welcome[0].held.as_deref()), (1, RunStatus::Waiting, Some("Waiting for the questions")));
+    assert_eq!(runs_of(&w, "assign")[0].status, RunStatus::Done);
+    assert_eq!(w.script.called(), vec!["Lz.assign"]);
+    // The chat starts and asks; a reply automation never starts while it runs.
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "text": "hi", "receivedAt": T0})).await.started, 0);
+    assert!(runs_of(&w, "replyBot").is_empty());
+    // Two stage moves during the chat: one held run, with the latest.
+    w.event("DEAL_MOVED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "Contactable"})).await;
+    w.event("DEAL_MOVED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "Visit"})).await;
+    let moved = runs_of(&w, "stageMsg");
+    assert_eq!(moved.len(), 1);
+    assert_eq!(moved[0].context["trigger"]["stage"], json!("Visit"));
+    assert_eq!(w.script.called(), vec!["Lz.assign", "Lz.ask"]);
+    // The chat ends: the held ones start once, with the deal read fresh.
+    w.script.answer("Lz.latest", Ok(json!({"found": true, "stage": "Visit", "assignedUserId": 9})));
+    w.script.answer("Lz.latest", Ok(json!({"found": true, "stage": "Visit"})));
+    w.event("WA_REPLY", tap(42, "o1", json!(0), "Saturday")).await;
+    assert_eq!(runs_of(&w, "chatp1")[0].status, RunStatus::Done);
+    assert!(runs_of(&w, "replyBot").is_empty(), "the reply that ended the chat was the chat's");
+    let welcome = runs_of(&w, "welcome")[0].clone();
+    assert_eq!((welcome.status, welcome.held.clone()), (RunStatus::Done, None));
+    assert_eq!(welcome.context["trigger"]["assignedUserId"], json!(9), "read fresh");
+    assert!(welcome.log.iter().any(|l| l.status == "RELEASED"));
+    let calls = w.script.calls.lock().clone();
+    let latest = calls.iter().find(|(a, _)| a == "Lz.latest").unwrap().1.clone();
+    assert_eq!(latest["dealId"], json!("42"));
+    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.send").count(), 2, "the welcome and one stage message");
+    assert_eq!(calls.iter().filter(|(a, _)| a == "Lz.send").map(|(_, p)| p["stage"].clone()).collect::<Vec<_>>(), vec![json!("Visit"), json!("Visit")]);
+    // After the end, the deal runs as any other.
+    w.event("DEAL_MOVED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "Booking"})).await;
+    assert_eq!(runs_of(&w, "stageMsg").len(), 2);
+    assert_eq!(runs_of(&w, "stageMsg")[1].status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn only_ad_leads_of_a_product_with_a_live_chat_are_held() {
+    let w = hold_world();
+    // A form lead, and an ad lead of a product with no live chat: everything starts.
+    w.event("DEAL_CREATED", json!({"dealId": 50, "productId": "p1", "stage": "New"})).await;
+    w.event("DEAL_CREATED", json!({"dealId": 51, "productId": "p2", "waAdLead": true, "stage": "New"})).await;
+    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.send").count(), 2);
+    assert!(w.runs.runs.lock().values().all(|r| r.held.is_none()));
+    // A paused chat is not live.
+    let mut paused = chat("p1");
+    paused["paused"] = json!(true);
+    let mut rules = chat_rules(None);
+    rules.get_mut("WA_AD_CHAT").unwrap().holds.as_mut().unwrap().safety = None;
+    let w = world_with(vec![other("welcome", "DEAL_CREATED", "Lz.send", None)], rules);
+    w.event("DEAL_CREATED", json!({"dealId": 52, "productId": "p1", "waAdLead": true})).await;
+    assert_eq!(w.script.called(), vec!["Lz.send"]);
+}
+
+#[tokio::test]
+async fn a_held_record_holds_events_without_the_flag_too() {
+    let w = hold_world();
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    // The lead's first message, raised as a reply without the flag and written before the question:
+    // not the chat's, yet the reply automation must not start while the chat runs.
+    assert_eq!(w.event("WA_REPLY", json!({"dealId": 42, "productId": "p1", "text": "Hi", "receivedAt": T0 - 1000})).await.started, 0);
+    assert!(runs_of(&w, "replyBot").is_empty());
+    // Another trigger without the flag waits as a held run.
+    w.event("DEAL_MOVED", json!({"dealId": 42, "productId": "p1", "stage": "Visit"})).await;
+    let moved = runs_of(&w, "stageMsg");
+    assert_eq!((moved.len(), moved[0].status, moved[0].held.as_deref()), (1, RunStatus::Waiting, Some("Waiting for the questions")));
+    assert_eq!(w.script.called(), vec!["Lz.ask"]);
+    // A record nobody holds still runs as before without the flag.
+    w.event("WA_REPLY", json!({"dealId": 50, "productId": "p1", "text": "Hi", "receivedAt": T0})).await;
+    assert_eq!(runs_of(&w, "replyBot").iter().map(|r| r.status).collect::<Vec<_>>(), vec![RunStatus::Done]);
+}
+
+#[tokio::test]
+async fn a_hold_no_chat_took_lets_go_after_its_safety_time() {
+    let w = hold_world();
+    w.event("DEAL_CREATED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "New"})).await;
+    assert_eq!(timers_at(&w), vec![T0 + 10 * MIN]);
+    assert!(w.fire_next_timer().await);
+    assert_eq!(runs_of(&w, "welcome")[0].status, RunStatus::Done);
+    assert!(w.runs.holds.lock()["42"].released);
+    // A chat that starts later holds nothing any more.
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.event("DEAL_MOVED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "Visit"})).await;
+    assert_eq!(runs_of(&w, "stageMsg")[0].status, RunStatus::Done);
+}
+
+#[tokio::test]
+async fn a_held_run_whose_conditions_no_longer_hold_ends_quietly() {
+    let w = hold_world();
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    assert!(w.runs.holds.lock()["42"].run_id.is_some(), "the chat's start decides the hold");
+    w.event("DEAL_MOVED", json!({"dealId": 42, "productId": "p1", "waAdLead": true, "stage": "Visit"})).await;
+    // Taken over, and the deal is Lost by then.
+    w.script.answer("Lz.latest", Ok(json!({"found": true, "stage": "Lost"})));
+    w.event("TAKEOVER", json!({"dealId": 42, "userName": "Asha"})).await;
+    let moved = runs_of(&w, "stageMsg")[0].clone();
+    assert_eq!((moved.status, moved.error.as_deref()), (RunStatus::Cancelled, Some(NOT_STARTED_WORDS)));
+    assert!(!w.script.called().contains(&"Lz.send".to_string()));
+}
+
+#[tokio::test]
+async fn answers_and_run_events_carry_the_picked_settings() {
+    // LZT-3082: the qualification automation's settings (the lead stage) travel with each answer.
+    let mut a = chat("p1");
+    a["trigger"]["params"]["leadStageId"] = json!("stg_day");
+    let w = world_with(vec![a], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.event("WA_REPLY", tap(42, "o1", json!(0), "Saturday")).await;
+    let raised = w.script.raised.lock().clone();
+    let answer = raised.iter().find(|(e, _)| e == "QUAL_ANSWER").unwrap().1.clone();
+    assert_eq!(answer["params"], json!({"productId": "p1", "leadStageId": "stg_day"}));
+    assert_eq!(answer["stage"]["id"], json!("stg_day"));
+    assert!(raised.iter().filter(|(e, _)| e == "QUAL_RUN").all(|(_, d)| d["params"]["leadStageId"] == json!("stg_day")));
+    // An old stored run without them sends null.
+    let w = world(vec![two_questions()]);
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("AD_CHAT", json!({"dealId": 42})).await;
+    let mut run = w.only_run();
+    run.flow.as_object_mut().unwrap().remove("params");
+    w.runs.runs.lock().insert(run.id.clone(), run);
+    w.event("WA_REPLY", tap(42, "o1", json!(0), "Under 1 Cr")).await;
+    assert!(w.script.raised.lock()[0].1["params"].is_null());
 }
