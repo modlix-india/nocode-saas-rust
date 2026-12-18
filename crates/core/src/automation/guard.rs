@@ -36,7 +36,8 @@ pub fn function_steps(doc: &JMap) -> Vec<(String, String)> {
         .iter()
         .filter_map(|(key, n)| {
             let n = n.as_object()?;
-            (str_field(n, "type") == Some(super::ACTION)).then_some(())?;
+            // An ASK runs its action as an ACTION does (LZT-3075).
+            matches!(str_field(n, "type"), Some(super::ACTION) | Some(super::ASK)).then_some(())?;
             let action = str_field(n, "action").map(str::trim).filter(|a| !a.is_empty() && !a.starts_with(BUILT_IN_PREFIX))?;
             let title = str_field(n, "title").map(str::trim).filter(|t| !t.is_empty()).unwrap_or(key);
             Some((action.to_string(), title.to_string()))
@@ -122,7 +123,8 @@ mod tests {
     fn the_function_steps_of_a_document() {
         let doc = match overridable::json::parse(
             br#"{"nodes":{"a":{"type":"ACTION","action":"Ns.send","title":"Send it"},"b":{"type":"ACTION","action":"core:sendEmail"},
-                "c":{"type":"WAIT","for":"P1D"},"d":{"type":"ACTION","action":"Ns.other"},"e":{"type":"ACTION","action":" "}}}"#,
+                "c":{"type":"WAIT","for":"P1D"},"d":{"type":"ACTION","action":"Ns.other"},"e":{"type":"ACTION","action":" "},
+                "f":{"type":"ASK","action":"Ns.ask","title":"Budget"}}}"#,
         )
         .unwrap()
         {
@@ -131,6 +133,10 @@ mod tests {
         };
         let mut steps = function_steps(&doc);
         steps.sort();
-        assert_eq!(steps, vec![("Ns.other".to_string(), "d".to_string()), ("Ns.send".to_string(), "Send it".to_string())]);
+        assert_eq!(
+            steps,
+            vec![("Ns.ask".to_string(), "Budget".to_string()), ("Ns.other".to_string(), "d".to_string()), ("Ns.send".to_string(), "Send it".to_string())],
+            "a question's action counts as a step's"
+        );
     }
 }

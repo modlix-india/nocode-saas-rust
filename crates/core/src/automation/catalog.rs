@@ -15,8 +15,8 @@
 //! title, sentence, description, category
 //! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ],
 //!               params [ { name, label, type, required, options, match } ], oneLivePer, oneLiveMessage, runEvent
-//! action only:  params [ { name, label, type, required, options, variables } ], outputs [ { name, label, type } ],
-//!               idempotent
+//! action only:  params [ { name, label, type, required, options, variables, keys, keysFrom } ],
+//!               outputs [ { name, label, type } ], idempotent, ask
 //! ```
 //!
 //! A trigger's `params` (LZT-3074) are settings the automation keeps in `trigger.params`, picked
@@ -27,6 +27,15 @@
 //! with `oneLiveMessage` (`{value}` is the picked value's label, `{automation}` the other one's name).
 //! `runEvent` is an event the engine raises when a run of an automation on this trigger starts and
 //! when it ends ([`crate::automation::engine`]). An app whose blocks say none of these runs as before.
+//!
+//! An action with an `ask` block (LZT-3075) is one an "Ask a question" step (`ASK`) runs:
+//! `{ event, question, row, label, text, at, asked, answered, rows, rowsFrom }` names the reply
+//! event and where it carries the question's id, the button's index and words, the typed text and
+//! its time; the output field naming the question (`asked`); the event raised on each answer
+//! (`answered`); and the options function (`rows`, called with `{<rowsFrom>: value}`) that gives the
+//! question's rows. The editor copies the block (without `rows`, `rowsFrom`) into the step's `reply`.
+//! A param's `keys` (with `keysFrom`) names the options function whose values are the keys of an
+//! OBJECT param, one box each (a WhatsApp template's variables, LZT-3079).
 //!
 //! An action without `params` takes its function's parameters, labelled by name. `options`
 //! names a server function (`{namespace, name}`) the editor calls itself for a picker's choices.
@@ -366,6 +375,10 @@ pub fn action(func: &JMap) -> Option<JValue> {
     out.insert("params".into(), params);
     out.insert("outputs".into(), b.get("outputs").filter(|v| matches!(v, JValue::Array(_))).cloned().unwrap_or(JValue::Array(vec![])));
     out.insert("idempotent".into(), JValue::Bool(b.get("idempotent").and_then(JValue::as_bool).unwrap_or(false)));
+    // Only an action that asks a question lists the block, so every other one reads as before.
+    if let Some(ask @ JValue::Object(_)) = b.get("ask") {
+        out.insert("ask".into(), ask.clone());
+    }
     Some(JValue::Object(out))
 }
 
@@ -573,6 +586,18 @@ mod tests {
         };
         assert_eq!(names, vec!["userId:STRING", "text:STRING", "any:ANY"]);
         assert!(action(&doc(r#"{"name":"Ns.plain","definition":{}}"#)).is_none());
+        assert!(!declared.as_object().unwrap().contains_key("ask"), "no ask block, none listed");
+
+        // LZT-3075: an action that asks a question lists its block, and keys of an OBJECT param pass through.
+        let asks = action(&doc(
+            r#"{"name":"LeadZumpV2.autoWaAsk","automation":{"title":"Ask a question on WhatsApp",
+                "params":[{"name":"values","type":"OBJECT","keys":{"namespace":"LeadZumpV2","name":"autoOptTplVars"},"keysFrom":"messageTemplateId"}],
+                "ask":{"event":"LZ_WA_REPLY","question":"questionOutboxId","row":"answerRow","asked":"outboxId","rows":{"namespace":"LeadZumpV2","name":"autoOptAskRows"},"rowsFrom":"messageTemplateId"}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(get(get(&asks, "ask"), "event").as_str(), Some("LZ_WA_REPLY"));
+        let JValue::Array(p) = get(&asks, "params") else { panic!() };
+        assert_eq!(get(&p[0], "keysFrom").as_str(), Some("messageTemplateId"));
     }
 
     #[test]

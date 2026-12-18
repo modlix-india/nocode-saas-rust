@@ -21,6 +21,13 @@
 //! come already, "skip" leaves by the `missed` branch instead, or ends that path when there is
 //! none. A `CHECK` holds a `condition` and leaves by the `yes` or the `otherwise` branch. A
 //! `SPLIT` starts lanes that run side by side and a `JOIN` closes them.
+//!
+//! An `ASK` (LZT-3075) asks one question and waits for its answer: it runs its `action` as an
+//! `ACTION` does, then waits for the `reply` event about its own question and leaves by the link
+//! whose `branch` is the answered row's id (`rows`). Its `next` link names what follows the
+//! question, where the rows that go on meet; a later answer to an answered question runs only that
+//! row's steps, up to there. Each ASK has a `stage` (LZT-3079) whose answer later steps read as
+//! `answers.<stage id>`. See [`engine`].
 
 pub mod catalog;
 pub mod check;
@@ -39,7 +46,14 @@ pub const CHECK: &str = "CHECK";
 pub const SPLIT: &str = "SPLIT";
 pub const JOIN: &str = "JOIN";
 pub const END: &str = "END";
-pub const NODE_TYPES: &[&str] = &[ACTION, WAIT, CHECK, SPLIT, JOIN, END];
+pub const ASK: &str = "ASK";
+pub const NODE_TYPES: &[&str] = &[ACTION, WAIT, CHECK, SPLIT, JOIN, END, ASK];
+
+/// An `ASK`'s link to what follows the question (LZT-3075): where its rows that go on meet. The
+/// engine never walks it by itself; a later answer's row stops there.
+pub const BRANCH_NEXT: &str = "next";
+/// The one row of a question answered by typing (a message without quick reply buttons).
+pub const ANY_ROW: &str = "any";
 
 /// A `CHECK`'s two ways out.
 pub const BRANCH_YES: &str = "yes";
