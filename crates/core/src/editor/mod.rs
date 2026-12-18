@@ -323,6 +323,21 @@ impl Triggers for StateTriggers {
         crate::exec::run(&self.0, Some(namespace), name, app, client, crate::exec::Arguments::Body(args)).await.map_err(app_error)?;
         Ok(())
     }
+
+    async fn call(&self, namespace: &str, name: &str, app: &str, client: &str, args: kirun::Map<serde_json::Value>) -> AppResult<Option<serde_json::Value>> {
+        let Some(mut out) = crate::exec::run(&self.0, Some(namespace), name, app, client, crate::exec::Arguments::Body(args)).await.map_err(app_error)? else {
+            return Ok(None);
+        };
+        let mut first = None;
+        while let Some(er) = out.next() {
+            let v = serde_json::Value::Object(er.get_result().iter().map(|(k, v)| (k.clone(), v.clone())).collect());
+            if er.get_name() == "output" {
+                return Ok(Some(v));
+            }
+            first.get_or_insert(v);
+        }
+        Ok(first)
+    }
 }
 
 /// The caller from security, and core's request context for the requests that run functions.

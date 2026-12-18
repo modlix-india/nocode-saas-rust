@@ -7,7 +7,8 @@ use super::*;
 
 // ---------------------------------------------------------------- fakes
 
-struct MemAutomations(Vec<Value>);
+/// The automations, and the trigger rules the catalog declares by event (LZT-3074; none in most tests).
+struct MemAutomations(Vec<Value>, HashMap<String, TriggerRules>);
 
 #[async_trait]
 impl Automations for MemAutomations {
@@ -28,6 +29,9 @@ impl Automations for MemAutomations {
     }
     async fn named(&self, _app: &str, _client: &str, _draft: bool, name: &str) -> Result<Option<Value>, CoreError> {
         Ok(self.0.iter().find(|a| a.get("name").and_then(Value::as_str) == Some(name)).cloned())
+    }
+    async fn trigger_rules(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<TriggerRules>, CoreError> {
+        Ok(self.1.get(event).cloned())
     }
 }
 
@@ -88,6 +92,8 @@ struct Script {
     calls: Mutex<Vec<(String, Map<String, Value>)>>,
     /// Per action, what its next runs answer; an empty queue answers `{ "ok": true }`.
     answers: Mutex<HashMap<String, VecDeque<Result<Value, String>>>>,
+    /// The events raised for a trigger's `runEvent` (LZT-3074).
+    raised: Mutex<Vec<(String, Map<String, Value>)>>,
 }
 
 impl Script {
@@ -118,6 +124,10 @@ impl Actions for Script {
             None => Ok(json!({ "ok": true })),
         }
     }
+    async fn raise(&self, _run: &Run, event: &str, data: Map<String, Value>) -> Result<(), CoreError> {
+        self.raised.lock().push((event.to_string(), data));
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -147,13 +157,17 @@ const T0: i64 = 1_800_000_000_000;
 const DAY: i64 = 86_400_000;
 
 fn world(automations: Vec<Value>) -> World {
+    world_with(automations, HashMap::new())
+}
+
+fn world_with(automations: Vec<Value>, rules: HashMap<String, TriggerRules>) -> World {
     let runs = Arc::new(MemRuns::default());
     let script = Arc::new(Script::default());
     let timers = Arc::new(MemTimers::default());
     let now = Arc::new(AtomicI64::new(T0));
     let n = now.clone();
     let engine = Arc::new(Engine {
-        automations: Arc::new(MemAutomations(automations)),
+        automations: Arc::new(MemAutomations(automations, rules)),
         runs: runs.clone(),
         actions: script.clone(),
         timers: timers.clone(),
@@ -913,4 +927,161 @@ async fn other_steps_never_follow_a_missed_link() {
     })]);
     w.event("E", json!({})).await;
     assert_eq!(w.script.called(), vec!["Ns.one", "Ns.two"]);
+}
+
+// ---------------------------------------------------------------- trigger settings (LZT-3074)
+
+/// LeadZump's "A lead from a WhatsApp ad starts a chat": a required Product that must be the
+/// deal's, one live per product, and a run event.
+fn ad_chat_rules() -> HashMap<String, TriggerRules> {
+    let product = super::super::catalog::TriggerParam {
+        name: "productId".into(),
+        label: "Product".into(),
+        required: true,
+        matches: Some("productId".into()),
+        options: Some(("LeadZumpV2".into(), "autoOptProducts".into())),
+    };
+    let rules = TriggerRules { params: vec![product], one_live_per: Some("productId".into()), one_live_message: None, run_event: Some("QUAL_RUN".into()) };
+    HashMap::from([("WA_AD_CHAT".to_string(), rules)])
+}
+
+fn qualify(product: Option<&str>, nodes: Value, transitions: Value) -> Value {
+    let mut trigger = json!({"key": "WA_AD_CHAT"});
+    if let Some(p) = product {
+        trigger["params"] = json!({"productId": p});
+    }
+    json!({
+        "name": format!("qualify{}", product.unwrap_or("None")), "title": "Ask the lead", "trigger": trigger,
+        "entry": {"subjectPath": "dealId"},
+        "exitWhen": [{"key": "TAKEN_OVER"}],
+        "start": "ask", "nodes": nodes, "transitions": transitions
+    })
+}
+
+fn ask_then_wait() -> (Value, Value) {
+    (
+        json!({"ask": {"type": "ACTION", "action": "Lz.ask"}, "hold": {"type": "WAIT", "untilEvent": {"key": "WA_REPLY"}, "timeout": "P1D"}}),
+        json!([{"from": "ask", "to": "hold"}]),
+    )
+}
+
+fn phases(w: &World) -> Vec<String> {
+    w.script.raised.lock().iter().map(|(e, d)| format!("{e}:{}:{}", d["phase"].as_str().unwrap(), d["status"].as_str().unwrap())).collect()
+}
+
+#[tokio::test]
+async fn a_trigger_setting_narrows_when_a_run_starts() {
+    let (nodes, links) = (json!({"ask": {"type": "ACTION", "action": "Lz.ask"}}), json!([]));
+    let w = world_with(vec![qualify(Some("p1"), nodes.clone(), links.clone()), qualify(None, nodes, links)], ad_chat_rules());
+    // Another product's deal, a deal with no product: nothing starts (the one without a product never does).
+    assert_eq!(w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p2"})).await.started, 0);
+    assert_eq!(w.event("WA_AD_CHAT", json!({"dealId": "d1"})).await.started, 0);
+    // The picked product's deal: only the automation that picked it.
+    assert_eq!(w.event("WA_AD_CHAT", json!({"dealId": "d2", "productId": "p1"})).await.started, 1);
+    assert_eq!(w.only_run().automation, "qualifyp1");
+    // A number and its text are the same value.
+    let w = world_with(vec![qualify(Some("7"), json!({"ask": {"type": "ACTION", "action": "Lz.ask"}}), json!([]))], ad_chat_rules());
+    assert_eq!(w.event("WA_AD_CHAT", json!({"dealId": "d3", "productId": 7})).await.started, 1);
+}
+
+#[tokio::test]
+async fn a_setting_that_is_not_required_narrows_only_when_picked() {
+    let mut rules = ad_chat_rules();
+    rules.get_mut("WA_AD_CHAT").unwrap().params[0].required = false;
+    let w = world_with(vec![qualify(None, json!({"ask": {"type": "ACTION", "action": "Lz.ask"}}), json!([]))], rules);
+    assert_eq!(w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p2"})).await.started, 1);
+}
+
+#[tokio::test]
+async fn without_the_block_a_trigger_runs_as_before() {
+    // The same document on a trigger whose block declares nothing: its params are not read, and no run event is raised.
+    let (nodes, links) = ask_then_wait();
+    let mut a = qualify(Some("p1"), nodes, links);
+    a["trigger"]["key"] = json!("DEAL_CREATED");
+    let w = world_with(vec![a], ad_chat_rules());
+    assert_eq!(w.event("DEAL_CREATED", json!({"dealId": "d1", "productId": "p2"})).await.started, 1);
+    w.event("TAKEN_OVER", json!({"dealId": "d1"})).await;
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Cancelled);
+    assert!(run.run_event.is_none() && !run.end_told);
+    assert!(w.script.raised.lock().is_empty());
+    // A start by another automation never asks the settings either (the step chose it).
+    let w = world_with(vec![], ad_chat_rules());
+    let run = w.engine.start("leadzumptwo", "FIN", false, &qualify(Some("p1"), json!({"e": {"type": "END"}}), json!([])), &json!({"productId": "p9"}), false).await.unwrap();
+    assert!(run.is_none(), "start() is an event's start: the setting holds");
+}
+
+#[tokio::test]
+async fn the_run_event_tells_the_start_and_once_the_end() {
+    // Done at once.
+    let w = world_with(vec![qualify(Some("p1"), json!({"ask": {"type": "ACTION", "action": "Lz.ask"}}), json!([]))], ad_chat_rules());
+    w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p1"})).await;
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING", "QUAL_RUN:ENDED:DONE"]);
+    let (_, end) = w.script.raised.lock()[1].clone();
+    let run = w.only_run();
+    assert_eq!(end["runId"], json!(run.id));
+    assert_eq!(end["subject"], json!("d1"));
+    assert_eq!(end["automation"], json!("qualifyp1"));
+    assert_eq!(end["title"], json!("Ask the lead"));
+    assert_eq!(end["trigger"]["productId"], json!("p1"));
+    assert_eq!(end["startedAt"], json!(T0));
+    assert_eq!(end["endedAt"], json!(T0));
+    assert!(run.end_told);
+
+    // Waiting, then stopped by a "Stop when" event: cancelled, with what stopped it.
+    let (nodes, links) = ask_then_wait();
+    let w = world_with(vec![qualify(Some("p1"), nodes, links)], ad_chat_rules());
+    w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p1"})).await;
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING"], "a waiting run has not ended");
+    w.event("TAKEN_OVER", json!({"dealId": "d1", "userName": "Asha"})).await;
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING", "QUAL_RUN:ENDED:CANCELLED"]);
+    let end = w.script.raised.lock()[1].1.clone();
+    assert_eq!(end["stoppedBy"], json!({"event": "TAKEN_OVER", "data": {"dealId": "d1", "userName": "Asha"}}));
+    // Nothing more once ended: a stop by hand finds it finished.
+    assert!(w.engine.cancel(&w.only_run().id, "Stopped by hand.").await.unwrap().is_none());
+    assert_eq!(w.script.raised.lock().len(), 2);
+
+    // Stopped by hand while waiting.
+    let (nodes, links) = ask_then_wait();
+    let w = world_with(vec![qualify(Some("p1"), nodes, links)], ad_chat_rules());
+    w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p1"})).await;
+    w.engine.cancel(&w.only_run().id, "Stopped by hand.").await.unwrap().unwrap();
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING", "QUAL_RUN:ENDED:CANCELLED"]);
+    assert_eq!(w.script.raised.lock()[1].1["error"], json!("Stopped by hand."));
+
+    // Timed out and done.
+    let (nodes, links) = ask_then_wait();
+    let w = world_with(vec![qualify(Some("p1"), nodes, links)], ad_chat_rules());
+    w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p1"})).await;
+    assert!(w.fire_next_timer().await);
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING", "QUAL_RUN:ENDED:DONE"]);
+
+    // A step that fails ends it as failed.
+    let w = world_with(vec![qualify(Some("p1"), json!({"ask": {"type": "ACTION", "action": "Lz.ask"}}), json!([]))], ad_chat_rules());
+    w.script.answer("Lz.ask", Err("refused: The lead has no WhatsApp."));
+    w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p1"})).await;
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING", "QUAL_RUN:ENDED:FAILED"]);
+}
+
+#[tokio::test]
+async fn the_end_is_told_only_by_the_delivery_whose_save_wins() {
+    let (nodes, links) = ask_then_wait();
+    let w = world_with(vec![qualify(Some("p1"), nodes, links)], ad_chat_rules());
+    w.event("WA_AD_CHAT", json!({"dealId": "d1", "productId": "p1"})).await;
+    // Another delivery moves the run on just before this one's stop is saved: this one raises nothing.
+    *w.runs.race_next_save.lock() = true;
+    let stale = w.only_run();
+    assert!(w.engine.cancel(&stale.id, "Stopped by hand.").await.unwrap().is_none());
+    assert_eq!(phases(&w), vec!["QUAL_RUN:STARTED:RUNNING"]);
+}
+
+#[tokio::test]
+async fn a_test_run_tells_nothing() {
+    let w = world_with(vec![], ad_chat_rules());
+    let flow = qualify(Some("p1"), json!({"ask": {"type": "ACTION", "action": "Lz.ask"}}), json!([]));
+    let run = w.engine.start_test("leadzumptwo", "FIN", false, &flow, &json!({"dealId": "d1", "productId": "p1"}), 142).await.unwrap().unwrap();
+    assert_eq!(run.status, RunStatus::Done);
+    assert!(w.script.raised.lock().is_empty(), "a test must not change the record's state");
+    // And a test on another product's deal does not start, as a real one would not.
+    assert!(w.engine.start_test("leadzumptwo", "FIN", false, &flow, &json!({"dealId": "d1", "productId": "p2"}), 142).await.unwrap().is_none());
 }
