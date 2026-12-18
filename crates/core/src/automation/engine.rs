@@ -38,6 +38,26 @@
 //! its answer and runs only that row's steps, up to the question's `next` step (a fence); the
 //! same row tapped again does nothing. The answer is kept as `answers.<stage id>` for later steps
 //! (LZT-3079), and each answer raises `reply.answered` so the app can keep it on its record.
+//!
+//! **The ad chat** (LZT-3076 to LZT-3081), each part switched on only by what a block or a step says:
+//!
+//! - **A reminder** (`remindAfter`, with the action `reply.remind`): when a question has had no
+//!   answer that long, counted from the later of the question and the person's last message, the
+//!   action runs once for that question and the question stays open.
+//! - **A finish time** (the trigger's `finishAfter`): when the open question has had no answer that
+//!   long, counted the same way, the run ends as done with the outcome [`OUTCOME_NO_ANSWER`].
+//! - **A question not delivered** (the output field `reply.failed`, or the status event
+//!   `reply.status` saying failed about one of the question's messages): the run ends at once as
+//!   failed with the outcome [`OUTCOME_SEND_FAILED`], and the action `reply.onFailed` runs.
+//! - **Stop events of the trigger** (`stopWhen`): every run of the trigger hears them, whatever its
+//!   own "Stop when" says, and ends with their outcome and words ("Taken over by {userName}").
+//! - **A reply that is not an answer** (its row says [`super::NONE_ROW`], or "other" with no such row):
+//!   the question stays open; the first time, the action `reply.notAnswer` runs (a nudge and the
+//!   question again, whose message ids `copies` then answer it too).
+//! - **A hold** (the trigger's `holds`, [`HoldRule`]): while a run of that trigger goes on for a
+//!   record, other automations that message the person wait as held runs, and start once it ends.
+//! - Actions are told how the walk came about (`cause`: start, event, wake, retry, release) and the
+//!   run's trigger, so an app can treat a message that follows the person's own message differently.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -46,10 +66,11 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use super::catalog::{TriggerRules, START_AUTOMATION, START_TARGET};
+use super::catalog::{HoldRule, TriggerRules, TriggerStop, START_AUTOMATION, START_TARGET};
 use super::expr::{holds, instant, lookup, render, render_map, text_of};
 use super::{
-    period_seconds, work_out_time, TimeParts, ACTION, ANY_ROW, ASK, BRANCH_MISSED, BRANCH_NEXT, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_SKIP, JOIN, SPLIT, WAIT,
+    period_seconds, work_out_time, TimeParts, ACTION, ANY_ROW, ASK, BRANCH_MISSED, BRANCH_NEXT, BRANCH_OTHERWISE, BRANCH_YES, CHECK, END, IF_PASSED_SKIP, JOIN, NONE_ROW,
+    OTHER_ROW, SPLIT, WAIT,
 };
 use crate::error::CoreError;
 
@@ -80,6 +101,21 @@ pub const SKIPPED_NOTE: &str = "skipped: the time had passed";
 pub const RESUME_TRIES: usize = 5;
 /// Steps one pick-up of a run may walk before it is stopped as a runaway.
 pub const STEP_BUDGET: usize = 200;
+
+/// A run's outcome when its questions had no answer within the trigger's `finishAfter` (LZT-3078).
+pub const OUTCOME_NO_ANSWER: &str = "NO_ANSWER";
+/// A run's outcome when a question was not delivered (LZT-3078).
+pub const OUTCOME_SEND_FAILED: &str = "SEND_FAILED";
+/// The run's words for [`OUTCOME_NO_ANSWER`].
+pub const NO_ANSWER_WORDS: &str = "No answer";
+/// The wake-up's `node` for a chat's finish time (LZT-3078); never a step's key.
+pub const FINISH_NODE: &str = "_finish";
+/// How long held automations wait when no run of the holding trigger started (LZT-3080).
+pub const HOLD_SAFETY_SECONDS: i64 = 600;
+/// What a held run shows when the block names nothing (LZT-3080).
+pub const HELD_WORDS: &str = "Waiting for another automation to finish";
+/// Why a held run did not start once it was let go (LZT-3080).
+pub const NOT_STARTED_WORDS: &str = "Not started: its \"Only when\" no longer held once the wait ended.";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
@@ -125,7 +161,7 @@ pub struct Wait {
 }
 
 /// An event a run is listening for: to go on after a wait (`node`), or to stop (no `node`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct Listen {
     pub event: String,
@@ -146,6 +182,12 @@ pub struct Listen {
     /// tap on it is heard while the run is open; it never keeps the run alive.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ask: bool,
+    /// A stop the trigger declares (LZT-3081): the outcome and words it ends the run with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop: Option<TriggerStop>,
+    /// An `ASK`'s watch on its question's delivery (LZT-3078): a failed status ends the run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub watch: bool,
 }
 
 impl Listen {
@@ -166,7 +208,9 @@ pub struct LogEntry {
     pub node: Option<String>,
     /// DONE, FAILED, WAITING, RETRY, TIMED_OUT, HAPPENED, STARTED, STOPPED, CANCELLED, SKIPPED
     /// (a wait whose time had passed, `branch` "missed" and [`SKIPPED_NOTE`] in `error`), ANSWERED
-    /// (a question's answer: `branch` the row, `answer` its text).
+    /// (a question's answer: `branch` the row, `answer` its text), REMINDED (a question's reminder
+    /// ran, LZT-3078), NOT_ANSWER (a reply that was not an answer, LZT-3077; `answer` what came),
+    /// HELD and RELEASED (a held run, LZT-3080; `error` what it waits for).
     pub status: String,
     pub at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -190,6 +234,65 @@ pub struct Asked {
     pub asked_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answer: Option<Answer>,
+    /// The reminder ran (LZT-3078): once per question.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reminded: bool,
+    /// Replies that were not an answer (LZT-3077); only the first sends the nudge.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub not_answers: u32,
+    /// The ids of the question asked again (LZT-3077): a tap on one answers it too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<String>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+impl Asked {
+    /// Whether `id` names this question or one of its copies.
+    fn is(&self, id: &str) -> bool {
+        self.question == id || self.copies.iter().any(|c| c == id)
+    }
+}
+
+/// A chat's finish time (LZT-3078): the trigger's `finishAfter` in seconds, and its wake-up.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Finish {
+    pub after: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<String>,
+}
+
+/// A hold on a record (LZT-3080), as `automation_hold` keeps it: decided once, on the first event
+/// about the record that carries the holding trigger's flag, or when the holding run starts.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Hold {
+    pub app_code: String,
+    pub client_code: String,
+    pub draft: bool,
+    pub subject: String,
+    /// The holding trigger.
+    pub holder: String,
+    /// Whether the others wait: a live automation on the holding trigger would start for the record.
+    pub held: bool,
+    pub decided_at: i64,
+    /// The holding run, once it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub released: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub released_at: Option<i64>,
+    /// The safety wake-up, when the hold was decided before a holding run started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timer: Option<String>,
+    #[serde(default)]
+    pub version: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -270,6 +373,34 @@ pub struct Run {
     /// Steps a later answer's row stops before: the question's `next` step, once per such row.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub fences: Vec<String>,
+    /// The trigger the run started on (LZT-3076: its actions are told it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_key: Option<String>,
+    /// How a finished run ended, beyond its status: [`OUTCOME_NO_ANSWER`], [`OUTCOME_SEND_FAILED`], or
+    /// a trigger stop's outcome (`TAKEN_OVER`, LZT-3081).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    /// Who a trigger stop names (LZT-3081).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// When the record's person last wrote, as the questions' replies tell it (LZT-3078).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heard_at: Option<i64>,
+    /// The chat's finish time (LZT-3078), when the trigger declares one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finish: Option<Finish>,
+    /// The run holds others on its record while it goes on (LZT-3080), and lets them go as it ends.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub releases: bool,
+    /// Set by the save that ends a holding run, so only one delivery lets the others go.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub let_go: bool,
+    /// Set while the run is held (LZT-3080): what it shows. It walks nothing until it is let go.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held: Option<String>,
+    /// How this pick-up of the run came about (LZT-3076): start, event, wake, retry or release.
+    #[serde(skip)]
+    pub cause: Option<String>,
 }
 
 impl Run {
@@ -402,6 +533,12 @@ pub trait Automations: Send + Sync {
     async fn trigger_rules(&self, _app: &str, _client: &str, _draft: bool, _event: &str) -> Result<Option<TriggerRules>, CoreError> {
         Ok(None)
     }
+
+    /// The triggers whose block `holds` others (LZT-3080), with their rules. Asked for every run
+    /// that would start, so it should be cheap; empty for an app that declares none.
+    async fn holders(&self, _app: &str, _client: &str, _draft: bool) -> Result<Vec<(String, TriggerRules)>, CoreError> {
+        Ok(vec![])
+    }
 }
 
 /// `automation_run`.
@@ -418,6 +555,24 @@ pub trait RunStore: Send + Sync {
     async fn inbox_put(&self, run_id: &str, node: &str, event: &str, data: &Value) -> Result<(), CoreError>;
     /// The events kept for a step, oldest first, and forgets them.
     async fn inbox_take(&self, run_id: &str, node: &str) -> Result<Vec<Value>, CoreError>;
+
+    /// The hold kept for a record (LZT-3080), `automation_hold`. A store without holds keeps none, so
+    /// every event decides again, the same way.
+    async fn hold_get(&self, _app: &str, _client: &str, _draft: bool, _subject: &str) -> Result<Option<Hold>, CoreError> {
+        Ok(None)
+    }
+    /// Keeps a new hold; false when one is kept for the record already.
+    async fn hold_insert(&self, _hold: &Hold) -> Result<bool, CoreError> {
+        Ok(true)
+    }
+    /// Saves a hold when the stored one is still at `expected`; false when it moved on.
+    async fn hold_save(&self, _hold: &Hold, _expected: i64) -> Result<bool, CoreError> {
+        Ok(true)
+    }
+    /// The held runs of a record, oldest first (LZT-3080).
+    async fn held(&self, _app: &str, _client: &str, _draft: bool, _subject: &str) -> Result<Vec<Run>, CoreError> {
+        Ok(vec![])
+    }
 }
 
 /// Runs one action: a built-in (`core:...`) or a server function (`namespace.name`), for the
@@ -484,15 +639,21 @@ impl Engine {
     pub async fn on_event(&self, app: &str, client: &str, draft: bool, event: &str, data: Option<&Map<String, Value>>) -> Result<Handled, CoreError> {
         let data = clean(data);
         let mut handled = Handled::default();
+        // The records whose holding run (LZT-3080) took this event: it was part of that chat.
+        let mut taken: Vec<String> = Vec::new();
         for run in self.runs.listening(app, client, draft, event).await? {
+            let holder = run.releases.then(|| run.subject.clone()).flatten();
             match self.heard(run, event, &data).await {
-                Ok(true) => handled.resumed += 1,
+                Ok(true) => {
+                    handled.resumed += 1;
+                    taken.extend(holder);
+                }
                 Ok(false) => {}
                 Err(e) => tracing::warn!("Automation run could not take event {event} in {app} for {client}: {}", e.text()),
             }
         }
         for automation in self.automations.triggered_by(app, client, draft, event).await? {
-            match self.start(app, client, draft, &automation, &data, false).await {
+            match self.start_as(app, client, draft, &automation, &data, false, None, true, &taken).await {
                 Ok(Some(_)) => handled.started += 1,
                 Ok(None) => {}
                 Err(e) => tracing::warn!("Automation could not start on event {event} in {app} for {client}: {}", e.text()),
@@ -504,13 +665,13 @@ impl Engine {
     /// Starts one run of `automation` on `trigger` data. `None` when its trigger filter does
     /// not hold, or it runs once per subject and has run for this one.
     pub async fn start(&self, app: &str, client: &str, draft: bool, automation: &Value, trigger: &Value, test: bool) -> Result<Option<Run>, CoreError> {
-        self.start_as(app, client, draft, automation, trigger, test, None, true).await
+        self.start_as(app, client, draft, automation, trigger, test, None, true, &[]).await
     }
 
     /// A test run started by `user`, on the draft surface.
     /// A test run on the live (`draft` false) or the draft data, waits cut short, kept to the tester.
     pub async fn start_test(&self, app: &str, client: &str, draft: bool, automation: &Value, trigger: &Value, user: u64) -> Result<Option<Run>, CoreError> {
-        self.start_as(app, client, draft, automation, trigger, true, Some(user), true).await
+        self.start_as(app, client, draft, automation, trigger, true, Some(user), true, &[]).await
     }
 
     /// The catalog's `subjectPath` of `event` when it is about the same kind of record as `run`,
@@ -584,7 +745,7 @@ impl Engine {
         };
         data.insert(STARTED_BY.into(), json!({ "automation": run.automation, "runId": run.id, "chain": chain }));
         let data = Value::Object(data);
-        let started = self.start_as(&run.app_code, &run.client_code, run.draft, &target, &data, run.test, run.test_user, false).await?;
+        let started = self.start_as(&run.app_code, &run.client_code, run.draft, &target, &data, run.test, run.test_user, false, &[]).await?;
         Ok(match started {
             Some(r) => json!({ "started": true, "runId": r.id }),
             None => json!({ "started": false, "reason": "ALREADY_RAN" }),
@@ -615,6 +776,7 @@ impl Engine {
         test: bool,
         test_user: Option<u64>,
         check_filter: bool,
+        taken: &[String],
     ) -> Result<Option<Run>, CoreError> {
         let name = automation.get("name").and_then(Value::as_str).unwrap_or_default().to_string();
         let filter = automation.get("trigger").and_then(|t| t.get("filter"));
@@ -648,10 +810,6 @@ impl Engine {
         let subject = subject_path.as_deref().and_then(|p| lookup(trigger, p)).map(text_of).filter(|s| !s.is_empty());
         let once = entry.and_then(|e| e.get("oncePerSubject")).and_then(Value::as_bool).unwrap_or(false);
         let now = self.now();
-        let mut flow = Map::new();
-        for f in ["start", "nodes", "transitions", "exitWhen"] {
-            flow.insert(f.into(), automation.get(f).cloned().unwrap_or(Value::Null));
-        }
         let subject_kind = match (trigger_key, &subject) {
             (Some(k), Some(_)) => self.automations.subject_kind(app, client, draft, k).await.unwrap_or_else(|e| {
                 tracing::warn!("Subject of trigger {k} in {app} for {client} could not be read: {}", e.text());
@@ -659,6 +817,21 @@ impl Engine {
             }),
             _ => None,
         };
+        // A hold on the record (LZT-3080): only a run an event starts, never a test, and never a run of
+        // the holding trigger itself.
+        let gate = match (check_filter && !test, trigger_key, subject.as_deref()) {
+            (true, Some(k), Some(s)) if rules.as_ref().map_or(true, |r| r.holds.is_none()) => self.gate(app, client, draft, automation, k, s, trigger, taken.iter().any(|t| t == s)).await?,
+            _ => Gate::Go,
+        };
+        if gate == Gate::Drop {
+            return Ok(None);
+        }
+        // The chat's finish time (LZT-3078): the automation's own, else the block's.
+        let finish = rules.as_ref().and_then(|r| r.finish_after.as_deref()).map(|default| {
+            let own = automation.get("trigger").and_then(|t| t.get("finishAfter")).map(text_of).filter(|t| !t.trim().is_empty());
+            own.unwrap_or_else(|| default.to_string())
+        });
+        let finish = finish.and_then(|p| period_seconds(&p)).map(|after| Finish { after: after as i64, ..Default::default() });
         let mut run = Run {
             id: new_id(),
             app_code: app.into(),
@@ -666,7 +839,7 @@ impl Engine {
             draft,
             automation: name.clone(),
             title: automation.get("title").and_then(Value::as_str).map(str::to_string),
-            flow: Value::Object(flow),
+            flow: flow_of(automation),
             once_key: (once && !test).then(|| subject.clone().map(|s| format!("{name}|{s}"))).flatten(),
             subject,
             subject_kind,
@@ -679,7 +852,11 @@ impl Engine {
             version: 0,
             created_at: now,
             updated_at: now,
-            run_event: rules.and_then(|r| r.run_event),
+            run_event: rules.as_ref().and_then(|r| r.run_event.clone()),
+            trigger_key: trigger_key.map(str::to_string),
+            finish,
+            releases: !test && rules.as_ref().is_some_and(|r| r.holds.is_some()),
+            cause: Some("start".into()),
             ..Default::default()
         };
         // What stops the run: each event, about this run's own record when it is about the same
@@ -689,11 +866,25 @@ impl Engine {
                 let Some(event) = x.get("key").and_then(Value::as_str).map(str::trim).filter(|k| !k.is_empty()) else { continue };
                 let any = x.get("anyRecord").and_then(Value::as_bool).unwrap_or(false);
                 let subject_path = self.record_path(&run, event, any).await;
-                run.listen.push(Listen { event: event.to_string(), node: None, filter: x.get("filter").cloned(), early: false, subject_path, ask: false });
+                run.listen.push(Listen { event: event.to_string(), node: None, filter: x.get("filter").cloned(), early: false, subject_path, ask: false, ..Default::default() });
             }
+        }
+        // And the trigger's own stops (LZT-3081), which no automation on it can leave out.
+        for stop in rules.as_ref().map(|r| r.stops.clone()).unwrap_or_default() {
+            let subject_path = match stop.subject_path.clone().filter(|_| run.subject.is_some()) {
+                Some(p) => Some(p),
+                None => self.record_path(&run, &stop.event, false).await,
+            };
+            run.listen.push(Listen { event: stop.event.clone(), node: None, subject_path, stop: Some(stop), ..Default::default() });
+        }
+        if let Gate::Hold(words) = gate {
+            return self.hold_run(run, words).await;
         }
         if !self.runs.insert(&run).await? {
             return Ok(None);
+        }
+        if run.releases {
+            self.holding(&run).await;
         }
         self.tell(&run, RUN_STARTED).await;
         self.walk(&mut run).await?;
@@ -707,6 +898,394 @@ impl Engine {
         if let Err(e) = self.actions.raise(run, event, run_event_data(run, phase, self.now())).await {
             tracing::warn!("Automation run {}: {event} ({phase}) could not be raised: {}", run.id, e.text());
         }
+    }
+
+    // ------------------------------------------------------------ holds (LZT-3080)
+
+    /// Whether an automation starts now on a record, waits as a held run, or does not start: a
+    /// trigger's `holds` ([`HoldRule`]) holds the record while its run goes on. The first event with
+    /// the hold's flag (or the holding run's start) decides the hold; after that it binds every event
+    /// about the record, with the flag or without. A failed read of the holding triggers only costs the hold: it is logged and
+    /// the automation starts as before.
+    #[allow(clippy::too_many_arguments)]
+    ///
+    /// `taken`: the record's holding run took this very event (a reply in its chat), so an automation
+    /// on a dropped trigger does not start for it either, though that reply may have ended the chat.
+    async fn gate(&self, app: &str, client: &str, draft: bool, automation: &Value, trigger_key: &str, subject: &str, trigger: &Value, taken: bool) -> Result<Gate, CoreError> {
+        let holders = match self.automations.holders(app, client, draft).await {
+            Ok(h) => h,
+            Err(e) => {
+                tracing::warn!("The holding triggers of {app} for {client} could not be read: {}", e.text());
+                return Ok(Gate::Go);
+            }
+        };
+        for (key, rules) in holders {
+            let Some(rule) = rules.holds.as_ref() else { continue };
+            if key == trigger_key || !messages(automation, &rule.messaging) {
+                continue;
+            }
+            let dropped = rule.drop.iter().any(|d| d == trigger_key);
+            if taken && dropped {
+                return Ok(Gate::Drop);
+            }
+            // Only an event with the hold's flag decides a hold; once the record is held, every event
+            // about it obeys the hold, flag or not (a reply raised without it must not start a reply
+            // automation in the middle of the chat).
+            let flagged = lookup(trigger, &rule.flag).is_some_and(truthy);
+            let hold = match self.runs.hold_get(app, client, draft, subject).await? {
+                Some(h) => h,
+                None if flagged => self.decide_hold(app, client, draft, &key, &rules, subject, trigger).await?,
+                None => continue,
+            };
+            if !hold.held || hold.released {
+                continue;
+            }
+            if dropped {
+                return Ok(Gate::Drop);
+            }
+            return Ok(Gate::Hold(rule.waiting.clone().unwrap_or_else(|| HELD_WORDS.to_string())));
+        }
+        Ok(Gate::Go)
+    }
+
+    /// Decides the hold of a record, once: held when a live automation on the holding trigger would
+    /// start for it (its settings match the event). A held record that no run has taken yet gets a
+    /// safety wake-up, so the others are let go even if that run never starts.
+    #[allow(clippy::too_many_arguments)]
+    async fn decide_hold(&self, app: &str, client: &str, draft: bool, key: &str, rules: &TriggerRules, subject: &str, trigger: &Value) -> Result<Hold, CoreError> {
+        let live = self.automations.triggered_by(app, client, draft, key).await?;
+        let held = live.iter().any(|a| params_hold(Some(rules), a, trigger));
+        let now = self.now();
+        let safety = rules.holds.as_ref().and_then(|h| h.safety.as_deref()).and_then(period_seconds).map(|s| s as i64).unwrap_or(HOLD_SAFETY_SECONDS);
+        let timer = held.then(|| format!("auto-hold-{key}-{subject}-{now}"));
+        let hold = Hold {
+            app_code: app.into(),
+            client_code: client.into(),
+            draft,
+            subject: subject.into(),
+            holder: key.into(),
+            held,
+            decided_at: now,
+            timer: timer.clone(),
+            ..Default::default()
+        };
+        if !self.runs.hold_insert(&hold).await? {
+            // Another event decided it first: that decision holds.
+            return Ok(self.runs.hold_get(app, client, draft, subject).await?.unwrap_or(hold));
+        }
+        if let Some(t) = timer {
+            let mut data = Map::new();
+            data.insert("hold".into(), json!(subject));
+            data.insert("timer".into(), json!(t));
+            let owner = Run { app_code: app.into(), client_code: client.into(), draft, automation: key.into(), ..Default::default() };
+            self.timers.set(&owner, &t, now + safety * 1000, data).await?;
+        }
+        Ok(hold)
+    }
+
+    /// A held run: kept as waiting, walking nothing, until the hold lets it go. The same automation
+    /// triggered again on the record replaces the data its held run waits with, so only the latest
+    /// starts. `None` when it ran once for the record already.
+    async fn hold_run(&self, mut run: Run, words: String) -> Result<Option<Run>, CoreError> {
+        let subject = run.subject.clone().unwrap_or_default();
+        let trigger = run.context.get("trigger").cloned().unwrap_or(Value::Null);
+        for _ in 0..RESUME_TRIES {
+            let now = self.now();
+            let held = self.runs.held(&run.app_code, &run.client_code, run.draft, &subject).await?;
+            match held.into_iter().find(|h| h.automation == run.automation) {
+                Some(mut h) => {
+                    if let Some(c) = h.context.as_object_mut() {
+                        c.insert("trigger".into(), trigger.clone());
+                    }
+                    h.log.push(LogEntry { status: "HELD".into(), at: now, error: Some(words.clone()), ..Default::default() });
+                    if self.save(&mut h).await? {
+                        return Ok(Some(h));
+                    }
+                }
+                None => {
+                    run.status = RunStatus::Waiting;
+                    run.held = Some(words.clone());
+                    run.ready.clear();
+                    run.log.push(LogEntry { status: "HELD".into(), at: now, error: Some(words), ..Default::default() });
+                    return Ok(self.runs.insert(&run).await?.then_some(run));
+                }
+            }
+        }
+        Err(CoreError::unknown(format!("The held run of {} kept moving on", run.automation)))
+    }
+
+    /// A run of a holding trigger started: the record's hold names it, so only its end lets the
+    /// others go (decided here when no event decided it first). A failure is logged.
+    async fn holding(&self, run: &Run) {
+        let Some(subject) = run.subject.clone() else { return };
+        let (app, client, draft) = (&run.app_code, &run.client_code, run.draft);
+        let r: Result<(), CoreError> = async {
+            for _ in 0..RESUME_TRIES {
+                match self.runs.hold_get(app, client, draft, &subject).await? {
+                    None => {
+                        let hold = Hold {
+                            app_code: app.clone(),
+                            client_code: client.clone(),
+                            draft,
+                            subject: subject.clone(),
+                            holder: run.trigger_key.clone().unwrap_or_default(),
+                            held: true,
+                            decided_at: run.created_at,
+                            run_id: Some(run.id.clone()),
+                            ..Default::default()
+                        };
+                        if self.runs.hold_insert(&hold).await? {
+                            return Ok(());
+                        }
+                    }
+                    Some(mut h) => {
+                        if !h.held || h.released || h.run_id.is_some() {
+                            return Ok(());
+                        }
+                        let expected = h.version;
+                        h.version += 1;
+                        h.run_id = Some(run.id.clone());
+                        if self.runs.hold_save(&h, expected).await? {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = r {
+            tracing::warn!("Automation run {}: the hold on {subject} could not name it: {}", run.id, e.text());
+        }
+    }
+
+    /// A holding run ended: its hold is released and the held runs of its record start. Boxed: the
+    /// held runs walk, and a walk saves, which may end another holding run.
+    fn let_go<'a>(&'a self, run: &'a Run) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let Some(subject) = run.subject.clone() else { return };
+            let r: Result<(), CoreError> = async {
+                let (app, client, draft) = (&run.app_code, &run.client_code, run.draft);
+                for _ in 0..RESUME_TRIES {
+                    let Some(mut h) = self.runs.hold_get(app, client, draft, &subject).await? else { break };
+                    // Another run of the record holds it (or it is let go already): not this one's to release.
+                    if h.released || h.run_id.as_deref().is_some_and(|r| r != run.id) {
+                        return Ok(());
+                    }
+                    let expected = h.version;
+                    h.version += 1;
+                    h.released = true;
+                    h.released_at = Some(self.now());
+                    h.run_id.get_or_insert_with(|| run.id.clone());
+                    if self.runs.hold_save(&h, expected).await? {
+                        break;
+                    }
+                }
+                self.release_held(app, client, draft, &subject, run.trigger_key.as_deref().unwrap_or_default()).await
+            }
+            .await;
+            if let Err(e) = r {
+                tracing::warn!("Automation run {}: the automations held on {subject} could not be let go: {}", run.id, e.text());
+            }
+        })
+    }
+
+    /// The safety wake-up of a hold no holding run took (LZT-3080): the held runs are let go.
+    async fn hold_timeout(&self, app: &str, client: &str, draft: bool, subject: &str, timer: Option<&str>) -> Result<bool, CoreError> {
+        for _ in 0..RESUME_TRIES {
+            let Some(mut h) = self.runs.hold_get(app, client, draft, subject).await? else { return Ok(false) };
+            if h.released || h.run_id.is_some() || h.timer.as_deref() != timer {
+                return Ok(false);
+            }
+            let expected = h.version;
+            h.version += 1;
+            h.released = true;
+            h.released_at = Some(self.now());
+            if self.runs.hold_save(&h, expected).await? {
+                let holder = h.holder.clone();
+                Box::pin(self.release_held(app, client, draft, subject, &holder)).await?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Starts the held runs of a record, oldest first: each with the record read fresh (the hold's
+    /// `fresh` function), as its automation is now, if it is still live and its "Only when" and
+    /// settings still hold; otherwise it ends quietly.
+    async fn release_held(&self, app: &str, client: &str, draft: bool, subject: &str, holder: &str) -> Result<(), CoreError> {
+        let held = self.runs.held(app, client, draft, subject).await?;
+        if held.is_empty() {
+            return Ok(());
+        }
+        let rule: Option<HoldRule> = self.automations.trigger_rules(app, client, draft, holder).await.ok().flatten().and_then(|r| r.holds);
+        let path = self.automations.subject_path(app, client, draft, holder).await.ok().flatten().filter(|p| !p.trim().is_empty());
+        for mut run in held {
+            if run.held.is_none() || run.status.finished() {
+                continue;
+            }
+            let mut trigger = run.context.get("trigger").cloned().unwrap_or_else(|| json!({}));
+            if let (Some((ns, name)), Some(path)) = (rule.as_ref().and_then(|r| r.fresh.clone()), path.as_deref()) {
+                let mut params = Map::new();
+                params.insert(path.to_string(), json!(subject));
+                match self.actions.run(&format!("{ns}.{name}"), "", params, &run).await {
+                    Ok(Value::Object(fresh)) if fresh.get("found").and_then(Value::as_bool) != Some(false) => {
+                        if let Some(t) = trigger.as_object_mut() {
+                            for (k, v) in fresh {
+                                if k != "found" && !v.is_null() {
+                                    t.insert(k, v);
+                                }
+                            }
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(e) => tracing::warn!("Held run {}: the record could not be read fresh: {}", run.id, e.text()),
+                }
+            }
+            let now = self.now();
+            let current = self.automations.named(app, client, draft, &run.automation).await?;
+            let live = current.filter(|a| !a.get("paused").and_then(Value::as_bool).unwrap_or(false));
+            let rules = match live.as_ref().and_then(|a| a.get("trigger")).and_then(|t| t.get("key")).and_then(Value::as_str) {
+                Some(k) => self.automations.trigger_rules(app, client, draft, k).await.ok().flatten(),
+                None => None,
+            };
+            let starts = live.as_ref().is_some_and(|a| {
+                holds(a.get("trigger").and_then(|t| t.get("filter")), &json!({ "trigger": trigger })) && params_hold(rules.as_ref(), a, &trigger)
+            });
+            run.held = None;
+            if let Some(c) = run.context.as_object_mut() {
+                c.insert("trigger".into(), trigger);
+            }
+            let Some(a) = live.filter(|_| starts) else {
+                self.stop(&mut run, RunStatus::Cancelled, Some(NOT_STARTED_WORDS.into()), now).await;
+                self.save(&mut run).await?;
+                continue;
+            };
+            run.flow = flow_of(&a);
+            run.title = a.get("title").and_then(Value::as_str).map(str::to_string).or(run.title);
+            run.ready = a.get("start").and_then(Value::as_str).map(|s| vec![s.to_string()]).unwrap_or_default();
+            run.status = RunStatus::Running;
+            run.cause = Some("release".into());
+            run.log.push(LogEntry { status: "RELEASED".into(), at: now, ..Default::default() });
+            if !self.save(&mut run).await? {
+                continue;
+            }
+            self.tell(&run, RUN_STARTED).await;
+            self.walk(&mut run).await?;
+        }
+        Ok(())
+    }
+
+    // ------------------------------------------------------------ questions (LZT-3077, LZT-3078)
+
+    /// Runs one of a question's own actions (`reply.remind`, `reply.notAnswer`, `reply.onFailed`):
+    /// the question's params as its step renders them, with the stage, the question's id, the step
+    /// and `reason`. `None` when the question names no such action.
+    async fn question_action(&self, run: &Run, node: &str, which: &str, reason: Option<&str>) -> Option<Result<Value, CoreError>> {
+        let n = run.node(node)?;
+        let action = n.get("reply").and_then(|r| r.get(which)).map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty())?;
+        let mut params = match n.get("params") {
+            Some(Value::Object(p)) => render_map(p, &run.scope(None)),
+            _ => Map::new(),
+        };
+        params.insert("stage".into(), n.get("stage").cloned().unwrap_or(Value::Null));
+        params.insert("question".into(), json!(run.asks.get(node).map(|a| a.question.clone())));
+        params.insert("step".into(), json!(node));
+        params.insert("stepTitle".into(), json!(step_title(n, node)));
+        if let Some(r) = reason {
+            params.insert("reason".into(), json!(r));
+        }
+        Some(self.actions.run(&action, node, params, run).await)
+    }
+
+    /// Ends the run as not delivered (LZT-3078): failed, outcome [`OUTCOME_SEND_FAILED`]. Once the end
+    /// is saved, the question's `reply.onFailed` runs (only the delivery whose save wins).
+    async fn not_delivered(&self, run: &mut Run, node: &str, reason: &str, now: i64) -> Result<bool, CoreError> {
+        let title = run.node(node).map(|n| step_title(n, node)).unwrap_or_else(|| node.to_string());
+        let why = if reason.trim().is_empty() { "the message was not delivered".to_string() } else { reason.trim().to_string() };
+        self.log(run, node, "FAILED", now, None, Some(why.clone()));
+        run.outcome = Some(OUTCOME_SEND_FAILED.into());
+        self.stop(run, RunStatus::Failed, Some(format!("\"{title}\" was not delivered: {why}")), now).await;
+        if !self.save(run).await? {
+            return Ok(false);
+        }
+        if let Some(Err(e)) = self.question_action(run, node, "onFailed", Some(&why)).await {
+            tracing::warn!("Automation run {}: what follows a question not delivered could not run: {}", run.id, e.text());
+        }
+        Ok(true)
+    }
+
+    /// The reminder's wake-up of an open question (LZT-3078). Due the question's `remindAfter` after
+    /// the later of the question and the person's last message; early, it is set again for then.
+    /// Due, the reminder runs once and the question stays open.
+    async fn remind(&self, mut run: Run, node: &str, now: i64) -> Result<bool, CoreError> {
+        let Some(asked) = run.asks.get(node).cloned() else { return Ok(false) };
+        let after = run.node(node).and_then(remind_after).unwrap_or(0);
+        let due = asked.asked_at.max(run.heard_at.unwrap_or(0)) + self.wait_ms(&run, after);
+        if asked.reminded || !run.waits.contains_key(node) {
+            return Ok(false);
+        }
+        if due > now {
+            run.waits.remove(node);
+            return self.park(&mut run, node, WaitKind::Event, due, 0).await;
+        }
+        // Claimed by the save, so no other delivery reminds twice.
+        run.waits.insert(node.to_string(), Wait { kind: WaitKind::Event, until: None, timer: None, attempt: 0 });
+        if let Some(a) = run.asks.get_mut(node) {
+            a.reminded = true;
+        }
+        if !self.save(&mut run).await? {
+            return Ok(false);
+        }
+        let error = match self.question_action(&run, node, "remind", None).await {
+            Some(Err(e)) => Some(e.text()),
+            _ => None,
+        };
+        self.log(&mut run, node, "REMINDED", self.now(), None, error);
+        self.save(&mut run).await?;
+        Ok(true)
+    }
+
+    /// The chat's finish wake-up (LZT-3078): due the trigger's `finishAfter` after the later of the
+    /// newest open question and the person's last message. With no open question it waits for the
+    /// next one; early, it is set again for then; due, the run ends as "No answer".
+    async fn finish_due(&self, mut run: Run, timer: &str, now: i64) -> Result<bool, CoreError> {
+        let Some(finish) = run.finish.clone().filter(|f| f.timer.as_deref() == Some(timer)) else { return Ok(false) };
+        let newest = run.asks.iter().filter(|(k, _)| run.waits.contains_key(*k) && run.node_type(k) == ASK).map(|(_, a)| a.asked_at).max();
+        let Some(newest) = newest else {
+            run.finish = Some(Finish { after: finish.after, ..Default::default() });
+            return self.save(&mut run).await;
+        };
+        let due = newest.max(run.heard_at.unwrap_or(0)) + self.wait_ms(&run, finish.after);
+        if due > now {
+            return self.arm_finish(&mut run, due).await;
+        }
+        run.outcome = Some(OUTCOME_NO_ANSWER.into());
+        self.stop(&mut run, RunStatus::Done, Some(NO_ANSWER_WORDS.into()), now).await;
+        self.save(&mut run).await
+    }
+
+    /// Sets the chat's finish wake-up for `at`: kept on the run and saved before the one-off exists,
+    /// the earlier one cancelled.
+    async fn arm_finish(&self, run: &mut Run, at: i64) -> Result<bool, CoreError> {
+        let Some(mut f) = run.finish.clone() else { return Ok(true) };
+        let old = f.timer.take();
+        let key = run.timer_key(FINISH_NODE, 0);
+        f.timer = Some(key.clone());
+        f.until = Some(at);
+        run.finish = Some(f);
+        if !self.save(run).await? {
+            return Ok(false);
+        }
+        if let Some(o) = old.filter(|o| *o != key) {
+            self.timers.cancel(run, &o).await?;
+        }
+        let mut data = Map::new();
+        data.insert("runId".into(), json!(run.id));
+        data.insert("node".into(), json!(FINISH_NODE));
+        data.insert("timer".into(), json!(key));
+        self.timers.set(run, &key, at, data).await?;
+        Ok(true)
     }
 
     /// Stops a run by hand. `None` when it had already finished, or another delivery moved it
@@ -726,6 +1305,10 @@ impl Engine {
     /// else (another client naming this run) is not this run's and is ignored.
     pub async fn wake(&self, app: &str, client: &str, draft: bool, data: Option<&Map<String, Value>>) -> Result<bool, CoreError> {
         let text = |k: &str| data.and_then(|d| d.get(k)).and_then(Value::as_str).map(str::to_string);
+        // A hold's safety wake-up (LZT-3080): the held runs of the record are let go.
+        if let Some(subject) = text("hold") {
+            return self.hold_timeout(app, client, draft, &subject, text("timer").as_deref()).await;
+        }
         let (Some(id), Some(node), Some(timer)) = (text("runId"), text("node"), text("timer")) else { return Ok(false) };
         for _ in 0..RESUME_TRIES {
             let Some(mut run) = self.runs.get(&id).await? else { return Ok(false) };
@@ -733,12 +1316,26 @@ impl Engine {
                 tracing::warn!("A wake-up for run {id} came from {app} / {client}, not the run's own; ignored.");
                 return Ok(false);
             }
-            let Some(wait) = run.waits.get(&node).cloned() else { return Ok(false) };
-            if run.status.finished() || wait.timer.as_deref() != Some(timer.as_str()) {
+            if run.status.finished() {
                 return Ok(false);
             }
             let now = self.now();
+            // The chat's finish time (LZT-3078).
+            if node == FINISH_NODE {
+                run.cause = Some("wake".into());
+                return self.finish_due(run, &timer, now).await;
+            }
+            let Some(wait) = run.waits.get(&node).cloned() else { return Ok(false) };
+            if wait.timer.as_deref() != Some(timer.as_str()) {
+                return Ok(false);
+            }
+            // An open question's reminder (LZT-3078): the question stays open.
+            if wait.kind == WaitKind::Event && run.node_type(&node) == ASK {
+                run.cause = Some("wake".into());
+                return self.remind(run, &node, now).await;
+            }
             run.waits.remove(&node);
+            run.cause = Some(if wait.kind == WaitKind::Retry { "retry" } else { "wake" }.into());
             match wait.kind {
                 WaitKind::Retry => {
                     // The action itself again, at the head of the queue.
@@ -790,7 +1387,7 @@ impl Engine {
         let early: Vec<String> = run
             .listen
             .iter()
-            .filter(|l| l.event == event && !l.ask)
+            .filter(|l| l.event == event && !l.ask && !l.watch)
             .filter_map(|l| l.node.clone())
             .filter(|n| !run.waits.contains_key(n))
             .collect();
@@ -809,24 +1406,70 @@ impl Engine {
             let now = self.now();
             let scope = run.scope(Some(data));
             let subject = run.subject.clone();
-            if run.listen.iter().any(|l| l.event == event && l.node.is_none() && l.same_record(subject.as_deref(), data) && holds(l.filter.as_ref(), &scope)) {
+            // A trigger's own stops come first (LZT-3081): they say how the run ended and who ended it.
+            let stop = run
+                .listen
+                .iter()
+                .filter(|l| l.event == event && l.node.is_none() && l.same_record(subject.as_deref(), data) && holds(l.filter.as_ref(), &scope))
+                .min_by_key(|l| l.stop.is_none())
+                .map(|l| l.stop.clone());
+            if let Some(stop) = stop {
                 run.stopped_by = Some(json!({ "event": event, "data": data }));
-                self.stop(&mut run, RunStatus::Cancelled, Some(format!("Stopped: {event} happened.")), now).await;
+                let mut why = format!("Stopped: {event} happened.");
+                if let Some(st) = stop {
+                    run.outcome = st.outcome.clone();
+                    run.by = st.by.as_deref().and_then(|p| lookup(data, p)).map(text_of).filter(|t| !t.trim().is_empty());
+                    if let Some(w) = st.words.as_deref() {
+                        why = fill_words(w, data);
+                    }
+                }
+                self.stop(&mut run, RunStatus::Cancelled, Some(why), now).await;
                 if self.save(&mut run).await? {
                     return Ok(true);
                 }
                 continue;
             }
-            // An answer to one of the run's questions (LZT-3075).
-            if let Some(reply) = ask_reply(&run, event, data) {
-                let Some(told) = self.answer(&mut run, &reply, now) else { return Ok(false) };
-                run.status = RunStatus::Running;
-                if !self.save(&mut run).await? {
-                    continue;
+            run.cause = Some("event".into());
+            // A question that was not delivered ends the chat (LZT-3078).
+            if let Some((node, reason)) = delivery_failed(&run, event, data) {
+                if self.not_delivered(&mut run, &node, &reason, now).await? {
+                    return Ok(true);
                 }
-                self.tell_answer(&run, &reply.node, told).await;
-                self.walk(&mut run).await?;
-                return Ok(true);
+                continue;
+            }
+            // The person wrote (LZT-3078): a reminder and the finish time count from the newest message.
+            let wrote = reply_time(&run, event, data, now);
+            let moved = wrote.is_some_and(|t| run.heard_at.map_or(true, |h| t > h));
+            if moved {
+                run.heard_at = wrote;
+            }
+            match ask_reply(&run, event, data) {
+                // An answer to one of the run's questions (LZT-3075).
+                Some(Heard::Answer(reply)) => {
+                    let reminder = run.waits.get(&reply.node).and_then(|w| w.timer.clone());
+                    let Some(told) = self.answer(&mut run, &reply, now) else {
+                        if moved {
+                            self.save(&mut run).await?;
+                        }
+                        return Ok(false);
+                    };
+                    run.status = RunStatus::Running;
+                    if !self.save(&mut run).await? {
+                        continue;
+                    }
+                    if let Some(t) = reminder.filter(|_| !run.waits.contains_key(&reply.node)) {
+                        self.timers.cancel(&run, &t).await?;
+                    }
+                    self.tell_answer(&run, &reply.node, told).await;
+                    self.walk(&mut run).await?;
+                    return Ok(true);
+                }
+                // A reply that is not an answer (LZT-3077): the question stays open.
+                Some(Heard::NotAnswer(node)) => match self.not_an_answer(&mut run, &node, data, now).await? {
+                    true => return Ok(true),
+                    false => continue,
+                },
+                None => {}
             }
             let parked: Option<String> = run
                 .listen
@@ -834,7 +1477,12 @@ impl Engine {
                 .filter(|l| l.event == event)
                 .filter_map(|l| l.node.clone())
                 .find(|n| run.waits.contains_key(n) && self.matches(&run, n, data));
-            let Some(node) = parked else { return Ok(!early.is_empty()) };
+            let Some(node) = parked else {
+                if moved {
+                    self.save(&mut run).await?;
+                }
+                return Ok(!early.is_empty());
+            };
             self.happened(&mut run, &node, data, now).await?;
             run.status = RunStatus::Running;
             // The resume is claimed by saving it; a delivery that lost the race looks again.
@@ -854,7 +1502,7 @@ impl Engine {
         let scope = run.scope(Some(data));
         run.listen
             .iter()
-            .any(|l| l.node.as_deref() == Some(node) && !l.early && !l.ask && l.same_record(run.subject.as_deref(), data) && holds(l.filter.as_ref(), &scope))
+            .any(|l| l.node.as_deref() == Some(node) && !l.early && !l.ask && !l.watch && l.same_record(run.subject.as_deref(), data) && holds(l.filter.as_ref(), &scope))
     }
 
     /// The action of an `ASK` ran (LZT-3075): its output names the question, and the step parks
@@ -885,13 +1533,75 @@ impl Engine {
             return Ok(false);
         };
         let message_id = output.get("messageId").map(text_of).filter(|t| !t.trim().is_empty());
+        // Refused at once (LZT-3078): the chat ends as not delivered.
+        let refused = field("failed").and_then(|f| lookup(&output, &f).cloned()).is_some_and(|v| truthy(&v));
+        let why = ["failureReason", "reason", "message", "error"].iter().find_map(|k| output.get(*k).map(text_of).filter(|t| !t.trim().is_empty())).unwrap_or_default();
         run.set_output(node, output);
+        run.asks.insert(node.to_string(), Asked { question, message_id, asked_at: now, ..Default::default() });
+        if refused {
+            self.not_delivered(run, node, &why, now).await?;
+            return Ok(false);
+        }
         let subject_path = self.record_path(run, &event, false).await;
         run.listen.retain(|l| l.node.as_deref() != Some(node));
-        run.listen.push(Listen { event, node: Some(node.to_string()), filter: None, early: false, subject_path, ask: true });
-        run.asks.insert(node.to_string(), Asked { question, message_id, asked_at: now, answer: None });
-        run.waits.insert(node.to_string(), Wait { kind: WaitKind::Event, until: None, timer: None, attempt: 0 });
+        run.listen.push(Listen { event, node: Some(node.to_string()), filter: None, early: false, subject_path, ask: true, ..Default::default() });
+        // Its delivery is watched (LZT-3078): a failed status of its message ends the chat.
+        if let Some(status) = reply.get("status").and_then(|st| st.get("event")).map(text_of).map(|e| e.trim().to_string()).filter(|e| !e.is_empty()) {
+            let subject_path = self.record_path(run, &status, false).await;
+            run.listen.push(Listen { event: status, node: Some(node.to_string()), subject_path, watch: true, ..Default::default() });
+        }
         self.log(run, node, "WAITING", now, None, None);
+        // The reminder, and the chat's finish time (LZT-3078), each saved before its wake-up exists.
+        match remind_after(n) {
+            Some(after) => {
+                let at = now + self.wait_ms(run, after);
+                if !self.park(run, node, WaitKind::Event, at, 0).await? {
+                    return Ok(false);
+                }
+            }
+            None => {
+                run.waits.insert(node.to_string(), Wait { kind: WaitKind::Event, until: None, timer: None, attempt: 0 });
+            }
+        }
+        if let Some(after) = run.finish.as_ref().map(|f| f.after) {
+            let at = now + self.wait_ms(run, after);
+            if !self.arm_finish(run, at).await? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// A reply to an open question that is not an answer (LZT-3077): counted, and the first time the
+    /// question's `reply.notAnswer` runs (a nudge, and the question again: the id its output gives at
+    /// `reply.asked` answers the question too). False when another delivery moved the run on.
+    async fn not_an_answer(&self, run: &mut Run, node: &str, data: &Value, now: i64) -> Result<bool, CoreError> {
+        let reply = run.node(node).and_then(|n| n.get("reply")).and_then(Value::as_object).cloned().unwrap_or_default();
+        let what = reply_field(&reply, data, "text").map(|v| text_of(&v)).or_else(|| data.get("type").map(text_of)).unwrap_or_default();
+        let first = run.asks.get(node).is_some_and(|a| a.not_answers == 0);
+        if let Some(a) = run.asks.get_mut(node) {
+            a.not_answers += 1;
+        }
+        run.log.push(LogEntry { node: Some(node.to_string()), status: "NOT_ANSWER".into(), at: now, answer: Some(what), ..Default::default() });
+        if !self.save(run).await? {
+            return Ok(false);
+        }
+        if first {
+            match self.question_action(run, node, "notAnswer", None).await {
+                Some(Ok(out)) => {
+                    let copy = reply.get("asked").map(text_of).and_then(|f| lookup(&out, f.trim()).map(text_of)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                    if let (Some(c), Some(a)) = (copy, run.asks.get_mut(node)) {
+                        a.copies.push(c);
+                        self.save(run).await?;
+                    }
+                }
+                Some(Err(e)) => {
+                    self.log(run, node, "NOT_ANSWER", self.now(), None, Some(e.text()));
+                    self.save(run).await?;
+                }
+                None => {}
+            }
+        }
         Ok(true)
     }
 
@@ -955,6 +1665,7 @@ impl Engine {
         d.insert("at".into(), json!(now));
         d.insert("changed".into(), json!(changed));
         d.insert("trigger".into(), run.context.get("trigger").cloned().unwrap_or(Value::Null));
+        d.insert("params".into(), run.flow.get("params").cloned().unwrap_or(Value::Null));
         Some(d)
     }
 
@@ -997,25 +1708,38 @@ impl Engine {
         if ending {
             run.end_told = true;
         }
+        // A holding run's end lets the held ones go (LZT-3080), once, like the end event.
+        let letting_go = run.status.finished() && run.releases && !run.let_go;
+        if letting_go {
+            run.let_go = true;
+        }
         let saved = self.runs.save(run, expected).await?;
         if !saved {
             if ending {
                 run.end_told = false;
             }
+            if letting_go {
+                run.let_go = false;
+            }
             tracing::info!("Automation run {} was moved on by another delivery; this one stops", run.id);
-        } else if ending {
-            self.tell(run, RUN_ENDED).await;
+        } else {
+            if ending {
+                self.tell(run, RUN_ENDED).await;
+            }
+            if letting_go {
+                let ended = run.clone();
+                self.let_go(&ended).await;
+            }
         }
         Ok(saved)
     }
 
     /// Ends the run: every wake-up cancelled, nothing left to walk or listen for.
     async fn stop(&self, run: &mut Run, status: RunStatus, error: Option<String>, now: i64) {
-        for wait in std::mem::take(&mut run.waits).into_values() {
-            if let Some(t) = &wait.timer {
-                if let Err(e) = self.timers.cancel(run, t).await {
-                    tracing::warn!("Automation run {}: a wake-up could not be cancelled: {}", run.id, e.text());
-                }
+        let finish = run.finish.as_mut().and_then(|f| f.timer.take());
+        for t in std::mem::take(&mut run.waits).into_values().filter_map(|w| w.timer).chain(finish) {
+            if let Err(e) = self.timers.cancel(run, &t).await {
+                tracing::warn!("Automation run {}: a wake-up could not be cancelled: {}", run.id, e.text());
             }
         }
         run.ready.clear();
@@ -1084,7 +1808,7 @@ impl Engine {
                     // runs: the action may cause the event, and it may come back at once.
                     for (wait, event) in run.event_waits_after(&node) {
                         if !run.listen.iter().any(|l| l.node.as_deref() == Some(wait.as_str())) {
-                            run.listen.push(Listen { event, node: Some(wait), filter: None, early: true, subject_path: None, ask: false });
+                            run.listen.push(Listen { event, node: Some(wait), filter: None, early: true, subject_path: None, ask: false, ..Default::default() });
                         }
                     }
                     // The claim: no other delivery can run this step from the same version.
@@ -1144,6 +1868,11 @@ impl Engine {
         let now = self.now();
         if run.waits.is_empty() {
             if !run.status.finished() {
+                if let Some(t) = run.finish.as_mut().and_then(|f| f.timer.take()) {
+                    if let Err(e) = self.timers.cancel(run, &t).await {
+                        tracing::warn!("Automation run {}: its finish wake-up could not be cancelled: {}", run.id, e.text());
+                    }
+                }
                 run.status = RunStatus::Done;
                 run.finished_at = Some(now);
                 run.listen.clear();
@@ -1244,7 +1973,7 @@ impl Engine {
             let any = e.get("anyRecord").and_then(Value::as_bool).unwrap_or(false);
             let subject_path = self.record_path(run, event, any).await;
             run.listen.retain(|l| l.node.as_deref() != Some(node));
-            run.listen.push(Listen { event: event.to_string(), node: Some(node.to_string()), filter, early: false, subject_path, ask: false });
+            run.listen.push(Listen { event: event.to_string(), node: Some(node.to_string()), filter, early: false, subject_path, ask: false, ..Default::default() });
             let limit = n.get("timeout").and_then(Value::as_str).and_then(period_seconds).map(|s| now + self.wait_ms(run, s as i64));
             self.log(run, node, "WAITING", now, limit, None);
             let parked = match limit {
@@ -1310,6 +2039,114 @@ impl Engine {
     }
 }
 
+/// Whether an automation starts now, waits as a held run (with what it shows), or does not start
+/// (LZT-3080).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Gate {
+    Go,
+    Hold(String),
+    Drop,
+}
+
+/// True, "true", or a number other than zero.
+fn truthy(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::String(s) => s.trim().eq_ignore_ascii_case("true"),
+        Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0),
+        _ => false,
+    }
+}
+
+/// Whether an automation has a step whose action is one of `actions` (LZT-3080: one that messages
+/// the record's person).
+fn messages(automation: &Value, actions: &[String]) -> bool {
+    let Some(Value::Object(nodes)) = automation.get("nodes") else { return false };
+    nodes.values().any(|n| {
+        matches!(n.get("type").and_then(Value::as_str), Some(ACTION) | Some(ASK))
+            && n.get("action").and_then(Value::as_str).is_some_and(|a| actions.iter().any(|m| m == a.trim()))
+    })
+}
+
+/// The parts of an automation a run keeps: start, nodes, transitions, exitWhen, and the trigger's
+/// picked settings as `params` (LZT-3082: its answers and run events carry them).
+fn flow_of(automation: &Value) -> Value {
+    let mut flow = Map::new();
+    for f in ["start", "nodes", "transitions", "exitWhen"] {
+        flow.insert(f.into(), automation.get(f).cloned().unwrap_or(Value::Null));
+    }
+    flow.insert("params".into(), automation.get("trigger").and_then(|t| t.get("params")).cloned().unwrap_or(Value::Null));
+    Value::Object(flow)
+}
+
+/// `words` with each `{field}` the event's value there ("Taken over by {userName}"); a field the
+/// event lacks is left out, and the words read on without it.
+fn fill_words(words: &str, data: &Value) -> String {
+    let mut out = String::new();
+    let mut rest = words;
+    while let Some(open) = rest.find('{') {
+        let Some(close) = rest[open..].find('}') else { break };
+        out.push_str(&rest[..open]);
+        let field = rest[open + 1..open + close].trim();
+        if let Some(v) = lookup(data, field).filter(|v| !v.is_null()) {
+            out.push_str(&text_of(v));
+        }
+        rest = &rest[open + close + 1..];
+    }
+    out.push_str(rest);
+    out.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// A question's `remindAfter` in seconds (its own, else its `reply`'s), when its `reply` names the
+/// reminder's action (LZT-3078).
+fn remind_after(n: &Map<String, Value>) -> Option<i64> {
+    let reply = n.get("reply")?;
+    let filled = |v: Option<&Value>| v.map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    filled(reply.get("remind"))?;
+    let period = filled(n.get("remindAfter")).or_else(|| filled(reply.get("remindAfter")))?;
+    period_seconds(&period).map(|s| s as i64)
+}
+
+/// A failed status of one of the run's questions (LZT-3078): the question's step and why. The
+/// question's `reply.status` says which event tells it (`event`), where the event names the message
+/// (`message`, compared with the question's id and its copies, or `messageId` with the message's
+/// own), and which values of `field` are a failure (`failed`, one value or a list).
+fn delivery_failed(run: &Run, event: &str, data: &Value) -> Option<(String, String)> {
+    let subject = run.subject.as_deref();
+    for l in run.listen.iter().filter(|l| l.watch && l.event == event && l.same_record(subject, data)) {
+        let Some(node) = l.node.as_deref() else { continue };
+        let (Some(n), Some(asked)) = (run.node(node), run.asks.get(node)) else { continue };
+        let Some(st) = n.get("reply").and_then(|r| r.get("status")) else { continue };
+        let field = |k: &str| st.get(k).map(text_of).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let named = |path: Option<String>| path.and_then(|p| lookup(data, &p).map(text_of)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let ours = named(field("message")).is_some_and(|m| asked.is(&m))
+            || named(Some("messageId".into())).is_some_and(|m| asked.message_id.as_deref() == Some(m.as_str()));
+        if !ours {
+            continue;
+        }
+        let status = named(field("field").or(Some("status".into()))).unwrap_or_default().to_lowercase();
+        let failed: Vec<String> = match st.get("failed") {
+            Some(Value::Array(a)) => a.iter().map(|v| text_of(v).trim().to_lowercase()).collect(),
+            Some(v) => vec![text_of(v).trim().to_lowercase()],
+            None => vec!["failed".into()],
+        };
+        if !status.is_empty() && failed.contains(&status) {
+            let why = ["failureReason", "reason", "error"].iter().find_map(|k| named(Some(k.to_string()))).unwrap_or_default();
+            return Some((node.to_string(), why));
+        }
+    }
+    None
+}
+
+/// When the record's person wrote, for a reply one of the run's questions hears (LZT-3078): the
+/// reply's own time (`reply.at`), else now. `None` for an event no question listens to.
+fn reply_time(run: &Run, event: &str, data: &Value, now: i64) -> Option<i64> {
+    let subject = run.subject.as_deref();
+    let l = run.listen.iter().find(|l| l.ask && l.event == event && l.same_record(subject, data))?;
+    let reply = run.node(l.node.as_deref()?)?.get("reply").and_then(Value::as_object).cloned().unwrap_or_default();
+    Some(reply_field(&reply, data, "at").and_then(|v| instant(&v)).unwrap_or(now).min(now))
+}
+
 /// Whether the event's data holds every setting of the trigger that narrows it (LZT-3074): a
 /// setting with `match` that the automation picked must be the event's value there, and one that
 /// is `required` but not picked starts nothing. Without rules, always.
@@ -1352,8 +2189,8 @@ fn reply_field(reply: &Map<String, Value>, data: &Value, key: &str) -> Option<Va
     lookup(data, &path).filter(|v| !v.is_null() && !text_of(v).trim().is_empty()).cloned()
 }
 
-/// The rows of an `ASK`: `(id, index, text, any)`.
-fn ask_rows(n: &Map<String, Value>) -> Vec<(String, Option<String>, String, bool)> {
+/// The rows of an `ASK`: `(id, index, text, any, other)`.
+fn ask_rows(n: &Map<String, Value>) -> Vec<(String, Option<String>, String, bool, bool)> {
     let Some(Value::Array(rows)) = n.get("rows") else { return vec![] };
     rows.iter()
         .filter_map(|r| {
@@ -1361,7 +2198,8 @@ fn ask_rows(n: &Map<String, Value>) -> Vec<(String, Option<String>, String, bool
             let index = r.get("index").filter(|v| !v.is_null()).map(text_of);
             let text = r.get("text").map(text_of).unwrap_or_default();
             let any = r.get("any").and_then(Value::as_bool).unwrap_or(false) || id == ANY_ROW;
-            Some((id, index, text, any))
+            let other = r.get("other").and_then(Value::as_bool).unwrap_or(false) || id == OTHER_ROW;
+            Some((id, index, text, any, other))
         })
         .collect()
 }
@@ -1371,15 +2209,25 @@ fn same_words(a: &str, b: &str) -> bool {
     !a.is_empty() && a.to_lowercase() == b.trim().to_lowercase()
 }
 
-/// Which question of the run `data` answers, and by which row (LZT-3075):
+/// What a reply means for a run's questions.
+#[derive(Debug, Clone, PartialEq)]
+enum Heard {
+    Answer(Reply),
+    /// Not an answer to the open question (LZT-3077): it stays open.
+    NotAnswer(String),
+}
+
+/// Which question of the run `data` answers, and by which row (LZT-3075, LZT-3077):
 ///
-/// - a **tap** names its question (`reply.question`): that question, open or answered; the row by
-///   the button's index (`reply.row`), else by its words (`reply.label`);
-/// - **typed text** answers only the open question (the newest, if several are open), and only
-///   when it came (`reply.at`) after the question was asked: the message that started the chat is
-///   never an answer. Its row is "Any answer", else the row whose words it is; otherwise it is left
-///   alone (typed replies to buttons are LZT-3077).
-fn ask_reply(run: &Run, event: &str, data: &Value) -> Option<Reply> {
+/// - a **tap** names its question (`reply.question`, the question or a copy of it): that question,
+///   open or answered; the row by the button's index (`reply.row`), else by its words (`reply.label`);
+/// - **typed text** (or a voice note, a picture) goes only to the open question (the newest, if several
+///   are open), and only when it came (`reply.at`) after the question was asked: the message that
+///   started the chat is never an answer. When the reply names its row (`reply.row`, as the app read
+///   it): a button's index is that button, "other" the "Other answer" row with the text as typed,
+///   "any" the typed question's row, and "none" not an answer. Otherwise its row is "Any answer",
+///   else the row whose words it is, else it is left alone.
+fn ask_reply(run: &Run, event: &str, data: &Value) -> Option<Heard> {
     let subject = run.subject.as_deref();
     let asks: Vec<(&str, Map<String, Value>, &Asked)> = run
         .listen
@@ -1397,7 +2245,7 @@ fn ask_reply(run: &Run, event: &str, data: &Value) -> Option<Reply> {
         let reply = reply_of(n);
         let Some(q) = reply_field(&reply, data, "question") else { continue };
         tapped = true;
-        if text_of(&q).trim() != asked.question {
+        if !asked.is(text_of(&q).trim()) {
             continue;
         }
         let index = reply_field(&reply, data, "row");
@@ -1406,8 +2254,8 @@ fn ask_reply(run: &Run, event: &str, data: &Value) -> Option<Reply> {
         let row = index
             .as_ref()
             .and_then(|i| rows.iter().find(|r| r.1.as_deref() == Some(text_of(i).trim())))
-            .or_else(|| rows.iter().find(|r| !r.3 && same_words(&label, &r.2)))?;
-        return Some(Reply { node: node.to_string(), row: row.0.clone(), text: row.2.clone(), index, typed: false });
+            .or_else(|| rows.iter().find(|r| !r.3 && !r.4 && same_words(&label, &r.2)))?;
+        return Some(Heard::Answer(Reply { node: node.to_string(), row: row.0.clone(), text: row.2.clone(), index, typed: false }));
     }
     if tapped {
         return None;
@@ -1418,10 +2266,39 @@ fn ask_reply(run: &Run, event: &str, data: &Value) -> Option<Reply> {
     if at < run.asks.get(*node)?.asked_at {
         return None;
     }
-    let text = reply_field(&reply, data, "text").map(|v| text_of(&v).trim().to_string())?;
+    let text = reply_field(&reply, data, "text").map(|v| text_of(&v).trim().to_string()).filter(|t| !t.is_empty());
     let rows = ask_rows(n);
-    let row = rows.iter().find(|r| r.3).or_else(|| rows.iter().find(|r| same_words(&text, &r.2)))?;
-    Some(Reply { node: node.to_string(), row: row.0.clone(), text: if row.3 { text } else { row.2.clone() }, index: None, typed: true })
+    let not = || Some(Heard::NotAnswer(node.to_string()));
+    let typed = |row: &(String, Option<String>, String, bool, bool), text: String, index: Option<Value>| {
+        Some(Heard::Answer(Reply { node: node.to_string(), row: row.0.clone(), text, index, typed: true }))
+    };
+    // The row the app read the reply as (LZT-3077).
+    if let Some(hint) = reply_field(&reply, data, "row") {
+        let h = text_of(&hint).trim().to_lowercase();
+        match h.as_str() {
+            NONE_ROW => return not(),
+            OTHER_ROW => {
+                return match (rows.iter().find(|r| r.4), text) {
+                    (Some(r), Some(t)) => typed(r, t, None),
+                    _ => not(),
+                }
+            }
+            ANY_ROW => {
+                return match (rows.iter().find(|r| r.3), text) {
+                    (Some(r), Some(t)) => typed(r, t, None),
+                    _ => not(),
+                }
+            }
+            i => {
+                if let Some(r) = rows.iter().find(|r| r.1.as_deref() == Some(i)) {
+                    return typed(r, r.2.clone(), Some(hint.clone()));
+                }
+            }
+        }
+    }
+    let text = text?;
+    let row = rows.iter().find(|r| r.3).or_else(|| rows.iter().find(|r| !r.4 && same_words(&text, &r.2)))?;
+    typed(row, if row.3 { text } else { row.2.clone() }, None)
 }
 
 /// `answers.<stage>` in the run's context: what later steps read (LZT-3079).
@@ -1453,6 +2330,9 @@ fn run_event_data(run: &Run, phase: &str, now: i64) -> Map<String, Value> {
     d.insert("at".into(), json!(now));
     d.insert("error".into(), json!(run.error));
     d.insert("stoppedBy".into(), run.stopped_by.clone().unwrap_or(Value::Null));
+    d.insert("outcome".into(), json!(run.outcome));
+    d.insert("by".into(), json!(run.by));
+    d.insert("params".into(), run.flow.get("params").cloned().unwrap_or(Value::Null));
     d.insert("trigger".into(), run.context.get("trigger").cloned().unwrap_or(Value::Null));
     d
 }
