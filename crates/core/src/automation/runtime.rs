@@ -322,6 +322,12 @@ impl Automations for StoreAutomations {
         let template = a.get("isTemplate").and_then(Value::as_bool).unwrap_or(false);
         Ok((own && !template).then_some(a))
     }
+
+    /// The EventDefinition's block, as [`super::catalog::trigger_rules`] reads it (LZT-3074).
+    async fn trigger_rules(&self, app: &str, client: &str, draft: bool, event: &str) -> Result<Option<super::catalog::TriggerRules>, CoreError> {
+        let Some(r) = self.store.read(&EventDefinitionDoc, event, app, client, client, draft).await? else { return Ok(None) };
+        Ok(super::catalog::trigger_rules(&r.entity))
+    }
 }
 
 // ---------------------------------------------------------------- wake-ups
@@ -654,6 +660,24 @@ impl Actions for CoreActions {
             a if a.starts_with(super::catalog::BUILT_IN_PREFIX) => Err(refused(&format!("\"{a}\" is not an action the engine has."))),
             a => self.function(a, node, params, run).await,
         }
+    }
+
+    /// A trigger's `runEvent` (LZT-3074), as "Raise an event" raises one: for the run's app,
+    /// client and surface, as whoever the engine runs as.
+    async fn raise(&self, run: &Run, event: &str, data: Map<String, Value>) -> Result<(), CoreError> {
+        if event == WAKE_EVENT {
+            return Err(refused("That event cannot be raised."));
+        }
+        let qob = connections::mq::EventMessage {
+            event_name: Some(event.to_string()),
+            app_code: Some(run.app_code.clone()),
+            client_code: Some(run.client_code.clone()),
+            draft: run.draft,
+            data: Some(data),
+            ..Default::default()
+        };
+        self.state.inner().integrations.mq.create_event(&crate::integrations::caller(), qob).await?;
+        Ok(())
     }
 }
 

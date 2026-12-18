@@ -13,10 +13,20 @@
 //!
 //! ```text
 //! title, sentence, description, category
-//! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ]
+//! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ],
+//!               params [ { name, label, type, required, options, match } ], oneLivePer, oneLiveMessage, runEvent
 //! action only:  params [ { name, label, type, required, options, variables } ], outputs [ { name, label, type } ],
 //!               idempotent
 //! ```
+//!
+//! A trigger's `params` (LZT-3074) are settings the automation keeps in `trigger.params`, picked
+//! like an action's params. A param with `match` (a path in the event's data, `productId`) narrows
+//! the trigger: a run starts only when the event's value there is the one picked, and never when a
+//! `required` param is not picked. `oneLivePer` names a param of which only one live (published, not
+//! paused) automation on this trigger may hold each value; publishing or resuming another is refused
+//! with `oneLiveMessage` (`{value}` is the picked value's label, `{automation}` the other one's name).
+//! `runEvent` is an event the engine raises when a run of an automation on this trigger starts and
+//! when it ends ([`crate::automation::engine`]). An app whose blocks say none of these runs as before.
 //!
 //! An action without `params` takes its function's parameters, labelled by name. `options`
 //! names a server function (`{namespace, name}`) the editor calls itself for a picker's choices.
@@ -229,7 +239,89 @@ pub fn trigger(def: &JMap) -> Option<JValue> {
     heading(&mut out, def, b, key);
     copy(&mut out, b, &["category", "subject", "subjectPath"]);
     out.insert("fields".into(), b.get("fields").filter(|v| matches!(v, JValue::Array(_))).cloned().unwrap_or(JValue::Array(vec![])));
+    // Only a trigger that declares settings lists them, so every other trigger reads as before.
+    if let Some(JValue::Array(p)) = b.get("params") {
+        out.insert("params".into(), JValue::Array(p.clone()));
+    }
+    copy(&mut out, b, &["oneLivePer"]);
     Some(JValue::Object(out))
+}
+
+/// One setting a trigger declares in its block's `params` (LZT-3074).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TriggerParam {
+    pub name: String,
+    pub label: String,
+    pub required: bool,
+    /// The path in the event's data the picked value must equal, when the setting narrows the trigger.
+    pub matches: Option<String>,
+    /// The function a picker asks for the choices (`{namespace, name}`), as `namespace.name`.
+    pub options: Option<(String, String)>,
+}
+
+/// What a trigger's block says beyond its words (LZT-3074): its settings, the one of them only one
+/// live automation may hold each value of, the refusal's words, and the event raised as its runs
+/// start and end. Empty for a block that says none of these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TriggerRules {
+    pub params: Vec<TriggerParam>,
+    pub one_live_per: Option<String>,
+    pub one_live_message: Option<String>,
+    pub run_event: Option<String>,
+}
+
+impl TriggerRules {
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty() && self.one_live_per.is_none() && self.run_event.is_none()
+    }
+
+    pub fn param(&self, name: &str) -> Option<&TriggerParam> {
+        self.params.iter().find(|p| p.name == name)
+    }
+}
+
+/// The rules an EventDefinition's block declares; `None` when it has no block or the block says
+/// none of them.
+pub fn trigger_rules(def: &JMap) -> Option<TriggerRules> {
+    let b = block(def)?;
+    let params = match b.get("params") {
+        Some(JValue::Array(list)) => list
+            .iter()
+            .filter_map(JValue::as_object)
+            .filter_map(|p| {
+                let name = text(p, "name")?.to_string();
+                let label = text(p, "label").unwrap_or(&name).to_string();
+                let options = map_field(p, "options").and_then(|o| Some((text(o, "namespace")?.to_string(), text(o, "name")?.to_string())));
+                Some(TriggerParam {
+                    label,
+                    required: p.get("required").and_then(JValue::as_bool).unwrap_or(false),
+                    matches: text(p, "match").map(str::to_string),
+                    options,
+                    name,
+                })
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let rules = TriggerRules {
+        params,
+        one_live_per: text(b, "oneLivePer").map(str::to_string),
+        one_live_message: text(b, "oneLiveMessage").map(str::to_string),
+        run_event: text(b, "runEvent").map(str::to_string),
+    };
+    (!rules.is_empty()).then_some(rules)
+}
+
+/// The value an automation picked for its trigger's setting `name` (`trigger.params.<name>`), as
+/// text, `None` when it is not picked.
+pub fn picked(automation: &JMap, name: &str) -> Option<String> {
+    let v = map_field(automation, "trigger").and_then(|t| map_field(t, "params")).and_then(|p| p.get(name))?;
+    let t = match v {
+        JValue::Null => return None,
+        JValue::Str(s) => s.trim().to_string(),
+        other => other.java_to_string(),
+    };
+    (!t.is_empty()).then_some(t)
 }
 
 /// The `subjectPath` an EventDefinition's block declares, as [`trigger`] lists it.
@@ -408,6 +500,53 @@ mod tests {
         let bare = trigger(&doc(r#"{"name":"Storage.contactForm.Create","automation":{}}"#)).unwrap();
         assert_eq!(get(&bare, "title").as_str(), Some("Storage.contactForm.Create"));
         assert!(matches!(get(&bare, "fields"), JValue::Array(f) if f.is_empty()));
+    }
+
+    #[test]
+    fn a_trigger_with_settings() {
+        let def = doc(
+            r#"{"name":"LZ_WA_AD_CHAT","automation":{"title":"A lead from a WhatsApp ad starts a chat","subject":"deal","subjectPath":"dealId",
+                "params":[{"name":"productId","label":"Product","type":"STRING","required":true,"match":"productId","options":{"namespace":"LeadZumpV2","name":"autoOptProducts"}},
+                          {"label":"No name"}],
+                "oneLivePer":"productId","oneLiveMessage":"{value} is taken by {automation}.","runEvent":"LZ_QUAL_RUN"}}"#,
+        );
+        let t = trigger(&def).unwrap();
+        assert!(matches!(get(&t, "params"), JValue::Array(p) if p.len() == 2), "listed as declared, for the editor");
+        assert_eq!(get(&t, "oneLivePer").as_str(), Some("productId"));
+        let r = trigger_rules(&def).unwrap();
+        assert_eq!(r.params.len(), 1, "a setting without a name is left out");
+        assert_eq!(
+            r.params[0],
+            TriggerParam {
+                name: "productId".into(),
+                label: "Product".into(),
+                required: true,
+                matches: Some("productId".into()),
+                options: Some(("LeadZumpV2".into(), "autoOptProducts".into())),
+            }
+        );
+        assert_eq!(r.one_live_per.as_deref(), Some("productId"));
+        assert_eq!(r.one_live_message.as_deref(), Some("{value} is taken by {automation}."));
+        assert_eq!(r.run_event.as_deref(), Some("LZ_QUAL_RUN"));
+
+        // A trigger that declares none of it: no rules, and its catalog entry is as before.
+        let plain = doc(r#"{"name":"LZ_DEAL_CREATED","automation":{"sentence":"a deal is created","subject":"deal","subjectPath":"dealId","fields":[]}}"#);
+        assert!(trigger_rules(&plain).is_none());
+        assert!(trigger_rules(&doc(r#"{"name":"X"}"#)).is_none());
+        let t = trigger(&plain).unwrap();
+        let keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+        for absent in ["params", "oneLivePer"] {
+            assert!(!keys.iter().any(|k| k.as_str() == absent), "{absent} is not listed for a trigger without it");
+        }
+
+        // What an automation picked.
+        let a = doc(r#"{"trigger":{"key":"LZ_WA_AD_CHAT","params":{"productId":" p1 ","n":7,"none":null,"blank":""}}}"#);
+        assert_eq!(picked(&a, "productId").as_deref(), Some("p1"));
+        assert_eq!(picked(&a, "n").as_deref(), Some("7"));
+        assert_eq!(picked(&a, "none"), None);
+        assert_eq!(picked(&a, "blank"), None);
+        assert_eq!(picked(&a, "missing"), None);
+        assert_eq!(picked(&doc(r#"{"trigger":{"key":"E"}}"#), "productId"), None);
     }
 
     #[test]
