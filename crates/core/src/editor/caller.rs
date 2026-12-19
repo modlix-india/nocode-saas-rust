@@ -55,9 +55,16 @@ pub trait Resolver: Send + Sync {
     async fn request_context(&self, headers: &HeaderMap) -> Option<Arc<RequestContext>>;
 }
 
-/// Whether a request may run a storage's definition triggers: a write to a storage.
+/// Whether a request's hooks run core functions as the caller: a write to a storage (its
+/// definition triggers), or to an automation (the one-live rule asks the trigger setting's
+/// options function for the picked value's name, LZT-3074; without the caller's request context
+/// that function runs anonymous, is refused, and the refusal named the raw id).
 fn runs_functions(req: &Request) -> bool {
-    req.method() != axum::http::Method::GET && req.uri().path().starts_with("/api/core/storages")
+    writes_with_functions(req.method(), req.uri().path())
+}
+
+fn writes_with_functions(method: &axum::http::Method, path: &str) -> bool {
+    method != axum::http::Method::GET && (path.starts_with("/api/core/storages") || path.starts_with("/api/core/automations"))
 }
 
 pub use crate::unmapped::permitted;
@@ -78,4 +85,21 @@ pub async fn layer(resolver: Arc<dyn Resolver>, req: Request, next: Next) -> Res
         }
     }
     with_caller(ca, next.run(req)).await.into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::Method;
+
+    use super::writes_with_functions;
+
+    #[test]
+    fn storage_and_automation_writes_run_functions_as_the_caller() {
+        assert!(writes_with_functions(&Method::POST, "/api/core/storages"));
+        assert!(writes_with_functions(&Method::PUT, "/api/core/automations/abc"), "resume");
+        assert!(writes_with_functions(&Method::POST, "/api/core/automations/abc/publish"), "publish");
+        assert!(writes_with_functions(&Method::POST, "/api/core/automations/check"), "the editor's check");
+        assert!(!writes_with_functions(&Method::GET, "/api/core/automations/abc"));
+        assert!(!writes_with_functions(&Method::PUT, "/api/core/functions/abc"));
+    }
 }
