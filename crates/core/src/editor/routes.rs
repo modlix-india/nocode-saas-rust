@@ -394,7 +394,25 @@ async fn automation_check(State(st): State<St>, h: HeaderMap, body: Bytes) -> Re
     // The trigger's settings (LZT-3074), when its block declares any: read live as the
     // automation's client sees it; a definition that cannot be read leaves them out.
     let rules = automation_trigger_rules(&st, &ca, &doc).await;
-    respond(R, Ok(json(crate::automation::check::check_with(&doc, rules.as_ref()).to_json())))
+    let mut report = crate::automation::check::check_with(&doc, rules.as_ref());
+    // A paused automation whose trigger setting another live one holds (LZT-3074): it may be
+    // published, and stays paused. A warning on the trigger, and `heldBy` (the other one's
+    // title) for the page's words after publishing.
+    let held = match crate::automation::one_live::paused_note(st.automations.commons(), Some(st.storage.triggers.as_ref()), &ca, &doc).await {
+        Ok(h) => h,
+        Err(e) => {
+            tracing::info!("Whether another live automation holds this one's setting could not be read for the check: {e}");
+            None
+        }
+    };
+    if let Some((_, words)) = &held {
+        report.warnings.push(crate::automation::check::Finding { code: "ONE_LIVE_HELD", node: None, message: words.clone() });
+    }
+    let mut out = report.to_json();
+    if let (Some((title, _)), JValue::Object(m)) = (held, &mut out) {
+        m.insert("heldBy".into(), JValue::Str(title));
+    }
+    respond(R, Ok(json(out)))
 }
 
 /// The rules of the automation's trigger ([`crate::automation::catalog::trigger_rules`]), as
