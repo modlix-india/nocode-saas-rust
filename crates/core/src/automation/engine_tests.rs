@@ -128,6 +128,9 @@ struct Script {
     raised: Mutex<Vec<(String, Map<String, Value>)>>,
     /// How each action's walk came about (LZT-3076), in call order.
     causes: Mutex<Vec<String>>,
+    /// Per action, an event delivered while it runs (once), as a reply that comes in the same
+    /// scheduler tick would be (LZT-3075).
+    during: Mutex<HashMap<String, (String, Value)>>,
 }
 
 impl Script {
@@ -144,6 +147,11 @@ impl Actions for Script {
     async fn run(&self, action: &str, _node: &str, params: Map<String, Value>, run: &Run) -> Result<Value, CoreError> {
         self.calls.lock().push((action.to_string(), params.clone()));
         self.causes.lock().push(format!("{action}:{}", run.cause.as_deref().unwrap_or("-")));
+        let during = self.during.lock().remove(action);
+        if let Some((event, data)) = during {
+            let engine = self.engine.get().expect("set by the test").clone();
+            Box::pin(engine.on_event("leadzumptwo", "FIN", false, &event, data.as_object())).await?;
+        }
         if action == "Ns.echo" {
             let engine = self.engine.get().expect("set by the test").clone();
             let data = json!({ "n": params.get("n").cloned().unwrap_or(Value::Null) });
@@ -165,12 +173,18 @@ impl Actions for Script {
     }
 }
 
+/// Wake-ups by key, as the scheduler keeps its one-offs: the key being delivered (`.1`) is in
+/// flight, and setting a one-off with that key again is dropped (the scheduler's upsert skips a
+/// claimed row, and the insert hits the unique key), as on the real scheduler (LZT-3075).
 #[derive(Default)]
-struct MemTimers(Mutex<BTreeMap<String, (i64, Map<String, Value>)>>);
+struct MemTimers(Mutex<BTreeMap<String, (i64, Map<String, Value>)>>, Mutex<Option<String>>);
 
 #[async_trait]
 impl Timers for MemTimers {
     async fn set(&self, _run: &Run, key: &str, at: i64, data: Map<String, Value>) -> Result<(), CoreError> {
+        if self.1.lock().as_deref() == Some(key) {
+            return Ok(());
+        }
         self.0.lock().insert(key.to_string(), (at, data));
         Ok(())
     }
@@ -227,7 +241,11 @@ impl World {
         let Some((key, (at, data))) = next else { return false };
         self.timers.0.lock().remove(&key);
         self.now.store(at, Ordering::SeqCst);
-        self.engine.wake("leadzumptwo", "FIN", false, Some(&data)).await.unwrap()
+        // In flight while it is delivered, as the scheduler's claim.
+        *self.timers.1.lock() = Some(key);
+        let woke = self.engine.wake("leadzumptwo", "FIN", false, Some(&data)).await.unwrap();
+        *self.timers.1.lock() = None;
+        woke
     }
     fn statuses(&self) -> Vec<String> {
         self.only_run().log.iter().map(|l| format!("{}:{}", l.node.clone().unwrap_or_default(), l.status)).collect()
@@ -1488,6 +1506,68 @@ async fn a_chat_without_an_answer_finishes_as_no_answer() {
     w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
     w.engine.start_test("leadzumptwo", "FIN", false, &chat("p1"), &ad_lead(42), 142).await.unwrap().unwrap();
     assert_eq!(timers_at(&w), vec![T0 + MIN, T0 + MIN]);
+}
+
+/// LZT-3075 (dev, 20 and 21 Dec): the person wrote while a question was open, so its reminder, due
+/// 30 minutes after the question, found itself early and set itself again for 30 minutes after the
+/// message. It was set again under the key of the wake-up being delivered, which the scheduler drops,
+/// so the run waited for ever. The same for the chat's finish time.
+#[tokio::test]
+async fn a_wake_up_set_again_while_it_fires_still_comes() {
+    let w = world_with(vec![chat("p1")], chat_rules(Some("PT2H")));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    let first: Vec<String> = w.timers.0.lock().keys().cloned().collect();
+    // A message that is not an answer at minute 13 (a tap on another message's button).
+    w.now.store(T0 + 13 * MIN, Ordering::SeqCst);
+    w.event("WA_REPLY", json!({"dealId": 42, "questionOutboxId": "o9", "answerRow": 0, "buttonText": "Yes", "receivedAt": T0 + 13 * MIN})).await;
+    assert_eq!(w.only_run().heard_at, Some(T0 + 13 * MIN));
+    // Minute 30: early, set again for minute 43 under a key of its own.
+    assert!(w.fire_next_timer().await);
+    assert_eq!(timers_at(&w), vec![T0 + 43 * MIN, T0 + 2 * HOUR]);
+    assert!(w.timers.0.lock().keys().all(|k| !first.contains(k) || k.contains("_finish")), "a new key for the reminder");
+    assert_eq!(w.only_run().waits["q1"].until, Some(T0 + 43 * MIN));
+    // Minute 43: the reminder runs.
+    assert!(w.fire_next_timer().await);
+    assert!(w.script.called().contains(&"Lz.remind".to_string()));
+    assert!(w.only_run().log.iter().any(|l| l.status == "REMINDED"));
+    // Hour 2: the finish time is early (the message at minute 13 moved it to 2h13m) and comes again.
+    assert!(w.fire_next_timer().await);
+    assert_eq!(w.only_run().status, RunStatus::Waiting);
+    assert_eq!(timers_at(&w), vec![T0 + 2 * HOUR + 13 * MIN]);
+    assert!(w.fire_next_timer().await);
+    let run = w.only_run();
+    assert_eq!((run.status, run.outcome.as_deref()), (RunStatus::Done, Some(OUTCOME_NO_ANSWER)));
+}
+
+/// LZT-3075 (local, 21 Dec, the real scheduler): the reminder's wake-up and the lead's reply came in
+/// the same tick. The reply's save came while the reminder's action ran, so the REMINDED line written
+/// after it was lost (and a reply whose save lost a race lost its time).
+#[tokio::test]
+async fn a_reply_while_the_reminder_runs_keeps_both() {
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.script.during.lock().insert("Lz.remind".into(), ("WA_REPLY".into(), typed(42, "hmm", None, T0 + 29 * MIN)));
+    assert!(w.fire_next_timer().await);
+    let run = w.only_run();
+    assert!(run.asks["q1"].reminded);
+    assert_eq!(run.heard_at, Some(T0 + 29 * MIN), "the reply's time is kept");
+    assert_eq!(run.log.iter().filter(|l| l.status == "REMINDED").count(), 1, "{:?}", run.log);
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert!(timers_at(&w).is_empty(), "once per question");
+
+    // A reminder whose action fails keeps its error on the line, also when a reply saved in between.
+    let w = world_with(vec![chat("p1")], chat_rules(None));
+    w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
+    w.script.answer("Lz.remind", Err("no owner"));
+    w.event("WA_AD_CHAT", ad_lead(42)).await;
+    w.script.during.lock().insert("Lz.remind".into(), ("WA_REPLY".into(), typed(42, "hmm", None, T0 + 29 * MIN)));
+    assert!(w.fire_next_timer().await);
+    let run = w.only_run();
+    let line = run.log.iter().find(|l| l.status == "REMINDED").expect("REMINDED");
+    assert!(line.error.as_deref().is_some_and(|e| e.contains("no owner")), "{line:?}");
+    assert_eq!(run.heard_at, Some(T0 + 29 * MIN));
 }
 
 #[tokio::test]
