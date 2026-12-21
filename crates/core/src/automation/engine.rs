@@ -494,8 +494,12 @@ impl Run {
         steps.as_object_mut().expect("just made an object").insert(node.to_string(), output);
     }
 
-    fn timer_key(&self, node: &str, attempt: u32) -> String {
-        format!("auto-{}-{node}-{}-{attempt}", self.id, self.log.len())
+    /// The key of a wake-up for `node` due `at`. The due time is part of it (LZT-3075): a wake-up set
+    /// again while it fires (an open question's reminder or the chat's finish time, moved on by the
+    /// person's last message) needs a key of its own, since the scheduler drops a one-off whose key
+    /// is in flight, and the run would wait for a wake-up that never comes.
+    fn timer_key(&self, node: &str, attempt: u32, at: i64) -> String {
+        format!("auto-{}-{node}-{}-{attempt}-{at}", self.id, self.log.len())
     }
 }
 
@@ -1229,21 +1233,44 @@ impl Engine {
             run.waits.remove(node);
             return self.park(&mut run, node, WaitKind::Event, due, 0).await;
         }
-        // Claimed by the save, so no other delivery reminds twice.
+        // Claimed by the save, so no other delivery reminds twice. The log line goes with the claim
+        // (LZT-3075): a reply that comes while the reminder runs saves the run too, and a line
+        // written after the action would be lost to that save.
         run.waits.insert(node.to_string(), Wait { kind: WaitKind::Event, until: None, timer: None, attempt: 0 });
         if let Some(a) = run.asks.get_mut(node) {
             a.reminded = true;
         }
+        self.log(&mut run, node, "REMINDED", now, None, None);
+        let line = run.log.len() - 1;
         if !self.save(&mut run).await? {
             return Ok(false);
         }
-        let error = match self.question_action(&run, node, "remind", None).await {
-            Some(Err(e)) => Some(e.text()),
-            _ => None,
-        };
-        self.log(&mut run, node, "REMINDED", self.now(), None, error);
-        self.save(&mut run).await?;
+        if let Some(Err(e)) = self.question_action(&run, node, "remind", None).await {
+            self.note_error(run, line, node, "REMINDED", e.text()).await?;
+        }
         Ok(true)
+    }
+
+    /// Writes `error` on the run's log line `line` (the step `node`, `status`), on the run as it is
+    /// now: another delivery may have saved it since (LZT-3075). Nothing when the run ended or the
+    /// line is not there.
+    async fn note_error(&self, mut run: Run, line: usize, node: &str, status: &str, error: String) -> Result<(), CoreError> {
+        for _ in 0..RESUME_TRIES {
+            let ours = |r: &Run| r.log.get(line).is_some_and(|l| l.node.as_deref() == Some(node) && l.status == status);
+            if !ours(&run) {
+                return Ok(());
+            }
+            run.log[line].error = Some(error.clone());
+            if self.save(&mut run).await? {
+                return Ok(());
+            }
+            match self.runs.get(&run.id).await? {
+                Some(r) if !r.status.finished() => run = r,
+                _ => return Ok(()),
+            }
+        }
+        tracing::warn!("Automation run {}: the error of its {status} line could not be kept: {error}", run.id);
+        Ok(())
     }
 
     /// The chat's finish wake-up (LZT-3078): due the trigger's `finishAfter` after the later of the
@@ -1270,7 +1297,7 @@ impl Engine {
     async fn arm_finish(&self, run: &mut Run, at: i64) -> Result<bool, CoreError> {
         let Some(mut f) = run.finish.clone() else { return Ok(true) };
         let old = f.timer.take();
-        let key = run.timer_key(FINISH_NODE, 0);
+        let key = run.timer_key(FINISH_NODE, 0, at);
         f.timer = Some(key.clone());
         f.until = Some(at);
         run.finish = Some(f);
@@ -1448,8 +1475,9 @@ impl Engine {
                 Some(Heard::Answer(reply)) => {
                     let reminder = run.waits.get(&reply.node).and_then(|w| w.timer.clone());
                     let Some(told) = self.answer(&mut run, &reply, now) else {
-                        if moved {
-                            self.save(&mut run).await?;
+                        // The person's time is kept even when another delivery saved first (LZT-3075).
+                        if moved && !self.save(&mut run).await? {
+                            continue;
                         }
                         return Ok(false);
                     };
@@ -1478,8 +1506,9 @@ impl Engine {
                 .filter_map(|l| l.node.clone())
                 .find(|n| run.waits.contains_key(n) && self.matches(&run, n, data));
             let Some(node) = parked else {
-                if moved {
-                    self.save(&mut run).await?;
+                // The person's time is kept even when another delivery saved first (LZT-3075).
+                if moved && !self.save(&mut run).await? {
+                    continue;
                 }
                 return Ok(!early.is_empty());
             };
@@ -1753,7 +1782,7 @@ impl Engine {
     /// Parks a step: a wake-up at `at`, saved before the one-off exists, so a wake-up never
     /// finds a run that does not know it waits.
     async fn park(&self, run: &mut Run, node: &str, kind: WaitKind, at: i64, attempt: u32) -> Result<bool, CoreError> {
-        let timer = run.timer_key(node, attempt);
+        let timer = run.timer_key(node, attempt, at);
         run.waits.insert(node.to_string(), Wait { kind, until: Some(at), timer: Some(timer.clone()), attempt });
         if !self.save(run).await? {
             return Ok(false);
