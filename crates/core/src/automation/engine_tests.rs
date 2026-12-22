@@ -1629,23 +1629,32 @@ async fn a_trigger_stop_ends_every_run_with_its_outcome() {
 }
 
 #[tokio::test]
-async fn a_reply_that_is_not_an_answer_nudges_once() {
+async fn a_reply_that_is_not_an_answer_asks_again_each_time() {
+    // LZT-3077 (owner, 22 Dec): every reply that is not an answer gets the question again, not only the first.
     let w = world_with(vec![chat("p1")], chat_rules(None));
     w.script.answer("Lz.ask", Ok(json!({"outboxId": "o1"})));
     w.script.answer("Lz.nudge", Ok(json!({"outboxId": "o1b"})));
+    w.script.answer("Lz.nudge", Ok(json!({"outboxId": "o1c"})));
     w.event("WA_AD_CHAT", ad_lead(42)).await;
-    // "is it near the metro?" (the app read it as no answer): the nudge, and the question stays open.
+    // "is it near the metro?" (the app read it as no answer): the question again, and it stays open.
     assert_eq!(w.event("WA_REPLY", typed(42, "is it near the metro?", Some("none"), T0 + 1000)).await.resumed, 1);
     let run = w.only_run();
     assert!(run.waits.contains_key("q1"));
     assert_eq!(run.asks["q1"].copies, vec!["o1b"]);
     assert_eq!(run.asks["q1"].not_answers, 1);
     assert_eq!(run.log.last().unwrap().answer.as_deref(), Some("is it near the metro?"));
-    // A voice note: counted, no second nudge.
+    // A voice note: counted, and the question again (a second copy).
     assert_eq!(w.event("WA_REPLY", json!({"dealId": 42, "type": "audio", "answerRow": "none", "receivedAt": T0 + 2000})).await.resumed, 1);
-    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.nudge").count(), 1);
-    assert_eq!(w.only_run().asks["q1"].not_answers, 2);
-    // A tap on the copy answers the question.
+    assert_eq!(w.script.called().iter().filter(|a| *a == "Lz.nudge").count(), 2);
+    let run = w.only_run();
+    assert_eq!(run.asks["q1"].not_answers, 2);
+    assert_eq!(run.asks["q1"].copies, vec!["o1b", "o1c"]);
+    assert!(run.waits.contains_key("q1"));
+    // The action is told how many replies were not an answer, so an app can cap the repeats.
+    let told: Vec<Value> =
+        w.script.calls.lock().iter().filter(|(a, _)| a == "Lz.nudge").map(|(_, p)| p.get("notAnswers").cloned().unwrap_or(Value::Null)).collect();
+    assert_eq!(told, vec![json!(1), json!(2)]);
+    // A tap on the older copy still answers the question.
     assert_eq!(w.event("WA_REPLY", tap(42, "o1b", json!(1), "Sunday")).await.resumed, 1);
     assert_eq!(w.only_run().status, RunStatus::Done);
     assert_eq!(w.only_run().context["answers"]["stg_day"], json!("Sunday"));
