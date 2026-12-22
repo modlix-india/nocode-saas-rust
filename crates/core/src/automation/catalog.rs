@@ -13,10 +13,37 @@
 //!
 //! ```text
 //! title, sentence, description, category
-//! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ]
-//! action only:  params [ { name, label, type, required, options, variables } ], outputs [ { name, label, type } ],
-//!               idempotent
+//! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ],
+//!               params [ { name, label, type, required, options, match } ], oneLivePer, oneLiveMessage, runEvent,
+//!               finishAfter, stopWhen [ { event, outcome, words, by } ], holds { flag, match, messaging, drop,
+//!               fresh, waiting, safety }
+//! action only:  params [ { name, label, type, required, options, variables, keys, keysFrom } ],
+//!               outputs [ { name, label, type } ], idempotent, ask
 //! ```
+//!
+//! A trigger's `params` (LZT-3074) are settings the automation keeps in `trigger.params`, picked
+//! like an action's params. A param with `match` (a path in the event's data, `productId`) narrows
+//! the trigger: a run starts only when the event's value there is the one picked, and never when a
+//! `required` param is not picked. `oneLivePer` names a param of which only one live (published, not
+//! paused) automation on this trigger may hold each value; publishing or resuming another is refused
+//! with `oneLiveMessage` (`{value}` is the picked value's label, `{automation}` the other one's name).
+//! `runEvent` is an event the engine raises when a run of an automation on this trigger starts and
+//! when it ends ([`crate::automation::engine`]). An app whose blocks say none of these runs as before.
+//!
+//! The ad chat's trigger says more (each only for a block that declares it): `finishAfter` (LZT-3078),
+//! how long a run may wait for answers before it ends as "No answer" (an automation's own
+//! `trigger.finishAfter` wins); `stopWhen` (LZT-3081), events that stop every run of the trigger with
+//! an outcome ("Taken over by {userName}"); `holds` (LZT-3080, [`HoldRule`]), other automations that
+//! message the same person wait while its run goes on.
+//!
+//! An action with an `ask` block (LZT-3075) is one an "Ask a question" step (`ASK`) runs:
+//! `{ event, question, row, label, text, at, asked, answered, rows, rowsFrom }` names the reply
+//! event and where it carries the question's id, the button's index and words, the typed text and
+//! its time; the output field naming the question (`asked`); the event raised on each answer
+//! (`answered`); and the options function (`rows`, called with `{<rowsFrom>: value}`) that gives the
+//! question's rows. The editor copies the block (without `rows`, `rowsFrom`) into the step's `reply`.
+//! A param's `keys` (with `keysFrom`) names the options function whose values are the keys of an
+//! OBJECT param, one box each (a WhatsApp template's variables, LZT-3079).
 //!
 //! An action without `params` takes its function's parameters, labelled by name. `options`
 //! names a server function (`{namespace, name}`) the editor calls itself for a picker's choices.
@@ -229,7 +256,187 @@ pub fn trigger(def: &JMap) -> Option<JValue> {
     heading(&mut out, def, b, key);
     copy(&mut out, b, &["category", "subject", "subjectPath"]);
     out.insert("fields".into(), b.get("fields").filter(|v| matches!(v, JValue::Array(_))).cloned().unwrap_or(JValue::Array(vec![])));
+    // Only a trigger that declares settings lists them, so every other trigger reads as before.
+    if let Some(JValue::Array(p)) = b.get("params") {
+        out.insert("params".into(), JValue::Array(p.clone()));
+    }
+    copy(&mut out, b, &["oneLivePer", "finishAfter"]);
+    // The words a stop and a hold show (LZT-3081, LZT-3080), for the editor.
+    if let Some(JValue::Array(l)) = b.get("stopWhen") {
+        out.insert("stopWhen".into(), JValue::Array(l.clone()));
+    }
+    if let Some(w) = map_field(b, "holds").and_then(|h| text(h, "waiting")) {
+        out.insert("holdsWaiting".into(), s(w));
+    }
     Some(JValue::Object(out))
+}
+
+/// One setting a trigger declares in its block's `params` (LZT-3074).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TriggerParam {
+    pub name: String,
+    pub label: String,
+    pub required: bool,
+    /// The path in the event's data the picked value must equal, when the setting narrows the trigger.
+    pub matches: Option<String>,
+    /// The function a picker asks for the choices (`{namespace, name}`), as `namespace.name`.
+    pub options: Option<(String, String)>,
+    /// LZT-3082: the setting picks one of the automation's own question stages: "all", or "counting"
+    /// (only a stage that counts as a qualification stage). The check refuses one no longer there.
+    pub stages: Option<String>,
+    /// LZT-3082: the check's words when a required setting is not picked (else the plain words).
+    pub required_message: Option<String>,
+    /// LZT-3082: the check's words when the picked stage is gone or no longer counts.
+    pub gone_message: Option<String>,
+}
+
+/// What a trigger's block says beyond its words (LZT-3074): its settings, the one of them only one
+/// live automation may hold each value of, the refusal's words, and the event raised as its runs
+/// start and end. Empty for a block that says none of these.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TriggerRules {
+    pub params: Vec<TriggerParam>,
+    pub one_live_per: Option<String>,
+    pub one_live_message: Option<String>,
+    pub run_event: Option<String>,
+    /// `finishAfter` (LZT-3078): the period a run of this trigger may wait for an answer to its
+    /// questions before it ends as "No answer". An automation's own `trigger.finishAfter` wins.
+    pub finish_after: Option<String>,
+    /// `stopWhen` (LZT-3081): events that stop every run of this trigger, whatever its own "Stop
+    /// when" says, and the outcome and words each ends it with.
+    pub stops: Vec<TriggerStop>,
+    /// `holds` (LZT-3080): while a run of this trigger goes on, other automations that message the
+    /// record's person wait for it.
+    pub holds: Option<HoldRule>,
+}
+
+/// One event of a trigger's `stopWhen` (LZT-3081): `{ event, outcome, words, by, subjectPath }`. `words` may
+/// name the event's fields in braces ("Taken over by {userName}"); `by` is the field that names who.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct TriggerStop {
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<String>,
+    /// Where the event names its record (`dealId`): only a stop about the run's own record ends it.
+    /// Without it, the event's own catalog entry says, as for a "Stop when".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_path: Option<String>,
+}
+
+/// A trigger's `holds` (LZT-3080): `{ flag, match, messaging, drop, fresh, waiting, safety }`.
+///
+/// An event about a record whose data carries `flag` (true) is held when a live automation on this
+/// trigger would start for it (its settings `match` the event, as a run's start asks): then any
+/// other automation with a step whose action is in `messaging` waits until this trigger's run on
+/// the record ends. One that starts on a trigger in `drop` (a reply, a message status) does not
+/// start at all. A held one starts once when the run ends, with the latest data it was triggered
+/// with, read fresh by `fresh` (a function given the record's id at the trigger's subject path),
+/// if its "Only when" still holds. `waiting` is what its run shows meanwhile. `safety` (a period,
+/// default ten minutes) lets the held ones go when no run of this trigger started on the record.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HoldRule {
+    pub flag: String,
+    pub matches: Option<String>,
+    pub messaging: Vec<String>,
+    pub drop: Vec<String>,
+    pub fresh: Option<(String, String)>,
+    pub waiting: Option<String>,
+    pub safety: Option<String>,
+}
+
+impl TriggerRules {
+    pub fn is_empty(&self) -> bool {
+        self.params.is_empty() && self.one_live_per.is_none() && self.run_event.is_none() && self.finish_after.is_none() && self.stops.is_empty() && self.holds.is_none()
+    }
+
+    pub fn param(&self, name: &str) -> Option<&TriggerParam> {
+        self.params.iter().find(|p| p.name == name)
+    }
+}
+
+/// The rules an EventDefinition's block declares; `None` when it has no block or the block says
+/// none of them.
+pub fn trigger_rules(def: &JMap) -> Option<TriggerRules> {
+    let b = block(def)?;
+    let params = match b.get("params") {
+        Some(JValue::Array(list)) => list
+            .iter()
+            .filter_map(JValue::as_object)
+            .filter_map(|p| {
+                let name = text(p, "name")?.to_string();
+                let label = text(p, "label").unwrap_or(&name).to_string();
+                let options = map_field(p, "options").and_then(|o| Some((text(o, "namespace")?.to_string(), text(o, "name")?.to_string())));
+                Some(TriggerParam {
+                    label,
+                    required: p.get("required").and_then(JValue::as_bool).unwrap_or(false),
+                    matches: text(p, "match").map(str::to_string),
+                    options,
+                    stages: text(p, "stages").map(str::to_string),
+                    required_message: text(p, "requiredMessage").map(str::to_string),
+                    gone_message: text(p, "goneMessage").map(str::to_string),
+                    name,
+                })
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let stops = match b.get("stopWhen") {
+        Some(JValue::Array(list)) => list
+            .iter()
+            .filter_map(JValue::as_object)
+            .filter_map(|x| {
+                Some(TriggerStop {
+                    event: text(x, "event")?.to_string(),
+                    outcome: text(x, "outcome").map(str::to_string),
+                    words: text(x, "words").map(str::to_string),
+                    by: text(x, "by").map(str::to_string),
+                    subject_path: text(x, "subjectPath").map(str::to_string),
+                })
+            })
+            .collect(),
+        _ => vec![],
+    };
+    let list = |h: &JMap, k: &str| match h.get(k) {
+        Some(JValue::Array(a)) => a.iter().filter_map(JValue::as_str).map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).collect(),
+        _ => vec![],
+    };
+    let holds = map_field(b, "holds").and_then(|h| {
+        Some(HoldRule {
+            flag: text(h, "flag")?.to_string(),
+            matches: text(h, "match").map(str::to_string),
+            messaging: list(h, "messaging"),
+            drop: list(h, "drop"),
+            fresh: map_field(h, "fresh").and_then(|o| Some((text(o, "namespace")?.to_string(), text(o, "name")?.to_string()))),
+            waiting: text(h, "waiting").map(str::to_string),
+            safety: text(h, "safety").map(str::to_string),
+        })
+    });
+    let rules = TriggerRules {
+        params,
+        one_live_per: text(b, "oneLivePer").map(str::to_string),
+        one_live_message: text(b, "oneLiveMessage").map(str::to_string),
+        run_event: text(b, "runEvent").map(str::to_string),
+        finish_after: text(b, "finishAfter").map(str::to_string),
+        stops,
+        holds,
+    };
+    (!rules.is_empty()).then_some(rules)
+}
+
+/// The value an automation picked for its trigger's setting `name` (`trigger.params.<name>`), as
+/// text, `None` when it is not picked.
+pub fn picked(automation: &JMap, name: &str) -> Option<String> {
+    let v = map_field(automation, "trigger").and_then(|t| map_field(t, "params")).and_then(|p| p.get(name))?;
+    let t = match v {
+        JValue::Null => return None,
+        JValue::Str(s) => s.trim().to_string(),
+        other => other.java_to_string(),
+    };
+    (!t.is_empty()).then_some(t)
 }
 
 /// The `subjectPath` an EventDefinition's block declares, as [`trigger`] lists it.
@@ -274,6 +481,10 @@ pub fn action(func: &JMap) -> Option<JValue> {
     out.insert("params".into(), params);
     out.insert("outputs".into(), b.get("outputs").filter(|v| matches!(v, JValue::Array(_))).cloned().unwrap_or(JValue::Array(vec![])));
     out.insert("idempotent".into(), JValue::Bool(b.get("idempotent").and_then(JValue::as_bool).unwrap_or(false)));
+    // Only an action that asks a question lists the block, so every other one reads as before.
+    if let Some(ask @ JValue::Object(_)) = b.get("ask") {
+        out.insert("ask".into(), ask.clone());
+    }
     Some(JValue::Object(out))
 }
 
@@ -411,6 +622,95 @@ mod tests {
     }
 
     #[test]
+    fn a_trigger_with_settings() {
+        let def = doc(
+            r#"{"name":"LZ_WA_AD_CHAT","automation":{"title":"A lead from a WhatsApp ad starts a chat","subject":"deal","subjectPath":"dealId",
+                "params":[{"name":"productId","label":"Product","type":"STRING","required":true,"match":"productId","options":{"namespace":"LeadZumpV2","name":"autoOptProducts"}},
+                          {"label":"No name"}],
+                "oneLivePer":"productId","oneLiveMessage":"{value} is taken by {automation}.","runEvent":"LZ_QUAL_RUN"}}"#,
+        );
+        let t = trigger(&def).unwrap();
+        assert!(matches!(get(&t, "params"), JValue::Array(p) if p.len() == 2), "listed as declared, for the editor");
+        assert_eq!(get(&t, "oneLivePer").as_str(), Some("productId"));
+        let r = trigger_rules(&def).unwrap();
+        assert_eq!(r.params.len(), 1, "a setting without a name is left out");
+        assert_eq!(
+            r.params[0],
+            TriggerParam {
+                name: "productId".into(),
+                label: "Product".into(),
+                required: true,
+                matches: Some("productId".into()),
+                options: Some(("LeadZumpV2".into(), "autoOptProducts".into())),
+                ..Default::default()
+            }
+        );
+        // LZT-3082: a setting that picks one of the automation's stages, with its own words.
+        let st = trigger_rules(&doc(
+            r#"{"name":"E","automation":{"params":[{"name":"leadStageId","label":"Stage","required":true,"stages":"counting","requiredMessage":"Pick it.","goneMessage":"Gone."}]}}"#,
+        ))
+        .unwrap();
+        assert_eq!((st.params[0].stages.as_deref(), st.params[0].required_message.as_deref(), st.params[0].gone_message.as_deref()), (Some("counting"), Some("Pick it."), Some("Gone.")));
+        assert_eq!(r.one_live_per.as_deref(), Some("productId"));
+        assert_eq!(r.one_live_message.as_deref(), Some("{value} is taken by {automation}."));
+        assert_eq!(r.run_event.as_deref(), Some("LZ_QUAL_RUN"));
+
+        // A trigger that declares none of it: no rules, and its catalog entry is as before.
+        let plain = doc(r#"{"name":"LZ_DEAL_CREATED","automation":{"sentence":"a deal is created","subject":"deal","subjectPath":"dealId","fields":[]}}"#);
+        assert!(trigger_rules(&plain).is_none());
+        assert!(trigger_rules(&doc(r#"{"name":"X"}"#)).is_none());
+        let t = trigger(&plain).unwrap();
+        let keys: Vec<&String> = t.as_object().unwrap().keys().collect();
+        for absent in ["params", "oneLivePer"] {
+            assert!(!keys.iter().any(|k| k.as_str() == absent), "{absent} is not listed for a trigger without it");
+        }
+
+        // What an automation picked.
+        let a = doc(r#"{"trigger":{"key":"LZ_WA_AD_CHAT","params":{"productId":" p1 ","n":7,"none":null,"blank":""}}}"#);
+        assert_eq!(picked(&a, "productId").as_deref(), Some("p1"));
+        assert_eq!(picked(&a, "n").as_deref(), Some("7"));
+        assert_eq!(picked(&a, "none"), None);
+        assert_eq!(picked(&a, "blank"), None);
+        assert_eq!(picked(&a, "missing"), None);
+        assert_eq!(picked(&doc(r#"{"trigger":{"key":"E"}}"#), "productId"), None);
+    }
+
+    #[test]
+    fn a_trigger_that_finishes_stops_and_holds() {
+        let def = doc(
+            r#"{"name":"LZ_WA_AD_CHAT","automation":{"finishAfter":"P1D",
+                "stopWhen":[{"event":"LZ_WA_TAKEOVER","outcome":"TAKEN_OVER","words":"Taken over by {userName}","by":"userName","subjectPath":"dealId"},{"outcome":"NO_EVENT"}],
+                "holds":{"flag":"waAdLead","match":"productId","messaging":["Ns.send"," ",7],"drop":["WA_REPLY"],
+                         "fresh":{"namespace":"Ns","name":"latest"},"waiting":"Waiting for the questions","safety":"PT10M"}}}"#,
+        );
+        let r = trigger_rules(&def).unwrap();
+        assert_eq!(r.finish_after.as_deref(), Some("P1D"));
+        assert_eq!(
+            r.stops,
+            vec![TriggerStop {
+                event: "LZ_WA_TAKEOVER".into(),
+                outcome: Some("TAKEN_OVER".into()),
+                words: Some("Taken over by {userName}".into()),
+                by: Some("userName".into()),
+                subject_path: Some("dealId".into())
+            }],
+            "a stop without an event is left out"
+        );
+        let h = r.holds.clone().unwrap();
+        assert_eq!((h.flag.as_str(), h.matches.as_deref()), ("waAdLead", Some("productId")));
+        assert_eq!(h.messaging, vec!["Ns.send"]);
+        assert_eq!(h.drop, vec!["WA_REPLY"]);
+        assert_eq!(h.fresh, Some(("Ns".into(), "latest".into())));
+        assert_eq!((h.waiting.as_deref(), h.safety.as_deref()), (Some("Waiting for the questions"), Some("PT10M")));
+        let t = trigger(&def).unwrap();
+        assert_eq!(get(&t, "finishAfter").as_str(), Some("P1D"));
+        assert_eq!(get(&t, "holdsWaiting").as_str(), Some("Waiting for the questions"));
+        // A hold without its flag says nothing; each part alone is enough to make rules.
+        assert!(trigger_rules(&doc(r#"{"name":"E","automation":{"holds":{"match":"productId"}}}"#)).is_none());
+        assert!(trigger_rules(&doc(r#"{"name":"E","automation":{"finishAfter":"PT1H"}}"#)).is_some());
+    }
+
+    #[test]
     fn an_action_from_a_function() {
         let declared = action(&doc(
             r#"{"name":"LeadZumpV2.whatsappTemplateSend","automation":{"title":"Send WhatsApp template","sentence":"send the WhatsApp template {template}",
@@ -434,6 +734,18 @@ mod tests {
         };
         assert_eq!(names, vec!["userId:STRING", "text:STRING", "any:ANY"]);
         assert!(action(&doc(r#"{"name":"Ns.plain","definition":{}}"#)).is_none());
+        assert!(!declared.as_object().unwrap().contains_key("ask"), "no ask block, none listed");
+
+        // LZT-3075: an action that asks a question lists its block, and keys of an OBJECT param pass through.
+        let asks = action(&doc(
+            r#"{"name":"LeadZumpV2.autoWaAsk","automation":{"title":"Ask a question on WhatsApp",
+                "params":[{"name":"values","type":"OBJECT","keys":{"namespace":"LeadZumpV2","name":"autoOptTplVars"},"keysFrom":"messageTemplateId"}],
+                "ask":{"event":"LZ_WA_REPLY","question":"questionOutboxId","row":"answerRow","asked":"outboxId","rows":{"namespace":"LeadZumpV2","name":"autoOptAskRows"},"rowsFrom":"messageTemplateId"}}}"#,
+        ))
+        .unwrap();
+        assert_eq!(get(get(&asks, "ask"), "event").as_str(), Some("LZ_WA_REPLY"));
+        let JValue::Array(p) = get(&asks, "params") else { panic!() };
+        assert_eq!(get(&p[0], "keysFrom").as_str(), Some("messageTemplateId"));
     }
 
     #[test]
