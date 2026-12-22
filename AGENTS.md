@@ -1,7 +1,7 @@
 # Working in nocode-saas-rust
 
-Rust replacements for the Java services in `../nocode-saas`, one unit at a time, behaviour-compatible
-with the Java service each replaces. Read this before changing anything.
+The Modlix backend: every service, in Rust. It replaced the Java services in `../nocode-saas`, which are
+retired. Read this before changing anything.
 
 ## Hard rules
 
@@ -9,11 +9,12 @@ with the Java service each replaces. Read this before changing anything.
   working tree. The owner reviews and commits.
 - **Never** deploy, SSH, or touch dev/stage/prod. Everything runs against the local stack.
 - **Never** write Modlix definitions (pages, functions, apps, storages...) straight into MongoDB, and
-  never write rows into the per-tenant `<CLIENT>_<app>` databases directly. Through an API (Java
-  or Rust) on local is fine.
+  never write rows into the per-tenant `<CLIENT>_<app>` databases directly. Through the
+  API on local is fine.
 - Stay inside your crate. `crates/platform` is shared: change it only if your brief says so, and keep
   existing APIs working.
-- Do not edit the Java code in `../nocode-saas` or anything in `../oci-config`.
+- Do not edit the Java code in `../nocode-saas`, or anything in `../oci-config-rust` (the live config of dev,
+  stage and prod) or `../oci-config`.
 - **Do not start sub-agents or background workers** without the coordinator's go. The owner caps
   the whole session at 3-4 agents (usage limits), and parallel live-database suites starve the
   local MySQL (151 connections, ~80-110 already in use by the stack). Do the work yourself, one
@@ -41,7 +42,7 @@ around after use. Check `df -h /System/Volumes/Data` before a big build.
 
 ```
 crates/platform   shared: config, telemetry, health, app runner, http helpers, errors, security
-                  client, cache eviction, upstream resolution, mysql pool, Java hashing, lighthouse shim
+                  client, cache eviction, upstream resolution, mysql pool, Java-compatible hashes, Lighthouse client
 crates/gateway    gateway-rust
 crates/files      files-serve + files-manage (bins in src/bin, everything else in the library)
 crates/ui         ui units
@@ -53,43 +54,51 @@ tools/            run-local.sh, restart-local.sh, local-env.py, smoke.py, the pl
 deploy/           Dockerfiles and example configs (not applied anywhere)
 ```
 
-## How a unit is built
+## How to change a service
 
-1. Read the Java code you replace end to end before writing Rust: controller, service, DAO, the
-   commons base classes it inherits, its config.
-2. Port the behaviour exactly: status codes, headers, JSON field names and shapes, error bodies,
-   cache names, SQL meaning. When Java has a bug, either keep it (and say so in a comment) or fix it
-   and add it to the crate's `DIFFERENCES.md` with the reason. Never change behaviour silently.
-3. Use the platform pieces:
-   - `platform::config::load::<YourConfig>("<binary>")`, struct with `#[serde(default)]` sections,
-     reusing `ServerConfig`, `TelemetryConfig`, `RegistryConfig`, `RedisConfig`, `SecurityConfig`,
-     `MySqlConfig`.
-   - `platform::telemetry::init`, `platform::health::Health` (add readiness checks),
+Java is retired (production since 2 November 2026). There is no Java service to compare with: the behaviour to
+protect is what the Rust units do today, because stored apps, pages and functions rely on it.
+
+1. **Read before writing.** Follow the request through the unit you change: route, service, SQL or Mongo query,
+   and its tests. Read the crate's `DIFFERENCES.md`: it explains behaviour that looks like a mistake and is not.
+   `../nocode-saas` may be read as history, to learn why something is the way it is.
+2. **Keep the contract.** Status codes, headers, JSON field names and shapes, error bodies and cache names stay as
+   they are unless the task is to change them. Then find the callers first (nocode-ui, nocode-ai, `modlix-apps`,
+   other crates), and say in your report what changes for them. Never change behaviour silently.
+3. **Reproduce first.** For a bug, write the test that fails, then the fix.
+4. **Use the platform pieces:**
+   - Config: `platform::config::load::<YourConfig>("<binary>")`, a struct with `#[serde(default)]` sections, reusing
+     `ServerConfig`, `TelemetryConfig`, `RegistryConfig`, `RedisConfig`, `SecurityConfig`, `MySqlConfig`. A new key
+     needs a default that works, since dev, stage and prod get theirs separately.
+   - Start-up: `platform::telemetry::init`, `platform::health::Health` (add readiness checks),
      `platform::app::Service { .. }.run(router)`.
-   - Responses carry their Spring route pattern via `platform::http::with_route(resp, "/api/...")`
-     so metrics label by route.
-   - Errors: `platform::error::{AppError, AppResult}` (Java's `GenericException` JSON shape).
-   - Caller identity: `platform::security::{CallerContext, SecurityClient}`.
-   - Cache: `platform::cache::CacheService` with prefix `cmn` (the effective Java prefix for every
-     service: `application-<profile>.yml` outranks the per-service yml), so Java evictions reach
-     Rust and Rust evictions reach Java (`evict_all_everywhere`). Check what Java really publishes
-     on `evictionChannel` before relying on a cache name.
-   - Other services: `platform::upstream::Upstream` (`lighthouse:<APP>` or base URLs).
-4. Unit tests for every non-trivial rule, using values observed from the running Java service.
-5. Java is retired (2026-10-19): the parity scripts that compared Rust with it are gone. A
-   behaviour change against what Java did still gets its `DIFFERENCES.md` entry.
+   - Responses carry their route pattern through `platform::http::with_route(resp, "/api/...")`, so metrics group
+     by route.
+   - Errors: `platform::error::{AppError, AppResult}`. Never put a URL's query, a token or a password in an error
+     or a log line.
+   - Caller: `platform::security::{CallerContext, SecurityClient}`. Every new route checks who is calling: the
+     authority it needs, and whether that caller may act for that client.
+   - Cache: `platform::cache::CacheService`, prefix `cmn`. A write evicts what it changed with
+     `evict_all_everywhere`, so every running instance drops it.
+   - Other services: `platform::upstream::Upstream` with `lighthouse:<APP>`, never a fixed host.
+5. **Database changes** follow `sql/README.md`: a new numbered file, add first and remove in a later release, a
+   rollback file beside it, and never edit a file that is already on master.
+6. **Test.** Unit tests for every rule that is not obvious, and one for each bug fixed. `cargo test -p <crate>` runs
+   without the stack; tests marked `#[ignore]` need the local databases or stack and say which. Then build the unit,
+   `foreman-stack svc restart rust-<unit>`, and try the real request on local.
+7. **`DIFFERENCES.md`** still gets an entry, with the reason, when a change departs from what Java did.
 
 ## The local stack
 
 | What | Where |
 |---|---|
-| security / ui / files / core (Java) | `localhost:8001` / `8002` / `8003` / `8005` |
-| Spring gateway | `localhost:8080` |
-| config server / lighthouse | `localhost:8888` / `localhost:9999/eureka/` |
+| gateway | `localhost:8080` (`gateway-rust`) |
+| units | `localhost:81xx`, listed at the end of this section; `foreman-stack status` shows what runs |
+| Lighthouse (registry and config server) | `localhost:8761` and `localhost:8762`, a pair |
 | MySQL | `127.0.0.1:3306`, `root` / `[units.database] password` in config/local.toml |
 | MongoDB | `mongodb://localhost:27017`, no auth (`ui`, `core` databases) |
 | Redis | `[units.redis] url` in `config/local.toml` |
-| Java config values | `curl -s localhost:8888/<service>/default` (JSON; do not print secrets) |
+| Config values of a unit | `config/<unit>.toml` with `config/local.toml` merged in, served by Lighthouse (do not print secrets) |
 
 Signing in locally (allowed on local, any time): every local user's password is `Pass@1234`.
 `Authorization: Basic base64("142:Pass@1234")` with headers `clientCode: SYSTEM`,
@@ -118,4 +127,4 @@ gateway 8080 from config/gateway-rust-allrust.toml).
 
 - Match the existing code: doc comments explain why, in plain sentences; no commented-out code.
 - `anyhow` inside, `AppError` at the HTTP edge. No `unwrap()` on anything that can fail at runtime.
-- Keep functions small enough to read; port Java structure only where it helps the reader.
+- Keep functions small enough to read.
