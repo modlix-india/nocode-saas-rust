@@ -653,6 +653,33 @@ async fn a_due_one_off_is_raised_with_its_data_and_closed_on_success() {
 
 #[tokio::test]
 #[ignore = "needs the local stack: CORE_LOCAL_STACK=1 and config/local.toml"]
+async fn a_one_off_sweep_raises_due_one_offs_and_leaves_the_schedules_to_the_pass() {
+    // LZT-3047: between full passes the one-offs alone are swept, so a due one-off goes out
+    // within `oneoff.tick_ms` while a recurring tick waits for the next full pass.
+    on_scratch(|h| async move {
+        let tick = "nightlyCleanup";
+        let every = EventSchedule { cron: Some("* * * * *".into()), ..Default::default() };
+        h.store_definition("FIN", tick, every.clone()).await;
+        h.definitions.put("FIN", tick, every);
+        let a = h.instance();
+        h.schedule(&a, "FIN", false, "reply-1", h.now() + 3_000, json!({"dealId": "d1"})).await;
+        let r = a.scheduler.one_off_pass().await.unwrap();
+        assert_eq!((r.one_offs_raised, r.raised), (0, 0), "not due yet");
+        h.advance(4);
+        let r = a.scheduler.one_off_pass().await.unwrap();
+        assert_eq!((r.one_offs_raised, r.raised), (1, 0));
+        assert_eq!(h.events.of("FIN", REMIND).len(), 1);
+        assert!(h.events.of("FIN", tick).is_empty(), "the sweep claims no recurring tick");
+        assert!(h.ticks("FIN", tick).await.is_empty());
+        let r = a.scheduler.pass().await.unwrap();
+        assert_eq!((r.one_offs_raised, r.raised), (0, 1), "the full pass still runs the schedule");
+        assert_eq!(h.events.of("FIN", tick).len(), 1);
+    })
+    .await;
+}
+
+#[tokio::test]
+#[ignore = "needs the local stack: CORE_LOCAL_STACK=1 and config/local.toml"]
 async fn a_failure_retries_with_doubling_backoff_then_fails() {
     on_scratch(|h| async move {
         let a = h.instance();
