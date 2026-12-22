@@ -52,8 +52,9 @@
 //! - **Stop events of the trigger** (`stopWhen`): every run of the trigger hears them, whatever its
 //!   own "Stop when" says, and ends with their outcome and words ("Taken over by {userName}").
 //! - **A reply that is not an answer** (its row says [`super::NONE_ROW`], or "other" with no such row):
-//!   the question stays open; the first time, the action `reply.notAnswer` runs (a nudge and the
-//!   question again, whose message ids `copies` then answer it too).
+//!   the question stays open and, each time, the action `reply.notAnswer` runs (the question again,
+//!   whose message ids `copies` then answer it too). The action is told how many such replies the
+//!   question has had (`notAnswers`), so an app can cap the repeats itself.
 //! - **A hold** (the trigger's `holds`, [`HoldRule`]): while a run of that trigger goes on for a
 //!   record, other automations that message the person wait as held runs, and start once it ends.
 //! - Actions are told how the walk came about (`cause`: start, event, wake, retry, release) and the
@@ -237,7 +238,7 @@ pub struct Asked {
     /// The reminder ran (LZT-3078): once per question.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reminded: bool,
-    /// Replies that were not an answer (LZT-3077); only the first sends the nudge.
+    /// Replies that were not an answer (LZT-3077); each one runs `reply.notAnswer`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub not_answers: u32,
     /// The ids of the question asked again (LZT-3077): a tap on one answers it too.
@@ -1196,6 +1197,7 @@ impl Engine {
         params.insert("question".into(), json!(run.asks.get(node).map(|a| a.question.clone())));
         params.insert("step".into(), json!(node));
         params.insert("stepTitle".into(), json!(step_title(n, node)));
+        params.insert("notAnswers".into(), json!(run.asks.get(node).map(|a| a.not_answers).unwrap_or(0)));
         if let Some(r) = reason {
             params.insert("reason".into(), json!(r));
         }
@@ -1601,13 +1603,13 @@ impl Engine {
         Ok(true)
     }
 
-    /// A reply to an open question that is not an answer (LZT-3077): counted, and the first time the
-    /// question's `reply.notAnswer` runs (a nudge, and the question again: the id its output gives at
-    /// `reply.asked` answers the question too). False when another delivery moved the run on.
+    /// A reply to an open question that is not an answer (LZT-3077): counted, and each time the
+    /// question's `reply.notAnswer` runs (the question again: the id its output gives at `reply.asked`
+    /// answers the question too). The owner's rule of 22 Dec: every such reply gets the question again,
+    /// not only the first. False when another delivery moved the run on.
     async fn not_an_answer(&self, run: &mut Run, node: &str, data: &Value, now: i64) -> Result<bool, CoreError> {
         let reply = run.node(node).and_then(|n| n.get("reply")).and_then(Value::as_object).cloned().unwrap_or_default();
         let what = reply_field(&reply, data, "text").map(|v| text_of(&v)).or_else(|| data.get("type").map(text_of)).unwrap_or_default();
-        let first = run.asks.get(node).is_some_and(|a| a.not_answers == 0);
         if let Some(a) = run.asks.get_mut(node) {
             a.not_answers += 1;
         }
@@ -1615,21 +1617,19 @@ impl Engine {
         if !self.save(run).await? {
             return Ok(false);
         }
-        if first {
-            match self.question_action(run, node, "notAnswer", None).await {
-                Some(Ok(out)) => {
-                    let copy = reply.get("asked").map(text_of).and_then(|f| lookup(&out, f.trim()).map(text_of)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
-                    if let (Some(c), Some(a)) = (copy, run.asks.get_mut(node)) {
-                        a.copies.push(c);
-                        self.save(run).await?;
-                    }
-                }
-                Some(Err(e)) => {
-                    self.log(run, node, "NOT_ANSWER", self.now(), None, Some(e.text()));
+        match self.question_action(run, node, "notAnswer", None).await {
+            Some(Ok(out)) => {
+                let copy = reply.get("asked").map(text_of).and_then(|f| lookup(&out, f.trim()).map(text_of)).map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+                if let (Some(c), Some(a)) = (copy, run.asks.get_mut(node)) {
+                    a.copies.push(c);
                     self.save(run).await?;
                 }
-                None => {}
             }
+            Some(Err(e)) => {
+                self.log(run, node, "NOT_ANSWER", self.now(), None, Some(e.text()));
+                self.save(run).await?;
+            }
+            None => {}
         }
         Ok(true)
     }
