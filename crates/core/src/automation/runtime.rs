@@ -185,6 +185,49 @@ impl MongoRuns {
         }
         Ok((out, total))
     }
+
+    /// Each automation's counts over all of the client's runs (LZT-3119), test runs left out:
+    /// `{automation: {lastRun, runs, failures}}`, `lastRun` the newest run kept, `runs` and
+    /// `failures` the runs started at `since` or later. The list page read these from the newest
+    /// 200 runs of the whole app, so one busy automation hid the others' runs.
+    pub async fn stats(&self, app: &str, client: &str, since: i64) -> Result<Map<String, Value>, CoreError> {
+        self.ensure_indexes().await?;
+        let mut cursor = self.coll().aggregate(stats_pipeline(app, client, since)).await.map_err(mongo_error)?;
+        let mut out = Map::new();
+        while cursor.advance().await.map_err(mongo_error)? {
+            let d = cursor.deserialize_current().map_err(mongo_error)?;
+            if let Some((name, counts)) = stats_row(&d) {
+                out.insert(name, counts);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The aggregation behind [`MongoRuns::stats`].
+pub fn stats_pipeline(app: &str, client: &str, since: i64) -> Vec<Document> {
+    let recent = doc! {"$gte": ["$createdAt", since]};
+    vec![
+        doc! {"$match": {"appCode": app, "clientCode": client, "test": {"$ne": true}}},
+        doc! {"$group": {
+            "_id": "$automation",
+            "lastRun": {"$max": "$createdAt"},
+            "runs": {"$sum": {"$cond": [recent.clone(), 1, 0]}},
+            "failures": {"$sum": {"$cond": [{"$and": [recent, {"$eq": ["$status", "FAILED"]}]}, 1, 0]}},
+        }},
+    ]
+}
+
+/// One `$group` row of [`stats_pipeline`] as `(automation, {lastRun, runs, failures})`.
+pub fn stats_row(d: &Document) -> Option<(String, Value)> {
+    let name = d.get_str("_id").ok().filter(|n| !n.is_empty())?.to_string();
+    let int = |k: &str| match d.get(k) {
+        Some(mongodb::bson::Bson::Int64(n)) => *n,
+        Some(mongodb::bson::Bson::Int32(n)) => i64::from(*n),
+        Some(mongodb::bson::Bson::Double(n)) => *n as i64,
+        _ => 0,
+    };
+    Some((name, json!({"lastRun": int("lastRun"), "runs": int("runs"), "failures": int("failures")})))
 }
 
 #[async_trait]
@@ -850,6 +893,27 @@ mod tests {
         run.title = Some("  ".into());
         assert_eq!(automation_of(&run)["title"], "notifyNewOwner");
         assert_eq!(render(json!({"trigger": {"name": "Asha Rao"}})), "to you, deal **Asha Rao**");
+    }
+
+    #[test]
+    fn the_counts_per_automation() {
+        let p = stats_pipeline("leadzumptwo", "FIN", 1_000);
+        assert_eq!(p.len(), 2);
+        assert_eq!(p[0], doc! {"$match": {"appCode": "leadzumptwo", "clientCode": "FIN", "test": {"$ne": true}}});
+        let g = p[1].get_document("$group").unwrap();
+        assert_eq!(g.get_str("_id").unwrap(), "$automation");
+        assert_eq!(g.get_document("lastRun").unwrap(), &doc! {"$max": "$createdAt"}, "the newest run, however old");
+        assert_eq!(g.get_document("runs").unwrap(), &doc! {"$sum": {"$cond": [{"$gte": ["$createdAt", 1_000_i64]}, 1, 0]}});
+        assert_eq!(
+            g.get_document("failures").unwrap(),
+            &doc! {"$sum": {"$cond": [{"$and": [{"$gte": ["$createdAt", 1_000_i64]}, {"$eq": ["$status", "FAILED"]}]}, 1, 0]}}
+        );
+
+        let row = doc! {"_id": "notifyNewOwner", "lastRun": 1_700_i64, "runs": 54_i32, "failures": 1_i32};
+        assert_eq!(stats_row(&row), Some(("notifyNewOwner".into(), json!({"lastRun": 1_700, "runs": 54, "failures": 1}))));
+        assert_eq!(stats_row(&doc! {"_id": "old", "lastRun": 5_i64, "runs": 0_i32, "failures": 0_i32}).unwrap().1["runs"], 0);
+        assert_eq!(stats_row(&doc! {"_id": "", "runs": 1_i32}), None);
+        assert_eq!(stats_row(&doc! {"_id": null, "runs": 1_i32}), None);
     }
 
     #[test]
