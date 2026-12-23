@@ -1,6 +1,7 @@
 //! core-exec's automation routes (Rust only): a client's runs, stopping one, and a test run.
 //!
 //! - `GET  /api/core/eventRuns/automations?appCode=&automation=&subject=&status=&page=&size=`
+//! - `GET  /api/core/eventRuns/automations/stats?appCode=&days=` (LZT-3119)
 //! - `GET  /api/core/eventRuns/automations/{id}`
 //! - `POST /api/core/eventRuns/automations/{id}/cancel`
 //! - `POST /api/core/eventRuns/automations/test` with `{ automation: {...}, trigger: {...} }`
@@ -44,6 +45,10 @@ pub const AUTOMATION_UPDATE: &str = "Authorities.Automation_UPDATE";
 const MAX_PAGE_SIZE: i64 = 200;
 const LIST: &str = "/api/core/eventRuns/automations";
 const TEST: &str = "/api/core/eventRuns/automations/test";
+const STATS: &str = "/api/core/eventRuns/automations/stats";
+/// The days `stats` counts by default, and at most: runs are kept 90 days.
+const STATS_DAYS: i64 = 30;
+const DAY_MS: i64 = 86_400_000;
 
 /// What the routes run on; set once by core-exec.
 #[derive(Clone)]
@@ -57,6 +62,7 @@ pub struct Services {
 pub fn router() -> Router<AppState> {
     Router::new()
         .route(LIST, get(list))
+        .route(STATS, get(stats))
         .route("/api/core/eventRuns/automations/{id}", get(read))
         .route("/api/core/eventRuns/automations/{id}/cancel", post(cancel))
         .route(TEST, post(test))
@@ -156,6 +162,44 @@ async fn list(State(st): State<AppState>, RawQuery(raw): RawQuery, h: HeaderMap)
     }
     .await;
     finish(r, R)
+}
+
+/// `GET /api/core/eventRuns/automations/stats?appCode=&clientCode=&days=` (LZT-3119): each
+/// automation's runs and failures in the last `days` (30 by default, 1 to 90) and its newest run,
+/// counted over all of the client's runs, test runs left out:
+/// `{ days, since, automations: { <name>: { lastRun, runs, failures } } }`. An automation
+/// without a kept run is not named.
+async fn stats(State(st): State<AppState>, RawQuery(raw): RawQuery, h: HeaderMap) -> Response {
+    const R: &str = STATS;
+    let r = async {
+        let ctx = match caller(&st, &h, AUTOMATION_READ).await {
+            Ok(c) => c,
+            Err(r) => return r,
+        };
+        let s = match services(&st) {
+            Ok(s) => s,
+            Err(r) => return Ok(r),
+        };
+        let q = query_params(raw.as_deref());
+        let Some(app) = param(&q, "appCode").map(str::to_string).or_else(|| ctx.app_code.clone()) else {
+            return Ok(coded(StatusCode::BAD_REQUEST, "Say which app's runs to count (appCode)."));
+        };
+        let client = match client_of(&ctx, param(&q, "clientCode")) {
+            Ok(c) => c,
+            Err(r) => return Ok(r),
+        };
+        let days = stats_days(param(&q, "days"));
+        let since = chrono::Utc::now().timestamp_millis() - days * DAY_MS;
+        let automations = s.runs.stats(&app, &client, since).await?;
+        Ok(json_response(&json!({ "days": days, "since": since, "automations": automations })))
+    }
+    .await;
+    finish(r, R)
+}
+
+/// The days `stats` counts: `days` when it is a whole number, held to 1 to 90.
+fn stats_days(asked: Option<&str>) -> i64 {
+    asked.and_then(|d| d.trim().parse::<i64>().ok()).unwrap_or(STATS_DAYS).clamp(1, super::runtime::RUN_RETENTION_DAYS)
 }
 
 /// The stages of the `ASK` steps of a run's `flow`, `{id: name}` (LZT-3079), with the names the
@@ -511,6 +555,16 @@ mod tests {
         assert_eq!(words.name("trigger.stage", "3154").as_deref(), Some("Fresh"));
         assert_eq!(words.name("trigger.status", "3154"), None);
         assert!(option_names(&json!("nope")).is_empty());
+    }
+
+    #[test]
+    fn the_days_stats_counts() {
+        assert_eq!(stats_days(None), 30);
+        assert_eq!(stats_days(Some("7")), 7);
+        assert_eq!(stats_days(Some(" 14 ")), 14);
+        assert_eq!(stats_days(Some("0")), 1);
+        assert_eq!(stats_days(Some("400")), 90);
+        assert_eq!(stats_days(Some("week")), 30);
     }
 
     #[test]
