@@ -8,11 +8,14 @@
 //! - `CoreServices.Report.ViewTypes()`: the "Show me" shape rules ([`shape`]) for the UI's picker.
 //! - `CoreServices.Report.Pdf(document)` (P1b): the caller's dashboard or widget as a PDF through
 //!   the pdf-render sidecar ([`pdf`]), answered as a `data:application/pdf;base64,` URL.
+//!   Its charts are a PNG the browser drew, or a chart spec drawn here as SVG ([`chart_svg`],
+//!   ADZ-2749) so a scheduled PDF needs no screen.
 //!
 //! Run, Validate and Pdf are reachable only inside a KIRun definition (an app's `reportRun` /
 //! `reportPdf` wrapper, which adds the row scope and decides who may export), like the storages
 //! they read: a direct execute call is refused.
 
+pub mod chart_svg;
 pub mod exec;
 pub mod pdf;
 pub mod period;
