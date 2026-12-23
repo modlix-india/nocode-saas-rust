@@ -101,19 +101,48 @@ fn truth(v: Option<&Value>) -> Option<bool> {
     }
 }
 
-/// Ordering of two values: as numbers when both are, else as texts (ISO dates order as texts).
+/// Text that does not read as a number.
+fn is_text(v: &Value) -> bool {
+    matches!(v, Value::String(_)) && number(v).is_none()
+}
+
+fn is_date_only(v: &Value) -> bool {
+    matches!(v, Value::String(s) if chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok())
+}
+
+const DAY_MS: i64 = 86_400_000;
+
+/// Two values as points in time, when at least one is non-numeric text and both read as
+/// [`instant`]s (LZT-2783): the editor saves a date as epoch seconds, while time fields ("Read at",
+/// "Deal expires on") arrive as ISO text, a date-time without a zone being UTC. When either side is
+/// a date alone, both are taken as their UTC day, so "is 2026-12-09" holds all day and "after
+/// 2026-12-09" starts on the 10th. Two numbers are never times here; they compare as numbers.
+fn times(a: &Value, b: &Value) -> Option<(i64, i64)> {
+    if !is_text(a) && !is_text(b) {
+        return None;
+    }
+    let (x, y) = (instant(a)?, instant(b)?);
+    Some(if is_date_only(a) || is_date_only(b) { (x.div_euclid(DAY_MS), y.div_euclid(DAY_MS)) } else { (x, y) })
+}
+
+/// Ordering of two values: as numbers when both are, as times when one is a date text and both
+/// read as times, else as texts.
 fn compare(a: &Value, b: &Value) -> std::cmp::Ordering {
     match (number(a), number(b)) {
         (Some(x), Some(y)) => x.partial_cmp(&y).unwrap_or(std::cmp::Ordering::Equal),
-        _ => text_of(a).cmp(&text_of(b)),
+        _ => match times(a, b) {
+            Some((x, y)) => x.cmp(&y),
+            None => text_of(a).cmp(&text_of(b)),
+        },
     }
 }
 
 fn equal(a: &Value, b: &Value) -> bool {
     match (number(a), number(b)) {
         (Some(x), Some(y)) => x == y,
-        _ => match (truth(Some(a)), truth(Some(b))) {
-            (Some(x), Some(y)) => x == y,
+        _ => match (times(a, b), truth(Some(a)), truth(Some(b))) {
+            (Some((x, y)), _, _) => x == y,
+            (None, Some(x), Some(y)) => x == y,
             _ => text_of(a) == text_of(b),
         },
     }
@@ -438,6 +467,53 @@ mod tests {
         ]})));
         assert!(!h(json!({"operator": "AND", "negate": true, "conditions": [{"field": "trigger.dealId", "operator": "IS_NOT_NULL"}]})));
         assert!(!h(json!({"field": "trigger.dealId", "operator": "NO_SUCH"})));
+
+        // LZT-2783: a time field is ISO text (no zone = UTC), the editor's value is epoch seconds.
+        let t = json!({"trigger": {"readAt": "2026-12-09T12:10:00", "expiresOn": "2026-12-09", "n": 1_796_818_200_i64, "amount": "1500", "name": "Asha"}});
+        let ht = |v: Value| holds(Some(&v), &t);
+        let noon: i64 = 1_796_818_200; // 2026-12-09T12:10:00Z
+        let day: i64 = 1_796_774_400; // 2026-12-09T00:00:00Z
+        let leaf = |f: &str, op: &str, v: Value| json!({"field": f, "operator": op, "value": v});
+        // after, before
+        assert!(ht(leaf("trigger.readAt", "GREATER_THAN", json!(noon - 60))));
+        assert!(!ht(leaf("trigger.readAt", "GREATER_THAN", json!(noon + 60))));
+        assert!(ht(leaf("trigger.readAt", "LESS_THAN", json!(noon + 60))), "text order would say \"2026...\" > \"1796...\"");
+        assert!(ht(leaf("trigger.readAt", "LESS_THAN", json!((noon + 60).to_string()))), "epoch seconds as numeric text");
+        assert!(!ht(leaf("trigger.readAt", "LESS_THAN", json!(noon - 60))));
+        assert!(ht(leaf("trigger.readAt", "GREATER_THAN_EQUAL", json!(noon))));
+        assert!(ht(leaf("trigger.readAt", "LESS_THAN_EQUAL", json!(noon))));
+        // between
+        assert!(ht(json!({"field": "trigger.readAt", "operator": "BETWEEN", "value": noon - 3600, "toValue": noon + 3600})));
+        assert!(ht(json!({"field": "trigger.readAt", "operator": "BETWEEN", "value": (noon - 3600).to_string(), "toValue": (noon + 3600).to_string()})));
+        assert!(!ht(json!({"field": "trigger.readAt", "operator": "BETWEEN", "value": noon + 60, "toValue": noon + 3600})));
+        // is, is not, one of; epoch milliseconds too
+        assert!(ht(leaf("trigger.readAt", "EQUALS", json!(noon))));
+        assert!(ht(leaf("trigger.readAt", "EQUALS", json!(noon * 1000))));
+        assert!(!ht(leaf("trigger.readAt", "EQUALS", json!(noon + 1))));
+        assert!(ht(leaf("trigger.readAt", "NOT_EQUALS", json!(noon + 1))));
+        assert!(ht(leaf("trigger.readAt", "IN", json!(format!("1, {noon}")))));
+        assert!(ht(leaf("trigger.readAt", "EQUALS", json!("2026-12-09T17:40:00+05:30"))));
+        // a date alone compares by UTC day, on either side
+        assert!(ht(leaf("trigger.expiresOn", "EQUALS", json!(noon))));
+        assert!(ht(leaf("trigger.expiresOn", "EQUALS", json!(day))));
+        assert!(!ht(leaf("trigger.expiresOn", "EQUALS", json!(day - 1))));
+        assert!(ht(leaf("trigger.expiresOn", "GREATER_THAN", json!(day - 1))));
+        assert!(!ht(leaf("trigger.expiresOn", "GREATER_THAN", json!(noon))), "after the 9th starts on the 10th");
+        assert!(ht(leaf("trigger.expiresOn", "LESS_THAN", json!(day + 86_400))));
+        assert!(ht(json!({"field": "trigger.expiresOn", "operator": "BETWEEN", "value": day - 8 * 86_400, "toValue": noon})));
+        assert!(ht(leaf("trigger.readAt", "EQUALS", json!("2026-12-09"))));
+        assert!(ht(leaf("trigger.readAt", "GREATER_THAN", json!("2026-12-08"))));
+        assert!(!ht(leaf("trigger.readAt", "LESS_THAN", json!("2026-12-09"))));
+        // numbers stay numbers, texts stay texts
+        assert!(ht(leaf("trigger.n", "EQUALS", json!(noon.to_string()))));
+        assert!(!ht(leaf("trigger.n", "EQUALS", json!(noon * 1000))), "two numbers are never read as times");
+        assert!(ht(leaf("trigger.amount", "GREATER_THAN", json!(999))));
+        assert!(ht(leaf("trigger.amount", "EQUALS", json!(1500))));
+        assert!(ht(leaf("trigger.amount", "LESS_THAN", json!("2000"))));
+        assert!(ht(leaf("trigger.name", "GREATER_THAN", json!("Aaron"))));
+        assert!(ht(leaf("trigger.name", "LESS_THAN", json!("Bob"))));
+        assert!(!ht(leaf("trigger.name", "EQUALS", json!("asha"))));
+        assert!(!ht(leaf("trigger.name", "LESS_THAN", json!(5))));
     }
 
 
@@ -548,6 +624,8 @@ mod tests {
         assert_eq!(instant(&json!("2026-11-21T10:00:00Z")), Some(1_795_255_200_000));
         assert_eq!(instant(&json!("2026-11-21T15:30:00+05:30")), Some(1_795_255_200_000));
         assert_eq!(instant(&json!("2026-11-21")), Some(1_795_219_200_000));
+        assert_eq!(instant(&json!("2026-12-09T12:10:00")), Some(1_796_818_200_000), "no zone is UTC");
+        assert_eq!(instant(&json!("1796818200")), Some(1_796_818_200_000));
         assert_eq!(instant(&json!("someday")), None);
         assert_eq!(instant(&Value::Null), None);
     }

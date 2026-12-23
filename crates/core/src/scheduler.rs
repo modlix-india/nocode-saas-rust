@@ -68,6 +68,10 @@ pub struct EventSchedulerSettings {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OneOffSettings {
+    /// How often one-offs alone are swept between the full passes (LZT-3047: a WhatsApp reply
+    /// waits on a one-off, and a 30 s pass made it wait up to 30 s more). The recurring schedules
+    /// keep `tick_ms`. 0, or anything not shorter than `tick_ms`, sweeps them with the full pass only.
+    pub tick_ms: i64,
     pub batch_size: i32,
     pub max_attempts: i32,
     pub backoff_base_seconds: i64,
@@ -95,7 +99,7 @@ impl Default for EventSchedulerSettings {
 
 impl Default for OneOffSettings {
     fn default() -> Self {
-        Self { batch_size: 200, max_attempts: 5, backoff_base_seconds: 30, backoff_max_seconds: 3600, retention_days: 7 }
+        Self { tick_ms: 5_000, batch_size: 200, max_attempts: 5, backoff_base_seconds: 30, backoff_max_seconds: 3600, retention_days: 7 }
     }
 }
 
@@ -120,6 +124,18 @@ impl EventSchedulerSettings {
     }
 
     /// Wait before attempt `attempts + 1`: the base doubled per attempt made, capped.
+    /// The wait between one-off sweeps, and how many of them fit in one full pass's wait: the
+    /// full pass runs every `per_pass`-th sweep. Without a shorter one-off tick it is the full
+    /// pass alone (`(tick_ms, 1)`).
+    pub fn sweep_plan(&self) -> (i64, i64) {
+        let full = self.tick_ms.max(1);
+        let quick = self.oneoff.tick_ms;
+        if quick <= 0 || quick >= full {
+            return (full, 1);
+        }
+        (quick, (full + quick - 1) / quick)
+    }
+
     pub fn one_off_backoff(&self, attempts: i32) -> TimeDelta {
         let base = self.oneoff.backoff_base_seconds.max(1);
         let shift = attempts.wrapping_sub(1).clamp(0, 30);
@@ -1283,7 +1299,7 @@ mod tests {
         assert!(s.enabled);
         assert_eq!((s.tick_ms, s.lease_seconds, s.catch_up_window_minutes, s.clients_refresh_seconds), (30_000, 900, 1500, 300));
         assert_eq!((s.run_retention_days, s.concurrency, s.run_concurrency), (3, 16, 4));
-        assert_eq!(s.oneoff, OneOffSettings { batch_size: 200, max_attempts: 5, backoff_base_seconds: 30, backoff_max_seconds: 3600, retention_days: 7 });
+        assert_eq!(s.oneoff, OneOffSettings { tick_ms: 5_000, batch_size: 200, max_attempts: 5, backoff_base_seconds: 30, backoff_max_seconds: 3600, retention_days: 7 });
         let read: EventSchedulerSettings = serde_json::from_value(json!({"tick_ms": 1000, "oneoff": {"max_attempts": 3}})).unwrap();
         assert_eq!(read.tick_ms, 1000);
         assert_eq!(read.oneoff.max_attempts, 3);
@@ -1293,6 +1309,23 @@ mod tests {
         assert_eq!(core.core.scheduler, EventSchedulerSettings::default());
         core.core.scheduler.oneoff.max_attempts = 0;
         assert_eq!(core.core.scheduler.oneoff.max_attempts, 0);
+    }
+
+    #[test]
+    fn one_offs_are_swept_between_the_full_passes() {
+        let mut s = EventSchedulerSettings::default();
+        assert_eq!(s.sweep_plan(), (5_000, 6), "every 5 s, the full pass every 6th sweep (30 s)");
+        s.oneoff.tick_ms = 7_000;
+        assert_eq!(s.sweep_plan(), (7_000, 5), "the full pass at the first sweep at or past 30 s");
+        s.oneoff.tick_ms = 0;
+        assert_eq!(s.sweep_plan(), (30_000, 1), "off: the full pass alone, as before");
+        s.oneoff.tick_ms = 30_000;
+        assert_eq!(s.sweep_plan(), (30_000, 1), "not shorter than the pass: the full pass alone");
+        s.oneoff.tick_ms = -1;
+        s.tick_ms = 0;
+        assert_eq!(s.sweep_plan(), (1, 1));
+        let read: EventSchedulerSettings = serde_json::from_value(json!({"oneoff": {"tick_ms": 2000}})).unwrap();
+        assert_eq!((read.tick_ms, read.oneoff.tick_ms, read.oneoff.batch_size), (30_000, 2000, 200));
     }
 
     #[test]

@@ -335,10 +335,45 @@ impl EventScheduler {
             tracing::error!("Scheduler indexes could not be created; no schedule runs until they are: {e}");
         }
         tokio::time::sleep(std::time::Duration::from_millis(self.settings.initial_delay_ms.max(0) as u64)).await;
+        // LZT-3047: between two full passes, one-offs alone every `oneoff.tick_ms`.
+        let (wait, per_pass) = self.settings.sweep_plan();
+        let mut n: i64 = 0;
         loop {
-            self.on_schedule().await;
-            tokio::time::sleep(std::time::Duration::from_millis(self.settings.tick_ms.max(1) as u64)).await;
+            if n % per_pass == 0 {
+                self.on_schedule().await;
+            } else {
+                self.on_one_offs().await;
+            }
+            n = n.wrapping_add(1);
+            tokio::time::sleep(std::time::Duration::from_millis(wait as u64)).await;
         }
+    }
+
+    /// A sweep of the due one-offs only, between full passes; skipped while a pass runs here.
+    pub async fn on_one_offs(&self) {
+        if !self.settings.enabled || self.pass_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        match self.one_off_pass().await {
+            Ok(r) if r.anything() => tracing::info!("Scheduler one-off sweep on {}: {r}", self.instance_id),
+            Ok(_) => {}
+            Err(e) => tracing::error!("Scheduler one-off sweep failed on {}: {e}", self.instance_id),
+        }
+        self.pass_running.store(false, Ordering::SeqCst);
+    }
+
+    /// The one-off half of [`Self::pass`]: claims and raises the due one-offs, nothing recurring.
+    pub async fn one_off_pass(&self) -> Result<PassReport, CoreError> {
+        let now = (self.clock)();
+        let counts = Counts::default();
+        let done = async {
+            self.store.ensure_indexes().await?;
+            self.due_one_offs(now, &counts).await
+        }
+        .await;
+        let report = counts.report();
+        report.record(done.is_ok());
+        done.map(|()| report)
     }
 
     /// `onSchedule`: one pass unless one is already running here.

@@ -126,13 +126,53 @@ async fn list(State(st): State<AppState>, RawQuery(raw): RawQuery, h: HeaderMap)
         let page = param(&q, "page").and_then(|p| p.parse::<u64>().ok()).unwrap_or(0);
         let size = param(&q, "size").and_then(|p| p.parse::<i64>().ok()).unwrap_or(20).clamp(1, MAX_PAGE_SIZE);
         let (runs, total) = s.runs.list(&app, &client, param(&q, "automation"), param(&q, "subject"), param(&q, "status"), page, size).await?;
+        // LZT-3079: each run's question stages by their names now, so a rename shows on the record.
+        let mut current: HashMap<(String, bool), Option<Value>> = HashMap::new();
+        for r in &runs {
+            let k = (r.automation.clone(), r.draft);
+            if !current.contains_key(&k) {
+                let a = s.engine.automations.named(&app, &client, r.draft, &r.automation).await.unwrap_or_else(|e| {
+                    tracing::warn!("Automation {} could not be read for its stage names: {}", r.automation, e.text());
+                    None
+                });
+                current.insert(k, a);
+            }
+        }
+        let content: Vec<Value> = runs
+            .iter()
+            .map(|r| {
+                let mut v = run_json(r);
+                let now = current.get(&(r.automation.clone(), r.draft)).cloned().flatten();
+                if let Value::Object(m) = &mut v {
+                    m.insert("stageNames".into(), Value::Object(stage_names(&r.flow, now.as_ref())));
+                }
+                v
+            })
+            .collect();
         Ok(json_response(&json!({
-            "content": runs.iter().map(run_json).collect::<Vec<_>>(),
+            "content": content,
             "page": page, "size": size, "totalElements": total,
         })))
     }
     .await;
     finish(r, R)
+}
+
+/// The stages of the `ASK` steps of a run's `flow`, `{id: name}` (LZT-3079), with the names the
+/// automation `now` gives the same ids, so a stage renamed after the run started shows renamed.
+pub fn stage_names(flow: &Value, now: Option<&Value>) -> serde_json::Map<String, Value> {
+    let mut out = serde_json::Map::new();
+    for f in [Some(flow), now].into_iter().flatten() {
+        let Some(nodes) = f.get("nodes").and_then(Value::as_object) else { continue };
+        for n in nodes.values().filter(|n| n.get("type").and_then(Value::as_str) == Some(super::ASK)) {
+            let Some(stage) = n.get("stage") else { continue };
+            let text = |k: &str| stage.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+            if let (Some(id), Some(name)) = (text("id"), text("name")) {
+                out.insert(id, json!(name));
+            }
+        }
+    }
+    out
 }
 
 /// The run, when the caller may see it.
@@ -471,5 +511,22 @@ mod tests {
         assert_eq!(words.name("trigger.stage", "3154").as_deref(), Some("Fresh"));
         assert_eq!(words.name("trigger.status", "3154"), None);
         assert!(option_names(&json!("nope")).is_empty());
+    }
+
+    #[test]
+    fn stage_names_follow_a_rename() {
+        let flow = json!({"nodes": {
+            "q1": {"type": "ASK", "stage": {"id": "stg_a", "name": "Budget"}},
+            "q2": {"type": "ASK", "stage": {"id": "stg_b", "name": "Visit day"}},
+            "q3": {"type": "ASK", "stage": {"id": "", "name": "No id"}},
+            "s": {"type": "ACTION", "stage": {"id": "stg_x", "name": "Not a question"}}
+        }});
+        let names = stage_names(&flow, None);
+        assert_eq!(names.len(), 2);
+        assert_eq!(names["stg_a"], "Budget");
+        let now = json!({"nodes": {"q1": {"type": "ASK", "stage": {"id": "stg_a", "name": "Price range"}}}});
+        let names = stage_names(&flow, Some(&now));
+        assert_eq!(names["stg_a"], "Price range", "renamed after the run started");
+        assert_eq!(names["stg_b"], "Visit day", "a stage the automation no longer has keeps the run's name");
     }
 }
