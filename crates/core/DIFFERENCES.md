@@ -233,7 +233,11 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   delivery reads the run again (5 tries) instead of dropping the event.
 - **Run routes** (core-exec, under `/api/core/eventRuns` so no gateway changes):
   `GET /api/core/eventRuns/automations`, `GET .../{id}`, `POST .../{id}/cancel`,
-  `POST /api/core/eventRuns/automations/test` (draft surface, waits cut to a minute).
+  `POST /api/core/eventRuns/automations/test` (draft surface, waits cut to a minute), and
+  `GET /api/core/eventRuns/automations/stats?appCode=&days=` (LZT-3119, 2026-12-23): each
+  automation's runs and failures in the last `days` (30 by default, 1 to 90) and its newest run,
+  over all of the client's runs, test runs left out. The list page used to count these from the
+  newest 200 runs of the whole app, so a busy automation hid the others' runs.
 - **One client never sets another's automations going** (tested across FIN and FIN2 on local):
   only automations the client owns start on its events (an inherited one, such as the app
   owner's that is not a template, never does); an event a user raised for another client
