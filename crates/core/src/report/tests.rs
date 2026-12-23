@@ -1035,7 +1035,7 @@ async fn new_view_types_through_the_runner() {
 
 mod pdf_doc {
     use super::*;
-    use crate::report::pdf;
+    use crate::report::{chart_svg, pdf};
 
     struct Renderer(parking_lot::Mutex<Vec<String>>, Result<Vec<u8>, String>);
 
@@ -1140,6 +1140,124 @@ mod pdf_doc {
         assert!(out["error"]["message"].as_str().unwrap().contains("500"));
     }
 
+    fn chart_doc() -> Value {
+        json!({"title": "Tower A monthly report, November 2026", "locale": "en-IN", "generatedAt": "2026-12-01T09:00:00+05:30",
+               "items": [
+                 {"name": "The month", "text": ["Spend rose & leads <fell>.", "  "],
+                  "kpis": [{"label": "Spend", "value": 1234567, "format": "MONEY", "currency": "INR", "change": 12.34},
+                           {"label": "Leads", "value": 310, "change": -4},
+                           {"label": "Spend per visit", "value": null, "note": "no visits"}]},
+                 {"name": "By channel", "chart": {"kind": "BAR", "labels": ["Meta", "Google <Ads>"], "format": "MONEY", "currency": "INR",
+                   "series": [{"name": "Spend", "values": [250000, 1500000]}]}},
+                 {"name": "Weekly", "chart": {"kind": "COMBO", "labels": ["W1", "W2", "W3"],
+                   "series": [{"name": "Spend", "values": [10, 20, null]}, {"name": "Leads", "kind": "LINE", "values": [5, null, 7]}]}},
+                 {"name": "Stages", "chart": {"kind": "STACKED_BAR", "labels": ["Oct", "Nov"],
+                   "series": [{"name": "New", "values": [3, 4]}, {"name": "Visited", "values": [1, 2]}]}},
+                 {"name": "Trend", "chart": {"kind": "LINE", "labels": ["1", "2"], "series": [{"name": "Leads", "values": [1, -2]}]}},
+                 {"name": "Where they went", "chart": {"kind": "SHARE", "labels": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"],
+                   "series": [{"values": [10, 9, 8, 7, 6, 5, 4, 3, 2, 1]}]}},
+                 {"name": "Funnel", "chart": {"kind": "FUNNEL", "labels": ["Leads", "Contactable", "Visits"], "series": [{"values": [200, 120, 30]}]}}]})
+    }
+
+    #[test]
+    fn charts_kpis_and_text_are_drawn_here_and_escaped() {
+        let d = pdf::parse(&chart_doc()).unwrap();
+        let h = pdf::html(&d, now());
+        assert_eq!(h.matches("<svg ").count(), 6, "{h}");
+        assert!(!h.contains("<img "));
+        assert!(h.contains("<p class=\"para\">Spend rose &amp; leads &lt;fell&gt;.</p>") && h.matches("class=\"para\"").count() == 1);
+        assert!(h.contains("INR 12,34,567") && h.contains("▲ 12.3% vs before") && h.contains("▼ 4% vs before"));
+        assert!(h.contains(">–<") && h.contains("no visits"));
+        assert!(h.contains("Google &lt;Ads&gt;") && !h.contains("<Ads>"), "chart labels are escaped");
+        assert!(h.contains("INR 15L"), "short Indian units on bar values");
+        assert!(h.contains("<path d=\"M") && h.contains("<circle "), "the COMBO line is drawn");
+        assert!(h.contains(">Other<") && h.contains("(15% of first)") && h.contains("(60% of first)"));
+        // Every SVG is well formed enough to close.
+        assert_eq!(h.matches("<svg ").count(), h.matches("</svg>").count());
+    }
+
+    #[test]
+    fn chart_limits_and_refusals() {
+        let code = |c: Value| {
+            let e = pdf::parse(&json!({"items": [{"name": "x", "chart": c}]})).map(|_| ()).unwrap_err();
+            (e.code, e.path)
+        };
+        assert_eq!(code(json!({"kind": "PIE", "labels": [], "series": []})), ("BAD_KIND", "document.items[0].chart.kind".into()));
+        assert_eq!(code(json!({"kind": "BAR", "labels": ["a"], "series": [{"values": [1, 2]}]})).1, "document.items[0].chart.series[0].values");
+        assert_eq!(code(json!({"kind": "BAR", "labels": ["a"], "series": [{"values": ["1"]}]})).1, "document.items[0].chart.series[0].values[0]");
+        assert_eq!(code(json!({"kind": "STACKED_BAR", "labels": ["a"], "series": [{"values": [-1]}]})).0, "BAD_KIND");
+        assert_eq!(code(json!({"kind": "SHARE", "labels": ["a"], "series": [{"values": [1]}, {"values": [1]}]})).0, "BAD_KIND");
+        let nine: Vec<Value> = (0..9).map(|_| json!({"values": [1]})).collect();
+        assert_eq!(code(json!({"kind": "BAR", "labels": ["a"], "series": nine})).0, "TOO_MANY");
+        let labels: Vec<Value> = (0..201).map(|i| json!(i)).collect();
+        assert_eq!(code(json!({"kind": "LINE", "labels": labels, "series": [{"values": []}, {"values": []}]})).0, "TOO_MANY");
+        assert_eq!(code(json!({"kind": "BAR", "labels": [], "series": [], "color": "red"})).1, "document.items[0].chart.color");
+        let e = pdf::parse(&json!({"items": [{"image": png(), "chart": {"kind": "BAR", "labels": [], "series": []}}]})).unwrap_err();
+        assert_eq!(e.path, "document.items[0].chart");
+        let kpis: Vec<Value> = (0..7).map(|i| json!({"label": format!("k{i}"), "value": i})).collect();
+        assert_eq!(pdf::parse(&json!({"items": [{"kpis": kpis}]})).unwrap_err().code, "TOO_MANY");
+        assert_eq!(pdf::parse(&json!({"items": [{"kpis": [{"value": true}]}]})).unwrap_err().path, "document.items[0].kpis[0].value");
+        assert_eq!(pdf::parse(&json!({"items": [{"text": ["x".repeat(4001)]}]})).unwrap_err().code, "TOO_LARGE");
+        // An empty chart still draws (no data is a valid month).
+        let d = pdf::parse(&json!({"items": [{"chart": {"kind": "BAR", "labels": [], "series": []}}, {"chart": {"kind": "SHARE", "labels": [], "series": []}},
+                                             {"chart": {"kind": "FUNNEL", "labels": ["a"], "series": [{"values": [0]}]}}]})).unwrap();
+        assert_eq!(pdf::html(&d, now()).matches("</svg>").count(), 3);
+        assert_eq!(pdf::html(&d, now()).matches("No data for this period.").count(), 3);
+    }
+
+    #[test]
+    fn a_chart_from_a_functions_rows() {
+        // pfnReview MONTH: newest month first, a Total row per month.
+        let rows = json!([
+            {"name": "Meta", "month": "Nov 2026", "spend": 100, "leads": 10},
+            {"name": "Google and website", "month": "Nov 2026", "spend": 50, "leads": 4},
+            {"name": "Total", "month": "Nov 2026", "spend": 150, "leads": 14},
+            {"name": "Meta", "month": "Oct 2026", "spend": 80, "leads": null},
+            {"name": "Meta", "month": "Oct 2026", "spend": 1}]);
+        let pivot = chart_svg::parse(&json!({"kind": "BAR", "rows": rows, "x": "month", "by": "name", "value": "spend", "skip": ["Total"], "reverse": true}), "c").unwrap();
+        assert_eq!(pivot.labels, vec!["Oct 2026", "Nov 2026"]);
+        assert_eq!(pivot.series.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), vec!["Meta", "Google and website"]);
+        assert_eq!(pivot.series[0].values, vec![Some(81.0), Some(100.0)], "equal labels add up");
+        assert_eq!(pivot.series[1].values, vec![None, Some(50.0)]);
+        let keyed = chart_svg::parse(&json!({"kind": "COMBO", "rows": rows, "x": "name", "skip": ["Total"],
+            "series": [{"name": "Spend", "key": "spend"}, {"name": "Leads", "key": "leads", "kind": "LINE"}]}), "c").unwrap();
+        assert_eq!(keyed.labels, vec!["Meta", "Google and website"]);
+        assert_eq!(keyed.series[1].values, vec![Some(10.0), Some(4.0)]);
+        assert!(keyed.series[1].line && !keyed.series[0].line);
+        // Nested values (a breakdown's metrics) by a dotted key, in a chart and in a table.
+        let nested = json!([{"label": "35-44", "metrics": {"spend": 5, "leads": 1}}, {"label": "45-54", "metrics": {"spend": 7}}]);
+        let n = chart_svg::parse(&json!({"kind": "BAR", "rows": nested, "x": "label", "series": [{"name": "Spend", "key": "metrics.spend"}]}), "c").unwrap();
+        assert_eq!(n.series[0].values, vec![Some(5.0), Some(7.0)]);
+        let d = pdf::parse(&json!({"items": [{"columns": [{"key": "label"}, {"key": "metrics.leads", "label": "Leads"}], "rows": nested}]})).unwrap();
+        assert_eq!(d.items[0].rows[0][1].text, "1");
+        // A column's decimals (whole rupees in the monthly report); without it MONEY keeps 2.
+        let m = json!([{"spend": 100687.96}]);
+        let d = pdf::parse(&json!({"items": [{"columns": [{"key": "spend", "format": "MONEY", "currency": "INR", "decimals": 0}, {"key": "spend", "format": "MONEY"}], "rows": m}]})).unwrap();
+        assert_eq!(d.items[0].rows[0][0].text, "INR 100,688");
+        assert_eq!(d.items[0].rows[0][1].text, "100,687.96");
+        assert_eq!(pdf::parse(&json!({"items": [{"columns": [{"key": "a", "decimals": 5}], "rows": []}]})).unwrap_err().path, "document.items[0].columns[0].decimals");
+        let code = |c: Value| chart_svg::parse(&c, "c").unwrap_err().path;
+        assert_eq!(code(json!({"kind": "BAR", "rows": [], "labels": []})), "c.labels");
+        assert_eq!(code(json!({"kind": "BAR", "rows": [], "series": []})), "c.x");
+        assert_eq!(code(json!({"kind": "BAR", "rows": [], "x": "a", "by": "b"})), "c.value");
+        assert_eq!(code(json!({"kind": "BAR", "rows": [1], "x": "a", "series": []})), "c.rows[0]");
+        assert_eq!(code(json!({"kind": "BAR", "rows": [], "x": "a", "series": [{"name": "n"}]})), "c.series[0].key");
+    }
+
+    #[test]
+    fn chart_numbers() {
+        use crate::report::chart_svg::{short, ticks};
+        assert_eq!(ticks(0.0, 97.0, 4), vec![0.0, 25.0, 50.0, 75.0, 100.0]);
+        assert_eq!(ticks(-12.0, 30.0, 4), vec![-20.0, 0.0, 20.0, 40.0]);
+        assert_eq!(ticks(0.0, 1234.0, 4), vec![0.0, 500.0, 1000.0, 1500.0]);
+        assert_eq!(ticks(0.0, 0.0, 4).first(), Some(&0.0));
+        assert_eq!(short(1_500_000.0, Some("MONEY"), Some("INR"), true), "INR 15L");
+        assert_eq!(short(25_000_000.0, None, None, true), "2.5Cr");
+        assert_eq!(short(1_500_000.0, None, None, false), "1.5M");
+        assert_eq!(short(12.5, Some("PERCENT"), None, false), "12.5%");
+        assert_eq!(short(250.0, None, None, false), "250");
+    }
+
     /// One local run through a real sidecar: `PDF_RENDER_URL=http://127.0.0.1:8120 cargo test ... -- --ignored`.
     #[tokio::test]
     #[ignore = "needs a running pdf-render: PDF_RENDER_URL (PDF_RENDER_OUT to keep the file)"]
@@ -1154,7 +1272,8 @@ mod pdf_doc {
         let url = std::env::var("PDF_RENDER_URL").expect("PDF_RENDER_URL is not set");
         let cfg = crate::pdf_render::PdfConfig { upstream: platform::config::UpstreamConfig::One(url), timeout_seconds: 30, fallback_on_error: false };
         let r = Sidecar(crate::pdf_render::PdfRenderer::from_config(&cfg, None).unwrap());
-        let out = pdf::make(&doc(), now(), &r).await;
+        let which = std::env::var("PDF_RENDER_DOC").unwrap_or_default();
+        let out = pdf::make(&if which == "charts" { chart_doc() } else { doc() }, now(), &r).await;
         assert_eq!(out["ok"], json!(true), "{out}");
         use base64::Engine as _;
         let b64 = out["data"].as_str().unwrap().strip_prefix("data:application/pdf;base64,").unwrap();
