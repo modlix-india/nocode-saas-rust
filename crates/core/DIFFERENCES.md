@@ -711,6 +711,12 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   catch-up rule, leases, SKIPPED rows, the shuffled order, the client status checks and the
   `schedule_run` / `scheduled_event` rows are Java's (same store, same unique indexes, so a
   Java and a Rust scheduler on one database never run a tick twice).
+- **One-offs swept every 5 s (LZT-3047, 22 Dec 2026).** Java swept one-offs only inside the full
+  pass, every `tickMs` (30 s). A WhatsApp reply automation waits on a one-off, so a reply could wait
+  up to 30 s more. Now `[core.scheduler.oneoff] tick_ms` (default 5000) sweeps the due one-offs alone
+  between full passes; the recurring schedules still run every `tick_ms`. A sweep claims one-offs
+  exactly as the pass does (same claim, lease and backoff). `tick_ms = 0`, or one not shorter than the
+  pass, is the old behaviour.
 - **D36 the consumer.** core-events is `EventsQueListener` over lapin: one consumer per queue,
   acked when the run ends, rejected without requeue when the message cannot be read, nacked
   with requeue when the run fails before its action could run (Spring's defaults). Java's
