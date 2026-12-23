@@ -352,6 +352,24 @@ impl RegistrationBody {
 }
 
 impl Admin {
+    /// An invite's profile name and app. A client's own copy of a standard profile stores no name
+    /// (or app) when they match the standard one (`null_fields_matching`), so a blank one is read
+    /// from the root (LZT-3120).
+    async fn invite_profile(&self, profile_id: u64) -> AuthResult<Option<(Option<String>, Option<u64>)>> {
+        let Some(row) = self.db.profile(profile_id).await? else { return Ok(None) };
+        let blank_name = row.name.as_deref().is_none_or(|s| s.trim().is_empty());
+        let (mut name, mut app_id) = (row.name, row.app_id);
+        if let Some(root_id) = row.root_profile_id.filter(|r| *r != profile_id && (blank_name || app_id.is_none())) {
+            if let Some(root) = self.db.profile(root_id).await? {
+                if blank_name {
+                    name = root.name;
+                }
+                app_id = app_id.or(root.app_id);
+            }
+        }
+        Ok(Some((name, app_id)))
+    }
+
     /// `fillDetails` for invites: each id's display name, looked up once.
     async fn invite_names(&self, i: &Invite) -> AuthResult<InviteNames> {
         let nz = |v: Option<u64>| v.filter(|x| *x != 0);
@@ -361,9 +379,9 @@ impl Admin {
             n.client = nonblank(self.dir().client(c).await?.and_then(|c| c.name.clone()));
         }
         if let Some(p) = nz(i.profile_id) {
-            if let Some(row) = self.db.profile(p).await? {
-                n.profile = nonblank(row.name.clone());
-                if let Some(app) = row.app_id {
+            if let Some((name, app_id)) = self.invite_profile(p).await? {
+                n.profile = nonblank(name);
+                if let Some(app) = app_id {
                     n.app_code = nonblank(self.dir().store.app_by_id(app).await?.map(|a| a.app_code));
                 }
             }
@@ -452,7 +470,7 @@ impl Admin {
         let result: AuthResult<bool> = async {
             let profile_name = match i.profile_id {
                 None => String::new(),
-                Some(p) => self.db.profile(p).await?.and_then(|p| p.name).unwrap_or_default(),
+                Some(p) => self.invite_profile(p).await?.and_then(|(name, _)| name).unwrap_or_default(),
             };
             let invited_client = i.client_id.unwrap_or_else(|| ca.user.client_id());
             let url_prefix = self.invite_url_prefix(&app_code, invited_client).await?;
@@ -1700,6 +1718,38 @@ mod live {
         assert!(s.invite_revoke(&sys, own["userRequest"]["inviteCode"].as_str().unwrap()).await.unwrap());
         let below = s.invite_create(&on_c, Invite { client_id: Some(m), ..new(&mail("xs4"), of_m) }).await.unwrap();
         assert!(s.invite_revoke(&sys, below["userRequest"]["inviteCode"].as_str().unwrap()).await.unwrap());
+        fx.finish().await;
+    }
+
+    /// LZT-3120: a client's own copy of a standard profile keeps no name when it is unchanged;
+    /// the invite still shows (and raises) the standard profile's name.
+    #[tokio::test]
+    async fn invite_names_a_copied_profile_by_its_roots_name() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m) = (&fx.s, fx.c, fx.m);
+        let sys = sys();
+        let run = fx.run.clone();
+        let body = |v: serde_json::Value| super::super::profiles::profile_from_body(v.as_object().unwrap()).unwrap();
+        let root_name = format!("zz ivr {run}");
+        let root = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": root_name}))).await.unwrap().id.unwrap();
+        let e = fx.user(m, "ive").await;
+        let edit = &["Authorities.Profile_CREATE", "Authorities.Profile_UPDATE", "Authorities.Profile_READ", "Authorities.Client_UPDATE"];
+        let as_m = fx.as_user(&e, "ZZRUM", edit);
+        let copy = s.profile_create(&as_m, body(json!({"id": root, "appId": 2, "clientId": m, "name": root_name, "title": "Mine"}))).await.unwrap();
+        let copy_id = copy.id.unwrap();
+        assert_eq!(copy.root_profile_id, Some(root));
+        let stored = s.db.profile(copy_id).await.unwrap().unwrap();
+        assert!(stored.name.is_none(), "the copy stores no name when it matches the root's");
+        let names = s.invite_names(&Invite { profile_id: Some(copy_id), ..Default::default() }).await.unwrap();
+        assert_eq!(names.profile.as_deref(), Some(root_name.as_str()));
+        assert!(names.app_code.is_some());
+        let (name, _) = s.invite_profile(copy_id).await.unwrap().unwrap();
+        assert_eq!(name.as_deref(), Some(root_name.as_str()));
+        // A copy with its own name keeps it.
+        let own_name = format!("zz ivo {run}");
+        let renamed = s.profile_create(&as_m, body(json!({"id": copy_id, "rootProfileId": root, "appId": 2, "clientId": m, "name": own_name}))).await.unwrap();
+        let names = s.invite_names(&Invite { profile_id: renamed.id, ..Default::default() }).await.unwrap();
+        assert_eq!(names.profile.as_deref(), Some(own_name.as_str()));
         fx.finish().await;
     }
 
