@@ -15,15 +15,15 @@ impl Automations for MemAutomations {
     async fn triggered_by(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Vec<Value>, CoreError> {
         Ok(self.0.iter().filter(|a| a.get("trigger").and_then(|t| t.get("key")).and_then(Value::as_str) == Some(event)).cloned().collect())
     }
-    /// The catalog of these tests: only `DEAL_MOVED`, `WA_REPLY`, `AD_CHAT`, `WA_AD_CHAT` and
-    /// `WA_STATUS` declare a subject path.
+    /// The catalog of these tests: only `DEAL_MOVED`, `WA_REPLY`, `AD_CHAT`, `WA_AD_CHAT`,
+    /// `WA_STATUS` and the appointment events declare a subject path.
     async fn subject_path(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
-        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" | "WA_AD_CHAT" | "WA_STATUS").then(|| "dealId".to_string()))
+        Ok(matches!(event, "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" | "WA_AD_CHAT" | "WA_STATUS" | "APPT_BOOKED" | "APPT_CHANGED").then(|| "dealId".to_string()))
     }
     /// Those are about a deal; `TASK_DONE` about a task (LZT-2908).
     async fn subject_kind(&self, _app: &str, _client: &str, _draft: bool, event: &str) -> Result<Option<String>, CoreError> {
         Ok(match event {
-            "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" | "WA_AD_CHAT" | "WA_STATUS" => Some("deal".into()),
+            "DEAL_MOVED" | "WA_REPLY" | "AD_CHAT" | "WA_AD_CHAT" | "WA_STATUS" | "APPT_BOOKED" | "APPT_CHANGED" => Some("deal".into()),
             "TASK_DONE" => Some("task".into()),
             _ => None,
         })
@@ -1355,6 +1355,7 @@ fn chat_rules(finish: Option<&str>) -> HashMap<String, TriggerRules> {
         words: Some("Taken over by {userName}".into()),
         by: Some("userName".into()),
         subject_path: Some("dealId".into()),
+        filter: None,
     }];
     r.holds = Some(HoldRule {
         flag: "waAdLead".into(),
@@ -1873,4 +1874,82 @@ async fn answers_and_run_events_carry_the_picked_settings() {
     w.runs.runs.lock().insert(run.id.clone(), run);
     w.event("WA_REPLY", tap(42, "o1", json!(0), "Under 1 Cr")).await;
     assert!(w.script.raised.lock()[0].1["params"].is_null());
+}
+
+// ---------------------------------------------------------------- appointments (LZT-3031)
+
+/// LeadZump's "An appointment is booked or moved": the run of an appointment stops when that
+/// appointment moves or is cancelled.
+fn appt_rules() -> HashMap<String, TriggerRules> {
+    let same = json!({"field": "event.appointmentId", "operator": "EQUALS", "value": "{{trigger.appointmentId}}"});
+    let stop = |event: &str, outcome: &str, words: &str, when: Value| super::super::catalog::TriggerStop {
+        event: event.into(),
+        outcome: Some(outcome.into()),
+        words: Some(words.into()),
+        subject_path: Some("dealId".into()),
+        filter: Some(json!({"operator": "AND", "conditions": [same.clone(), when]})),
+        ..Default::default()
+    };
+    let rules = TriggerRules {
+        stops: vec![
+            stop("APPT_BOOKED", "APPT_MOVED", "The appointment moved to {startDate}", json!({"field": "event.moved", "operator": "IS_TRUE"})),
+            stop("APPT_CHANGED", "APPT_CANCELLED", "The appointment was cancelled", json!({"field": "event.appointmentStatus", "operator": "EQUALS", "value": "CANCELLED"})),
+        ],
+        ..Default::default()
+    };
+    HashMap::from([("APPT_BOOKED".to_string(), rules)])
+}
+
+/// Two hours before the visit, a reminder; skipped when that time has passed.
+fn visit_reminder() -> Value {
+    json!({
+        "name": "remind", "trigger": {"key": "APPT_BOOKED"}, "start": "w",
+        "nodes": {"w": {"type": "WAIT", "untilTime": {"from": "{{trigger.startAt}}", "offset": "-PT2H"}, "ifPassed": "skip"},
+                  "a": {"type": "ACTION", "action": "Lz.send", "params": {"at": "{{trigger.startAt}}"}}},
+        "transitions": [{"from": "w", "to": "a"}]
+    })
+}
+
+fn visit(id: &str, hours: i64, moved: bool) -> Value {
+    json!({"dealId": "d1", "appointmentId": id, "startAt": T0 + hours * HOUR, "startDate": "5 Jan", "moved": moved, "appointmentStatus": "SCHEDULED"})
+}
+
+#[tokio::test]
+async fn a_moved_visit_reminds_only_for_its_new_time() {
+    let w = world_with(vec![visit_reminder()], appt_rules());
+    assert_eq!(w.event("APPT_BOOKED", visit("v1", 10, false)).await, Handled { started: 1, resumed: 0 });
+    // A second visit of the same deal, booked and later moved, leaves the first one's run alone.
+    assert_eq!(w.event("APPT_BOOKED", visit("v2", 20, false)).await, Handled { started: 1, resumed: 0 });
+    // The move stops the first visit's run and the same event starts one for the new time.
+    assert_eq!(w.event("APPT_BOOKED", visit("v1", 30, true)).await, Handled { started: 1, resumed: 1 });
+    // The change event of the same move stops nothing: the visit is not cancelled.
+    assert_eq!(w.event("APPT_CHANGED", visit("v1", 30, true)).await, Handled::default());
+
+    let runs: Vec<Run> = w.runs.runs.lock().values().cloned().collect();
+    let of = |id: &str, s: RunStatus| runs.iter().filter(|r| r.status == s && r.context["trigger"]["appointmentId"] == json!(id)).count();
+    assert_eq!((of("v1", RunStatus::Cancelled), of("v1", RunStatus::Waiting), of("v2", RunStatus::Waiting)), (1, 1, 1));
+    let old = runs.iter().find(|r| r.status == RunStatus::Cancelled).unwrap();
+    assert_eq!(old.outcome.as_deref(), Some("APPT_MOVED"));
+    assert_eq!(old.error.as_deref(), Some("The appointment moved to 5 Jan"));
+
+    while w.fire_next_timer().await {}
+    assert_eq!(w.script.called(), vec!["Lz.send", "Lz.send"], "one reminder for each visit, none for the old time");
+}
+
+#[tokio::test]
+async fn a_cancelled_visit_stops_its_reminder() {
+    let w = world_with(vec![visit_reminder()], appt_rules());
+    w.event("APPT_BOOKED", visit("v1", 10, false)).await;
+    let change = |id: &str, status: &str| {
+        let mut v = visit(id, 10, false);
+        v["appointmentStatus"] = json!(status);
+        v
+    };
+    assert_eq!(w.event("APPT_CHANGED", change("v1", "CONFIRMED")).await.resumed, 0, "a confirmed visit is still on");
+    assert_eq!(w.event("APPT_CHANGED", change("v2", "CANCELLED")).await.resumed, 0, "another visit of the deal");
+    assert_eq!(w.event("APPT_CHANGED", change("v1", "CANCELLED")).await.resumed, 1);
+    let run = w.only_run();
+    assert_eq!((run.status, run.outcome.as_deref()), (RunStatus::Cancelled, Some("APPT_CANCELLED")));
+    while w.fire_next_timer().await {}
+    assert!(w.script.called().is_empty());
 }
