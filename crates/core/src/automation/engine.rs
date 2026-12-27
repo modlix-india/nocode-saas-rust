@@ -50,7 +50,9 @@
 //!   `reply.status` saying failed about one of the question's messages): the run ends at once as
 //!   failed with the outcome [`OUTCOME_SEND_FAILED`], and the action `reply.onFailed` runs.
 //! - **Stop events of the trigger** (`stopWhen`): every run of the trigger hears them, whatever its
-//!   own "Stop when" says, and ends with their outcome and words ("Taken over by {userName}").
+//!   own "Stop when" says, and ends with their outcome and words ("Taken over by {userName}"). A stop's
+//!   `filter` (LZT-3031) narrows it, so an appointment's run stops when that appointment moves or is
+//!   cancelled and not when another one of the same deal does.
 //! - **A reply that is not an answer** (its row says [`super::NONE_ROW`], or "other" with no such row):
 //!   the question stays open and, each time, the action `reply.notAnswer` runs (the question again,
 //!   whose message ids `copies` then answer it too). The action is told how many such replies the
@@ -880,7 +882,7 @@ impl Engine {
                 Some(p) => Some(p),
                 None => self.record_path(&run, &stop.event, false).await,
             };
-            run.listen.push(Listen { event: stop.event.clone(), node: None, subject_path, stop: Some(stop), ..Default::default() });
+            run.listen.push(Listen { event: stop.event.clone(), node: None, filter: stop.filter.clone(), subject_path, stop: Some(stop), ..Default::default() });
         }
         if let Gate::Hold(words) = gate {
             return self.hold_run(run, words).await;
