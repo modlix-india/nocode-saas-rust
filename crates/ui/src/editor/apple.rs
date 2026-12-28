@@ -36,6 +36,17 @@ pub fn sanitize(s: &str) -> String {
     s.to_lowercase().chars().filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit()).collect()
 }
 
+/// The bundle id a provisioning profile (base64, a signed plist) was made for, without its team;
+/// `None` when it cannot be read.
+pub fn profile_bundle(profile: &str) -> Option<String> {
+    let bytes = base64_decode(profile.trim()).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let (_, after) = text.split_once("<key>application-identifier</key>")?;
+    let (_, value) = after.split_once("<string>")?;
+    let (app_id, _) = value.split_once("</string>")?;
+    app_id.trim().split_once('.').map(|(_, bundle)| bundle.to_string())
+}
+
 /// The App Store Connect client of one configuration.
 pub struct Apple {
     pub cfg: EditorSection,
@@ -146,8 +157,7 @@ impl Apple {
     }
 
     /// `createAppleBundleId`.
-    async fn create_bundle_id(&self, client: &str, app_name: &str) -> Result<(String, String)> {
-        let identifier = self.bundle_identifier(client, app_name);
+    async fn create_bundle_id(&self, identifier: String, client: &str, app_name: &str) -> Result<(String, String)> {
         let body = json!({"data": {"type": "bundleIds", "attributes": {"identifier": identifier, "name": format!("{app_name} - {client}"), "platform": "IOS"}}});
         match self.call(self.http.post(self.url("/v1/bundleIds")).json(&body), Self::retrieve_error("POST")).await {
             Ok(v) => Ok((identifier, v["data"]["id"].as_str().unwrap_or("").to_string())),
@@ -163,8 +173,28 @@ impl Apple {
         let identifier = self.bundle_identifier(client, app_name);
         match self.bundle_id_by_identifier(&identifier).await? {
             Some(found) => Ok(found),
-            None => self.create_bundle_id(client, app_name).await,
+            None => self.create_bundle_id(identifier, client, app_name).await,
         }
+    }
+
+    /// Apple's id of the bundle an app builds with, and the name of its App Store profile.
+    /// `stored` is the app's saved bundle id: it stays when the app is renamed, so the bundle is
+    /// looked up by it and not by today's name. Asking by the name gave a renamed app a profile
+    /// of another bundle, and its iOS build failed every time (LZT-3043). The renamed app's
+    /// profile is named after its bundle: Apple refuses a name another bundle's profile holds.
+    /// A stored id that is not one of ours for the client is not used.
+    pub async fn app_bundle(&self, client: &str, app_name: &str, stored: Option<&str>) -> Result<(String, String)> {
+        let profile_name = |label: &str| format!("{label} - {client} - App Store");
+        let ours = format!("{}.{}.", self.cfg.apple_bundle_id_prefix, sanitize(client));
+        let by_name = self.bundle_identifier(client, app_name);
+        let Some((identifier, label)) = stored.filter(|s| *s != by_name).and_then(|s| Some((s, s.strip_prefix(&ours)?))) else {
+            return Ok((self.get_or_create_bundle_id(client, app_name).await?.1, profile_name(app_name)));
+        };
+        let (_, id) = match self.bundle_id_by_identifier(identifier).await? {
+            Some(found) => found,
+            None => self.create_bundle_id(identifier.to_string(), client, label).await?,
+        };
+        Ok((id, profile_name(label)))
     }
 
     /// Every App Store profile of a bundle id, with its certificates and state, across all
