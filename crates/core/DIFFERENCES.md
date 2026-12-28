@@ -263,6 +263,15 @@ nothing runs them. `Automation` (`crate::automation`) is a tenant's flow: a trig
   itself runs whatever a saved step names, as the client's event runner.
 - **An action's `error` event** fails the step: a 5xx `status` in it is retried like any
   failure, any other answer fails at once and its `onFail` applies.
+- **An action cut off at the time limit** (`CORE.EXECUTION_TIME_LIMIT`, LZT-3154, 2026-12-28) is retried like
+  any failure, though it answers 422: on prod 63 sends due in the same second ran past 300 s and their
+  runs failed for good. The step limit still fails at once. A retry's wait counts from the failure, not
+  from when the step began, so a step that ran for minutes is not tried again at once.
+- **A run whose worker died in the middle of a step** (LZT-3154, 2026-12-28) goes on: each scheduler pass hands the
+  live runs saved as RUNNING 15 minutes to 24 hours ago back to core-events as a wake-up with the version it saw
+  (`resume`). The step under way counts as a try that did not work, so it is retried and, after the last try, fails.
+  Before, the queue delivered the wake-up again but the run no longer waited, so it stayed RUNNING for good. A run
+  that starts another automation is given an hour. Older ones and test runs are left as they are.
 - **A run's subject without `entry.subjectPath`** (2026-12-01): the engine takes the trigger's
   `subjectPath` as the catalog lists it (the EventDefinition's `automation` block, or
   `dataObject._id` for a storage event), so an automation made by the AI assistant or saved

@@ -131,6 +131,9 @@ struct Script {
     /// Per action, an event delivered while it runs (once), as a reply that comes in the same
     /// scheduler tick would be (LZT-3075).
     during: Mutex<HashMap<String, (String, Value)>>,
+    /// Per action, how long each of its runs takes on the test's clock.
+    takes: Mutex<HashMap<String, i64>>,
+    clock: std::sync::OnceLock<Arc<AtomicI64>>,
 }
 
 impl Script {
@@ -157,7 +160,15 @@ impl Actions for Script {
             let data = json!({ "n": params.get("n").cloned().unwrap_or(Value::Null) });
             Box::pin(engine.on_event("leadzumptwo", "FIN", false, "ECHO", data.as_object())).await?;
         }
+        if let (Some(ms), Some(clock)) = (self.takes.lock().get(action), self.clock.get()) {
+            clock.fetch_add(*ms, Ordering::SeqCst);
+        }
         match self.answers.lock().get_mut(action).and_then(VecDeque::pop_front) {
+            // "limit CODE: ..." stands for a run stopped at a limit of one execution (422, coded).
+            Some(Err(e)) if e.starts_with("limit ") => {
+                let code = if e.contains("TIME") { crate::exec_limit::TIME_LIMIT_CODE } else { crate::exec_limit::STEP_LIMIT_CODE };
+                Err(CoreError::coded(axum::http::StatusCode::UNPROCESSABLE_ENTITY, code, e))
+            }
             Some(Ok(v)) => Ok(v),
             // "refused: ..." stands for an app function's `error` event (422, final).
             Some(Err(e)) => match e.strip_prefix("refused: ") {
@@ -223,6 +234,7 @@ fn world_with(automations: Vec<Value>, rules: HashMap<String, TriggerRules>) -> 
         clock: Arc::new(move || n.load(Ordering::SeqCst)),
     });
     let _ = script.engine.set(engine.clone());
+    let _ = script.clock.set(now.clone());
     World { engine, runs, script, timers, now }
 }
 
@@ -450,6 +462,100 @@ async fn a_failing_action_is_tried_again_then_stops_the_run() {
     assert_eq!(run.error.as_deref(), Some("\"Tell the owner\" did not work: down"));
     assert_eq!(w.script.called().len(), 1 + MAX_RETRIES as usize);
     assert!(!w.script.called().contains(&"Ns.after".to_string()));
+}
+
+/// LZT-3154: 63 sends due at the same second were cut off at 300 s and their runs failed for good.
+#[tokio::test]
+async fn a_step_out_of_time_is_tried_again_and_one_out_of_steps_is_not() {
+    let flow = json!({
+        "name": "send", "trigger": {"key": "E"}, "start": "a",
+        "nodes": {"a": {"type": "ACTION", "action": "Ns.slow"}, "b": {"type": "ACTION", "action": "Ns.after"}},
+        "transitions": [{"from": "a", "to": "b"}]
+    });
+    let w = world(vec![flow.clone()]);
+    w.script.takes.lock().insert("Ns.slow".into(), 300_000);
+    w.script.answer("Ns.slow", Err("limit TIME"));
+    w.event("E", json!({})).await;
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Waiting);
+    assert_eq!(run.waits["a"].until, Some(T0 + 300_000 + 60_000), "a minute after it was cut off, not after it began");
+    assert!(w.fire_next_timer().await);
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Done);
+    assert_eq!(w.script.called(), vec!["Ns.slow", "Ns.slow", "Ns.after"]);
+    assert_eq!(w.statuses(), vec![":STARTED", "a:RETRY", "a:DONE", "b:DONE", ":DONE"]);
+
+    // It still ends as failed when every try runs out of time.
+    let w = world(vec![flow.clone()]);
+    for _ in 0..=MAX_RETRIES {
+        w.script.answer("Ns.slow", Err("limit TIME"));
+    }
+    w.event("E", json!({})).await;
+    while w.fire_next_timer().await {}
+    assert_eq!(w.only_run().status, RunStatus::Failed);
+    assert_eq!(w.script.called().len(), 1 + MAX_RETRIES as usize);
+
+    // Too many steps, or the action's own "no": the same again, so no second try.
+    for no in ["limit STEPS", "refused: opted out"] {
+        let w = world(vec![flow.clone()]);
+        w.script.answer("Ns.slow", Err(no));
+        w.event("E", json!({})).await;
+        assert_eq!(w.only_run().status, RunStatus::Failed, "{no}");
+        assert_eq!(w.script.called(), vec!["Ns.slow"], "{no}");
+    }
+}
+
+/// LZT-3154: a run saved as running at its step, as a worker that dies in the middle leaves it.
+fn left_running(w: &World, node: &str) -> i64 {
+    let mut runs = w.runs.runs.lock();
+    let run = runs.values_mut().next().unwrap();
+    run.status = RunStatus::Running;
+    run.waits.clear();
+    run.ready = vec![node.into()];
+    run.updated_at = w.now.load(Ordering::SeqCst);
+    run.version
+}
+
+async fn resume(w: &World, client: &str, version: i64) -> bool {
+    let id = w.only_run().id;
+    w.engine.wake("leadzumptwo", client, false, json!({ "runId": id, "resume": version }).as_object()).await.unwrap()
+}
+
+#[tokio::test]
+async fn a_run_whose_worker_died_goes_on_and_a_step_that_kills_it_every_time_ends_it() {
+    let flow = json!({
+        "name": "send", "trigger": {"key": "E"}, "start": "w",
+        "nodes": {"w": {"type": "WAIT", "for": "PT1H"}, "a": {"type": "ACTION", "title": "Send", "action": "Ns.send"}, "b": {"type": "ACTION", "action": "Ns.after"}},
+        "transitions": [{"from": "w", "to": "a"}, {"from": "a", "to": "b"}]
+    });
+    let w = world(vec![flow.clone()]);
+    w.event("E", json!({})).await;
+    w.timers.0.lock().clear();
+    let v = left_running(&w, "a");
+    assert!(!resume(&w, "FIN", v).await, "its worker may still be at it");
+    w.now.fetch_add(STUCK_AFTER_MS, Ordering::SeqCst);
+    assert!(!resume(&w, "FIN", v - 1).await, "it moved on since it was seen");
+    assert!(!resume(&w, "FIN2", v).await, "another client's");
+    assert!(w.script.called().is_empty());
+    assert!(resume(&w, "FIN", v).await);
+    assert!(!resume(&w, "FIN", v).await, "handed out twice, taken once");
+    assert_eq!(w.only_run().waits["a"].kind, WaitKind::Retry);
+    assert!(w.fire_next_timer().await);
+    assert_eq!(w.only_run().status, RunStatus::Done);
+    assert_eq!(w.script.called(), vec!["Ns.send", "Ns.after"]);
+
+    let w = world(vec![flow]);
+    w.event("E", json!({})).await;
+    for _ in 0..=MAX_RETRIES {
+        w.timers.0.lock().clear();
+        let v = left_running(&w, "a");
+        w.now.fetch_add(STUCK_AFTER_MS, Ordering::SeqCst);
+        assert!(resume(&w, "FIN", v).await);
+    }
+    let run = w.only_run();
+    assert_eq!(run.status, RunStatus::Failed);
+    assert_eq!(run.error.as_deref(), Some("\"Send\" did not work: The server stopped in the middle of this step."));
+    assert!(w.script.called().is_empty());
 }
 
 #[tokio::test]
