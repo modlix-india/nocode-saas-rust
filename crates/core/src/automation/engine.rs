@@ -89,6 +89,22 @@ pub const MAX_START_CHAIN: usize = 5;
 pub const RUN_STARTED: &str = "STARTED";
 pub const RUN_ENDED: &str = "ENDED";
 
+/// A run saved as running and not touched for this long has lost its worker: no step may run past the time limit
+/// of one execution (300 s in core-events), and every step starts with a save.
+pub const STUCK_AFTER_MS: i64 = 15 * 60 * 1000;
+/// A run stuck for longer than this is left as it is: its next messages would come days late.
+pub const STUCK_TOO_LATE_MS: i64 = 24 * 60 * 60 * 1000;
+/// In a wake-up's data: the version of a stuck run to go on with.
+pub const RESUME_KEY: &str = "resume";
+/// What the run log says of a step whose worker died.
+pub const INTERRUPTED_WORDS: &str = "The server stopped in the middle of this step.";
+
+/// Whether an action was cut off at the time limit of one execution ([`crate::exec_limit`]). The step limit is
+/// not one: the same work runs out of steps again.
+fn out_of_time(e: &CoreError) -> bool {
+    e.code().is_some_and(|c| c.code == crate::exec_limit::TIME_LIMIT_CODE)
+}
+
 /// How many times a failed action is tried again before its `onFail` applies.
 pub const MAX_RETRIES: u32 = 3;
 /// The first wait before trying a failed action again; it doubles on each try.
@@ -556,6 +572,10 @@ pub trait RunStore: Send + Sync {
     async fn save(&self, run: &Run, expected: i64) -> Result<bool, CoreError>;
     /// The unfinished runs of the client that listen for `event`.
     async fn listening(&self, app: &str, client: &str, draft: bool, event: &str) -> Result<Vec<Run>, CoreError>;
+    /// The live runs left running, last saved from `after` to `before` ([`Engine::resume`]), oldest first.
+    async fn stuck(&self, _after: i64, _before: i64) -> Result<Vec<Run>, CoreError> {
+        Ok(vec![])
+    }
     /// Keeps an event that came for a step not yet waiting.
     async fn inbox_put(&self, run_id: &str, node: &str, event: &str, data: &Value) -> Result<(), CoreError>;
     /// The events kept for a step, oldest first, and forgets them.
@@ -1338,6 +1358,9 @@ impl Engine {
         if let Some(subject) = text("hold") {
             return self.hold_timeout(app, client, draft, &subject, text("timer").as_deref()).await;
         }
+        if let (Some(id), Some(version)) = (text("runId"), data.and_then(|d| d.get(RESUME_KEY)).and_then(Value::as_i64)) {
+            return self.resume(app, client, draft, &id, version).await;
+        }
         let (Some(id), Some(node), Some(timer)) = (text("runId"), text("node"), text("timer")) else { return Ok(false) };
         for _ in 0..RESUME_TRIES {
             let Some(mut run) = self.runs.get(&id).await? else { return Ok(false) };
@@ -1922,7 +1945,6 @@ impl Engine {
             Some(Value::Object(p)) => render_map(p, &run.scope(None)),
             _ => Map::new(),
         };
-        let attempt = run.attempts.get(node).copied().unwrap_or(0);
         let ran = if action == START_AUTOMATION { self.start_other(run, &params).await } else { self.actions.run(&action, node, params, run).await };
         let ask = n.get("type").and_then(Value::as_str) == Some(ASK);
         match ran {
@@ -1939,32 +1961,79 @@ impl Engine {
                 Ok(true)
             }
             Err(e) => {
-                let error = e.text();
                 // 422: the action answered "no" (an app function's `error` event). Asking
-                // again gives the same answer, so it fails at once.
-                let refused = e.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY;
-                if attempt < MAX_RETRIES && !refused {
-                    let at = now + self.wait_ms(run, RETRY_BASE_SECONDS << attempt);
-                    self.log(run, node, "RETRY", now, Some(at), Some(error));
-                    run.attempts.insert(node.to_string(), attempt + 1);
-                    // This lane is parked; the walk goes on with the others.
-                    return self.park(run, node, WaitKind::Retry, at, attempt + 1).await;
-                }
-                run.attempts.remove(node);
-                self.log(run, node, "FAILED", now, None, Some(error.clone()));
-                let go_on = n.get("onFail").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("CONTINUE"));
-                if go_on {
-                    run.set_output(node, json!({ "failed": true, "error": error }));
-                    // A question that could not be asked goes on to what follows it, by no row.
-                    let next = if ask { run.next(node, Some(BRANCH_NEXT)) } else { run.next(node, None) };
-                    run.ready.extend(next);
-                    return Ok(true);
-                }
-                self.stop(run, RunStatus::Failed, Some(format!("\"{}\" did not work: {error}", step_title(&n, node))), now).await;
-                self.save(run).await?;
-                Ok(false)
+                // again gives the same answer, so it fails at once. A run cut off at its time limit
+                // is a 422 too, but says nothing about the next try (LZT-3154).
+                let refused = e.status() == axum::http::StatusCode::UNPROCESSABLE_ENTITY && !out_of_time(&e);
+                self.failed(run, node, e.text(), !refused).await
             }
         }
+    }
+
+    /// A try of an action step that did not work: tried again later while `again` and tries are left, else its
+    /// `onFail`. False when the walk must end.
+    async fn failed(&self, run: &mut Run, node: &str, error: String, again: bool) -> Result<bool, CoreError> {
+        // The step may have run for minutes: a retry is counted from its failure, not its start.
+        let now = self.now();
+        let n = run.node(node).cloned().unwrap_or_default();
+        let attempt = run.attempts.get(node).copied().unwrap_or(0);
+        if again && attempt < MAX_RETRIES {
+            let at = now + self.wait_ms(run, RETRY_BASE_SECONDS << attempt);
+            self.log(run, node, "RETRY", now, Some(at), Some(error));
+            run.attempts.insert(node.to_string(), attempt + 1);
+            // This lane is parked; the walk goes on with the others.
+            return self.park(run, node, WaitKind::Retry, at, attempt + 1).await;
+        }
+        run.attempts.remove(node);
+        self.log(run, node, "FAILED", now, None, Some(error.clone()));
+        let go_on = n.get("onFail").and_then(Value::as_str).is_some_and(|f| f.eq_ignore_ascii_case("CONTINUE"));
+        if go_on {
+            run.set_output(node, json!({ "failed": true, "error": error }));
+            // A question that could not be asked goes on to what follows it, by no row.
+            let next = match n.get("type").and_then(Value::as_str) {
+                Some(ASK) => run.next(node, Some(BRANCH_NEXT)),
+                _ => run.next(node, None),
+            };
+            run.ready.extend(next);
+            return Ok(true);
+        }
+        self.stop(run, RunStatus::Failed, Some(format!("\"{}\" did not work: {error}", step_title(&n, node))), now).await;
+        self.save(run).await?;
+        Ok(false)
+    }
+
+    /// Goes on with a run whose worker died in the middle of a step (LZT-3154): it was saved as running, and
+    /// nothing is left to wake it. The scheduler looks for such runs ([`RunStore::stuck`]) and names the version
+    /// it saw, so a run that moved on since, or is claimed twice, is left alone. The step under way counts as a
+    /// try that did not work: one that kills its worker every time ends the run instead of doing it for ever.
+    async fn resume(&self, app: &str, client: &str, draft: bool, id: &str, version: i64) -> Result<bool, CoreError> {
+        let Some(mut run) = self.runs.get(id).await? else { return Ok(false) };
+        if run.app_code != app || run.client_code != client || run.draft != draft {
+            tracing::warn!("A resume of run {id} came from {app} / {client}, not the run's own; ignored.");
+            return Ok(false);
+        }
+        if run.status != RunStatus::Running || run.version != version || run.test {
+            return Ok(false);
+        }
+        let head = run.ready.first().cloned();
+        let node = head.as_deref().and_then(|k| run.node(k).cloned()).unwrap_or_default();
+        let starts_other = node.get("action").and_then(Value::as_str) == Some(START_AUTOMATION);
+        // An automation started by this step runs inside it, step after step, while this run is not saved.
+        let quiet = if starts_other { STUCK_AFTER_MS * 4 } else { STUCK_AFTER_MS };
+        if self.now() - run.updated_at < quiet {
+            return Ok(false);
+        }
+        tracing::warn!("Automation run {id} stopped in the middle of {}; it goes on", head.as_deref().unwrap_or("its end"));
+        run.cause = Some("retry".into());
+        let under_way = matches!(node.get("type").and_then(Value::as_str), Some(ACTION) | Some(ASK));
+        if let Some(k) = head.filter(|_| under_way) {
+            run.ready.remove(0);
+            if !self.failed(&mut run, &k, INTERRUPTED_WORDS.into(), true).await? {
+                return Ok(true);
+            }
+        }
+        self.walk(&mut run).await?;
+        Ok(true)
     }
 
     /// Parks a wait step, or passes straight through one whose time has come.
