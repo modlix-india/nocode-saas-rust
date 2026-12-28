@@ -490,6 +490,12 @@ The write path is the `overridable` crate's, so its differences hold here too
     (`PENDING_TIMEOUT_SECS`, `RUNNING_TIMEOUT_SECS`), and store it. `POST
     /api/ui/applications/{appCode}/mobileApps/{id}/cancel` cancels a queued or running build
     (`UI.MOBILE_APP_NOTHING_BUILDING`, 409, when there is none).
+    The platform that is not being built may still be asked for (LZT-3152): a save with
+    `buildAndroid` / `buildIos` true only for platforms not queued or building, and with the same
+    `details`, joins instead of the 409. While the build is PENDING the platform goes into it (a
+    new `buildId`); while it is IN_PROGRESS the platform is PENDING with its build flag false, and
+    when that build ends or times out the record goes PENDING again for it alone, under a new
+    `buildId`. There is still one build of an app at a time, and a cancel stops both.
 47. **A renamed iOS app keeps its bundle id everywhere (Rust only, LZT-3043).** The saved
     `iosBundleId` never changes, but Java (and Rust until now) asked Apple for the profile and
     turned push on by the bundle id made from today's name, so a renamed app got a profile of

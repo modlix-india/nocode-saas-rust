@@ -380,10 +380,87 @@ pub fn end_build(app: &mut JMap, status: &str, message: &str, now: i64) {
 }
 
 /// The state a record was read in: a write guarded by it lands only when no other write (a
-/// save, a builder, a cancel, a timeout) changed the record's build or status meanwhile.
+/// save, a builder, a cancel, a timeout) changed the record's build or status meanwhile. The
+/// platforms' statuses are in it too: a platform that joins a running build changes only its own
+/// (LZT-3152), and a heartbeat read before that must not write it away.
 fn read_state(app: &JMap) -> Document {
     let v = |f: &str| str_field(app, f).map(|s| Bson::String(s.to_string())).unwrap_or(Bson::Null);
-    doc! {"status": v("status"), "buildId": v("buildId")}
+    doc! {"status": v("status"), "buildId": v("buildId"), "androidStatus": v("androidStatus"), "iosStatus": v("iosStatus")}
+}
+
+/// The build flags of the platforms that wait for the taken build to end (LZT-3152): PENDING
+/// while a builder works on a build they are not part of.
+fn waiting_platforms(app: &JMap) -> Vec<&'static str> {
+    if str_field(app, "status") != Some("IN_PROGRESS") {
+        return Vec::new();
+    }
+    PLATFORMS.iter().filter(|p| app.get(p.1) == Some(&JValue::Bool(false)) && str_field(app, p.2) == Some("PENDING")).map(|p| p.1).collect()
+}
+
+/// Queues the build of the platforms that waited (`waiting`, from [`waiting_platforms`]) once the
+/// build before it ended (LZT-3152). The other platform keeps how it ended: its status, error and
+/// link.
+fn queue_waiting(app: &mut JMap, waiting: &[&str], now: i64) {
+    for (_, build, status, error, _) in PLATFORMS {
+        let queued = waiting.contains(&build);
+        app.insert(build.into(), JValue::Bool(queued));
+        if queued {
+            app.insert(status.into(), JValue::Str("PENDING".into()));
+            app.insert(error.into(), JValue::Null);
+        }
+    }
+    app.insert("status".into(), JValue::Str("PENDING".into()));
+    app.insert("errorMessage".into(), JValue::Null);
+    app.insert("buildId".into(), JValue::Str(new_build_id()));
+    app.insert("queuedAt".into(), JValue::Int(now));
+    app.insert("claimedAt".into(), JValue::Null);
+    app.insert("heartbeatAt".into(), JValue::Null);
+    app.insert("updatedAt".into(), JValue::Int(now));
+}
+
+/// The running build `existing` with the platform `asked` names added, or `None` when the save
+/// must be refused (LZT-3152). Only a save that asks for platforms (`buildAndroid` / `buildIos`)
+/// the app has and that are not queued or building already, with the settings the running build
+/// has, may join. No builder has it yet: the platform goes into the same build, under a new
+/// `buildId`, so a builder taking the old copy right now loses. A builder has it: the platform
+/// waits, and is queued when that build ends.
+fn join_build(existing: &JMap, asked: &JMap, now: i64) -> Option<JMap> {
+    let set = |m: &JMap| -> JMap {
+        let d = map_field(m, "details").cloned().unwrap_or_default();
+        d.into_iter().filter(|(k, v)| k != "version" && !v.is_null()).collect()
+    };
+    let details = set(existing);
+    if set(asked) != details {
+        return None;
+    }
+    let taken = str_field(existing, "status") == Some("IN_PROGRESS");
+    let mut app = existing.clone();
+    let mut joined = false;
+    for (flag, build, status, error, _) in PLATFORMS {
+        if asked.get(build) != Some(&JValue::Bool(true)) {
+            continue;
+        }
+        let busy = match str_field(existing, status) {
+            Some(st) => matches!(st, "PENDING" | "IN_PROGRESS"),
+            // A build queued before platforms had their own status is for all of them.
+            None => existing.get(build) != Some(&JValue::Bool(false)),
+        };
+        if busy || details.get(flag) != Some(&JValue::Bool(true)) {
+            return None;
+        }
+        app.insert(status.into(), JValue::Str("PENDING".into()));
+        app.insert(error.into(), JValue::Null);
+        app.insert(build.into(), JValue::Bool(!taken));
+        joined = true;
+    }
+    if !joined {
+        return None;
+    }
+    if !taken {
+        app.insert("buildId".into(), JValue::Str(new_build_id()));
+        app.insert("queuedAt".into(), JValue::Int(now));
+    }
+    Some(app)
 }
 
 /// A new build's id: a random (version 4) UUID.
@@ -516,8 +593,12 @@ impl MobileApps {
     /// run it, so no job is needed.
     async fn expire(&self, app: JMap, now: i64) -> AppResult<JMap> {
         let Some(message) = timed_out(&app, now) else { return Ok(app) };
+        let waiting = waiting_platforms(&app);
         let mut ended = app.clone();
         end_build(&mut ended, "FAILED", message, now);
+        if !waiting.is_empty() {
+            queue_waiting(&mut ended, &waiting, now);
+        }
         if self.write_if(&ended, read_state(&app)).await? {
             return Ok(ended);
         }
@@ -594,8 +675,9 @@ impl MobileApps {
             Some(e) => Some(self.expire(e, now).await?),
             None => None,
         };
-        if existing.as_ref().is_some_and(is_running) {
-            return Err(self.build_running());
+        // One that asks for the platform that is not being built joins it (LZT-3152).
+        if let Some(running) = existing.as_ref().filter(|e| is_running(e)) {
+            return self.join(ca, running.clone(), &app).await.map(Some);
         }
         app.insert("status".into(), JValue::Str("PENDING".into()));
         // A new build starts clean: the last run's error, sent back with the record, made a
@@ -633,6 +715,22 @@ impl MobileApps {
         app.insert("details".into(), JValue::Object(details));
         app.insert("updatedBy".into(), user);
         Ok(self.store(app, existing).await?.map(|a| to_reply(&a)))
+    }
+
+    /// Adds the platform `asked` names to the queued or running build (see [`join_build`]), or
+    /// refuses it as [`Self::build_running`]. Nothing else of the save is kept.
+    async fn join(&self, ca: &ContextAuthentication, mut read: JMap, asked: &JMap) -> AppResult<JValue> {
+        for _ in 0..ATTEMPTS {
+            let Some(mut app) = join_build(&read, asked, now_secs()).filter(|_| is_running(&read)) else { break };
+            app.insert("updatedBy".into(), JValue::Str(ca.user.id.to_string()));
+            if self.write_if(&app, read_state(&read)).await? {
+                return Ok(to_reply(&app));
+            }
+            // A builder took or reported on it meanwhile: again from what stands now.
+            let Some(again) = self.find_by_id(str_field(&read, "id").unwrap_or("")).await? else { break };
+            read = again;
+        }
+        Err(self.build_running())
     }
 
     fn keystore(&self, app: &mut JMap) -> AppResult<()> {
@@ -976,7 +1074,11 @@ impl MobileApps {
                         app.insert("errorMessage".into(), JValue::Null);
                     }
                 }
+                let waiting = waiting_platforms(&read);
                 apply_report(&mut app, &req);
+                if !waiting.is_empty() && !is_running(&app) {
+                    queue_waiting(&mut app, &waiting, now);
+                }
             }
             if self.write_if(&app, read_state(&read)).await? {
                 return Ok(Some(JValue::Bool(true)));
@@ -1575,4 +1677,136 @@ mod tests {
         assert_eq!(st(&row(&backend), "status"), Some("FAILED"));
     }
 
+    // ── LZT-3152: the other platform joins a queued or running build ──
+
+    /// A stored app with both platforms: iOS in `status`, Android cancelled in the run before.
+    fn ios_run(backend: &MemBackend, status: &str, minutes: i64) -> String {
+        let at = mongodb::bson::DateTime::from_millis(chrono::Utc::now().timestamp_millis() - minutes * 60_000);
+        let d = doc! {"appCode": "shop", "clientCode": "OWNER", "status": status, "buildId": "b1",
+            "androidStatus": "CANCELLED", "androidError": CANCELLED_MESSAGE, "iosStatus": status, "buildAndroid": false, "buildIos": true,
+            "androidKeystore": "JKS", "queuedAt": at, "claimedAt": at, "heartbeatAt": at, "updatedAt": at,
+            "details": {"name": "V", "android": true, "ios": true, "version": 3}};
+        overridable::write::transport::id_string(&backend.put_raw(COLLECTION, d))
+    }
+
+    fn ask(id: &str, android: bool, ios: bool) -> JMap {
+        let mut b = body(&format!(r#"{{"id":"{id}","buildAndroid":{android},"buildIos":{ios},"details":{{"name":"V","android":true,"ios":true,"version":3}}}}"#));
+        b.insert("appCode".into(), JValue::from("shop"));
+        b
+    }
+
+    fn states(m: &JMap) -> [Option<&str>; 3] {
+        [st(m, "status"), st(m, "androidStatus"), st(m, "iosStatus")]
+    }
+
+    fn flags(m: &JMap) -> [bool; 2] {
+        ["buildAndroid", "buildIos"].map(|f| m.get(f) == Some(&JValue::Bool(true)))
+    }
+
+    #[tokio::test]
+    async fn the_other_platform_joins_a_queued_build() {
+        let (m, backend) = service(isolated());
+        let id = ios_run(&backend, "PENDING", 2);
+        let r = m.update(&caller("OWNER"), ask(&id, true, false)).await.unwrap().unwrap();
+        assert_eq!(st(r.as_object().unwrap(), "androidKeystore"), Some(SECRET_MASK));
+        let r = row(&backend);
+        assert_eq!((states(&r), flags(&r)), ([Some("PENDING"); 3], [true, true]));
+        assert_ne!(st(&r, "buildId"), Some("b1"), "a builder holding the old copy loses the take");
+        assert_eq!(r.get("androidError"), Some(&JValue::Null));
+        assert_eq!(map_field(&r, "details").unwrap().get("version"), Some(&JValue::Int(3)), "the same build, the same version");
+        // One builder takes both.
+        let t = m.next(&system()).await.unwrap().unwrap();
+        assert_eq!(flags(t.as_object().unwrap()), [true, true]);
+        assert!(m.next(&system()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn the_other_platform_waits_for_a_taken_build_and_is_built_next() {
+        for (report, ios) in [
+            (r#"{"buildId":"b1","status":"SUCCESS","iosStatus":"SUCCESS","iosAppURL":"i"}"#, "SUCCESS"),
+            (r#"{"buildId":"b1","status":"FAILED","errorMessage":"iOS build failed: x","iosStatus":"FAILED","iosError":"x"}"#, "FAILED"),
+            // The builder died and says only that.
+            (r#"{"buildId":"b1","status":"FAILED","errorMessage":"x"}"#, "FAILED"),
+        ] {
+            let (m, backend) = service(isolated());
+            let id = ios_run(&backend, "IN_PROGRESS", 1);
+            m.update(&caller("OWNER"), ask(&id, true, false)).await.unwrap().unwrap();
+            let r = row(&backend);
+            assert_eq!((states(&r), flags(&r)), ([Some("IN_PROGRESS"), Some("PENDING"), Some("IN_PROGRESS")], [false, true]));
+            assert_eq!(st(&r, "buildId"), Some("b1"), "the running build goes on");
+            assert!(m.next(&system()).await.unwrap().is_none(), "one build of an app at a time");
+            // Heartbeats and progress leave the waiting one alone.
+            for live in [r#"{"buildId":"b1","heartbeat":true}"#, r#"{"buildId":"b1","status":"IN_PROGRESS"}"#] {
+                m.update_status(&system(), &id, live.as_bytes()).await.unwrap();
+                assert_eq!(states(&row(&backend)), [Some("IN_PROGRESS"), Some("PENDING"), Some("IN_PROGRESS")]);
+            }
+            assert_eq!(m.update_status(&system(), &id, report.as_bytes()).await.unwrap(), Some(JValue::Bool(true)));
+            let r = row(&backend);
+            assert_eq!((states(&r), flags(&r)), ([Some("PENDING"), Some("PENDING"), Some(ios)], [true, false]), "{report}");
+            assert_eq!(r.get("errorMessage"), Some(&JValue::Null));
+            assert_eq!(st(&r, "iosError"), (ios == "FAILED").then_some("x"));
+            let t = m.next(&system()).await.unwrap().unwrap();
+            let t = t.as_object().unwrap();
+            assert_eq!(flags(t), [true, false]);
+            // A late word from the first run changes nothing.
+            assert_eq!(m.update_status(&system(), &id, report.as_bytes()).await.unwrap(), Some(flag("stale")));
+            let done = format!(r#"{{"buildId":"{}","status":"SUCCESS","androidStatus":"SUCCESS","androidAppURL":"a"}}"#, st(t, "buildId").unwrap());
+            m.update_status(&system(), &id, done.as_bytes()).await.unwrap();
+            assert_eq!(states(&row(&backend)), [Some("SUCCESS"), Some("SUCCESS"), Some(ios)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_join_is_refused_for_a_platform_being_built_or_other_settings() {
+        for status in ["PENDING", "IN_PROGRESS"] {
+            let (m, backend) = service(isolated());
+            let id = ios_run(&backend, status, 1);
+            let before = backend.all(COLLECTION);
+            let mut other = ask(&id, true, false);
+            let Some(JValue::Object(d)) = other.get_mut("details") else { panic!("details") };
+            d.insert("name".into(), JValue::from("New name"));
+            for b in [ask(&id, false, true), ask(&id, true, true), ask(&id, false, false), other] {
+                assert_eq!(m.update(&caller("OWNER"), b).await.unwrap_err().status(), StatusCode::CONFLICT, "{status}");
+            }
+            assert_eq!(m.update(&caller("ATTACK"), ask(&id, true, false)).await.unwrap_err().status(), StatusCode::FORBIDDEN);
+            assert_eq!(backend.all(COLLECTION), before, "{status}: nothing changed");
+            // A double click joins once.
+            let owner = caller("OWNER");
+            let (a, b) = tokio::join!(m.update(&owner, ask(&id, true, false)), m.update(&owner, ask(&id, true, false)));
+            assert_eq!([a.is_ok(), b.is_ok()].iter().filter(|x| **x).count(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_waiting_platform_outlives_a_dead_build_and_a_cancel_stops_both() {
+        // The builder went silent: its platform fails, the waiting one is queued.
+        let (m, backend) = service(isolated());
+        let id = ios_run(&backend, "IN_PROGRESS", 19);
+        m.update(&caller("OWNER"), ask(&id, true, false)).await.unwrap();
+        let read = row(&backend);
+        let later = m.expire(read, now_secs() + 120).await.unwrap();
+        assert_eq!((states(&later), flags(&later)), ([Some("PENDING"), Some("PENDING"), Some("FAILED")], [true, false]));
+        assert_eq!(st(&later, "iosError"), Some(RUNNING_TIMEOUT_MESSAGE));
+        assert_eq!(states(&row(&backend)), states(&later));
+
+        let (m, backend) = service(isolated());
+        let id = ios_run(&backend, "IN_PROGRESS", 1);
+        m.update(&caller("OWNER"), ask(&id, true, false)).await.unwrap();
+        m.cancel(&caller("OWNER"), "shop", &id).await.unwrap();
+        assert_eq!(states(&row(&backend)), [Some("CANCELLED"); 3]);
+        assert_eq!(m.update_status(&system(), &id, br#"{"buildId":"b1","status":"SUCCESS"}"#).await.unwrap(), Some(flag("cancelled")));
+        assert!(m.next(&system()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_heartbeat_read_before_a_join_does_not_undo_it() {
+        let (m, backend) = service(isolated());
+        let id = ios_run(&backend, "IN_PROGRESS", 1);
+        let read = row(&backend);
+        m.update(&caller("OWNER"), ask(&id, true, false)).await.unwrap();
+        let mut beat = read.clone();
+        beat.insert("heartbeatAt".into(), JValue::Int(now_secs()));
+        assert!(!m.write_if(&beat, read_state(&read)).await.unwrap());
+        assert_eq!(st(&row(&backend), "androidStatus"), Some("PENDING"));
+    }
 }
