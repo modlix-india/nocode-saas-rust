@@ -1690,6 +1690,13 @@ async fn mobile_routes_want_the_mobile_app_authority() {
     }
 }
 
+/// LZT-3043: a save waits while the app's build is queued or running, so the tests that save
+/// again first have the builder report the build done.
+async fn finish_build(e: &Env, id: &str) {
+    let r = e.send("POST", &format!("/api/ui/applications/mobileApps/status/{id}"), Some(SYSTEM), &[("x-test-auth", MOBILE)], r#"{"status":"SUCCESS"}"#).await;
+    assert_eq!(r.text(), "true");
+}
+
 #[tokio::test]
 async fn a_mobile_app_gets_a_keystore_a_start_url_and_a_version_per_save() {
     let mut cfg = EditorConfig::default();
@@ -1720,6 +1727,13 @@ async fn a_mobile_app_gets_a_keystore_a_start_url_and_a_version_per_save() {
     let mut body = m.clone();
     body.insert("androidKeystore".into(), s("replaced?"));
     let body = to_compact(&JValue::Object(body));
+    // LZT-3043: not while its build is queued, nor as a second record of the app and client.
+    let running = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &body).await;
+    assert_eq!((running.status, path(&running.obj(), &["code"])), (StatusCode::CONFLICT, Some(&s("UI.MOBILE_APP_BUILD_RUNNING"))));
+    assert_eq!(running.message(), "A build is running. Cancel it or wait for it to finish.");
+    let twice = as_mobile("POST", "/api/ui/applications/testapp/mobileApps".into(), r#"{"details":{"name":"Shop","android":true}}"#).await;
+    assert_eq!(twice.status, StatusCode::CONFLICT);
+    finish_build(&e, &id).await;
     let again = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &body).await;
     assert_eq!(again.status, StatusCode::OK, "{}", again.text());
     let a = again.obj();
@@ -1800,6 +1814,67 @@ async fn a_mobile_app_gets_a_keystore_a_start_url_and_a_version_per_save() {
     assert_eq!(twice.status, StatusCode::FORBIDDEN);
 }
 
+/// LZT-3043 over the routes: the builder takes a build with its id, reports on it, beats, and
+/// hears when the page cancelled it or saved a newer build.
+#[tokio::test]
+async fn a_mobile_build_is_taken_once_reported_by_id_and_cancelled() {
+    let e = env();
+    let send = |m: &'static str, uri: String, body: String| {
+        let e = &e;
+        async move { e.send(m, &uri, Some(SYSTEM), &[("x-test-auth", MOBILE)], &body).await }
+    };
+    let made = send("POST", "/api/ui/applications/testapp/mobileApps".into(), r#"{"details":{"name":"Shop","android":true}}"#.into()).await;
+    let id = made.id();
+    let queued = str_field(&made.obj(), "buildId").expect("a save queues a build").to_string();
+    assert!(made.obj().get("queuedAt").is_some_and(|v| v.as_i64().is_some()));
+
+    let next = send("GET", "/api/ui/applications/mobileApps/next".into(), String::new()).await;
+    let n = next.obj();
+    assert_eq!((str_field(&n, "status"), str_field(&n, "buildId")), (Some("IN_PROGRESS"), Some(queued.as_str())));
+    assert!(n.get("claimedAt").is_some() && n.get("heartbeatAt").is_some());
+    let none = send("GET", "/api/ui/applications/mobileApps/next".into(), String::new()).await;
+    assert_eq!(none.status, StatusCode::NOT_FOUND, "taken once");
+
+    let status = format!("/api/ui/applications/mobileApps/status/{id}");
+    let ok = send("POST", status.clone(), format!(r#"{{"buildId":"{queued}","status":"IN_PROGRESS"}}"#)).await;
+    assert_eq!(ok.text(), "true");
+    let beat = send("POST", status.clone(), format!(r#"{{"buildId":"{queued}","heartbeat":true}}"#)).await;
+    assert_eq!(beat.text(), "true");
+    let stale = send("POST", status.clone(), r#"{"buildId":"older-run","status":"SUCCESS"}"#.into()).await;
+    assert_eq!((stale.status, stale.obj().get("stale")), (StatusCode::OK, Some(&JValue::Bool(true))));
+
+    let cancel = format!("/api/ui/applications/testapp/mobileApps/{id}/cancel");
+    e.dir.isolate_tenants();
+    let foreign = e.send("POST", &cancel, Some("CLIA"), &[("x-test-auth", MOBILE)], "").await;
+    assert_eq!(foreign.status, StatusCode::FORBIDDEN);
+    let wrong_app = send("POST", format!("/api/ui/applications/other/mobileApps/{id}/cancel"), String::new()).await;
+    assert_eq!(wrong_app.status, StatusCode::FORBIDDEN);
+    let c = send("POST", cancel.clone(), String::new()).await;
+    assert_eq!(c.status, StatusCode::OK, "{}", c.text());
+    assert_eq!((str_field(&c.obj(), "status"), str_field(&c.obj(), "errorMessage")), (Some("CANCELLED"), Some("Cancelled.")));
+    assert_eq!(c.obj().get("androidKeystore"), Some(&s(ui::editor::mobile::SECRET_MASK)));
+    let again = send("POST", cancel, String::new()).await;
+    assert_eq!((again.status, again.message()), (StatusCode::CONFLICT, "Nothing is building.".to_string()));
+    assert_eq!(path(&again.obj(), &["code"]), Some(&s("UI.MOBILE_APP_NOTHING_BUILDING")));
+
+    for late in [format!(r#"{{"buildId":"{queued}","status":"SUCCESS","androidAppURL":"u"}}"#), r#"{"status":"SUCCESS"}"#.into(), format!(r#"{{"buildId":"{queued}","heartbeat":true}}"#)] {
+        let r = send("POST", status.clone(), late).await;
+        assert_eq!(r.obj().get("cancelled"), Some(&JValue::Bool(true)));
+    }
+    let listed = send("GET", "/api/ui/applications/testapp/mobileApps".into(), String::new()).await.json();
+    let row = arr(&listed).unwrap()[0].as_object().unwrap().clone();
+    assert_eq!((str_field(&row, "status"), row.get("androidAppURL")), (Some("CANCELLED"), None));
+
+    // A cancelled build can be started again, with a new id.
+    let mut row = row;
+    row.shift_remove("clientCode");
+    let body = to_compact(&JValue::Object(row));
+    let restarted = send("POST", "/api/ui/applications/testapp/mobileApps".into(), body).await;
+    assert_eq!(restarted.status, StatusCode::OK, "{}", restarted.text());
+    assert_eq!(str_field(&restarted.obj(), "status"), Some("PENDING"));
+    assert_ne!(str_field(&restarted.obj(), "buildId"), Some(queued.as_str()));
+}
+
 #[tokio::test]
 async fn deleting_a_mobile_app_needs_write_access_to_its_app() {
     let e = env();
@@ -1821,6 +1896,8 @@ struct FakeApple {
     refuse_profile: Mutex<Option<String>>,
     /// A capability Apple already has on: 409.
     push_already_on: Mutex<bool>,
+    /// The names of the profiles made, in order.
+    profile_names: Mutex<Vec<String>>,
     /// Profiles deleted so far: a profile made after a delete is "PROFILE<n>".
     deleted: Mutex<usize>,
 }
@@ -1879,6 +1956,7 @@ async fn create_profile(State(f): State<Arc<FakeApple>>, Json(b): Json<serde_jso
     use axum::response::IntoResponse;
     let bundle = b["data"]["relationships"]["bundleId"]["data"]["id"].as_str().unwrap_or("").to_string();
     f.calls.lock().unwrap().push(format!("profile {bundle}"));
+    f.profile_names.lock().unwrap().push(b["data"]["attributes"]["name"].as_str().unwrap_or("").to_string());
     if let Some(err) = f.refuse_profile.lock().unwrap().clone() {
         return (StatusCode::CONFLICT, err).into_response();
     }
@@ -1977,6 +2055,7 @@ async fn an_ios_app_on_the_platform_account_gets_a_bundle_id_and_a_profile() {
     );
 
     // A later save keeps them, and counts a version.
+    finish_build(&e, &made.id()).await;
     let again = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &made.text()).await;
     let a = again.obj();
     assert_eq!(a.get("iosProvisioningProfile"), Some(&s("PROFILE")));
@@ -1986,6 +2065,7 @@ async fn an_ios_app_on_the_platform_account_gets_a_bundle_id_and_a_profile() {
     let mut no_profile = a.clone();
     no_profile.shift_remove("iosProvisioningProfile");
     let id = str_field(&a, "id").unwrap().to_string();
+    finish_build(&e, &id).await;
     let mut row = e.raw(&ui::editor::mobile::MOBILE_APP, "mobileApp", &id);
     row.insert("iosProvisioningProfile".into(), JValue::Null);
     row.insert("details".into(), a["details"].clone());
@@ -2058,6 +2138,7 @@ async fn an_ios_app_with_push_gets_the_capability_and_a_new_profile_once() {
 
     // Later saves leave Apple alone, even when the request forgets the marker.
     fake.calls.lock().unwrap().clear();
+    finish_build(&e, &made.id()).await;
     let mut forgot = made.obj();
     forgot.shift_remove("iosPushReady");
     let again = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &to_compact(&JValue::Object(forgot))).await;
@@ -2068,7 +2149,8 @@ async fn an_ios_app_with_push_gets_the_capability_and_a_new_profile_once() {
     // A bundle that already has push is fine.
     *fake.push_already_on.lock().unwrap() = true;
     let other = r#"{"details":{"name":"Other","ios":true,"iosPublishMode":"PLATFORM_ACCOUNT","pushNotifications":true}}"#;
-    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], other).await;
+    // Another app: an app and client have one mobile app record (LZT-3043).
+    let r = e.send("POST", "/api/ui/applications/otherapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], other).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(r.obj().get("iosPushReady"), Some(&JValue::Bool(true)));
 }
@@ -2102,6 +2184,7 @@ async fn a_save_after_the_certificate_is_renewed_replaces_the_old_profile() {
     fake.profiles.lock().unwrap().clear();
     fake.profiles.lock().unwrap().push(("B1".into(), "OLDPROFILE".into()));
     let id = str_field(&made.obj(), "id").unwrap().to_string();
+    finish_build(&e, &id).await;
     let mut row = e.raw(&ui::editor::mobile::MOBILE_APP, "mobileApp", &id);
     row.insert("iosProvisioningProfile".into(), s("OLDPROFILE"));
     use overridable::backend::Backend;
@@ -2120,9 +2203,66 @@ async fn a_save_after_the_certificate_is_renewed_replaces_the_old_profile() {
     assert_eq!(fake.profiles.lock().unwrap().len(), 1, "the old certificate's profile is gone");
 
     // The next save finds the good one and changes nothing.
+    finish_build(&e, &id).await;
     fake.calls.lock().unwrap().clear();
     let third = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &again.text()).await;
     assert_eq!(third.obj().get("iosProvisioningProfile"), Some(&s("PROFILE1")));
+    assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
+}
+
+/// A renamed app keeps its bundle id, so its profile and its push stay with that bundle
+/// (LZT-3043: "Fincity CP" renamed to "Fincity CP APP" got a profile of another bundle, and every
+/// iOS build failed).
+#[tokio::test]
+async fn a_renamed_ios_app_keeps_its_bundle_and_heals_a_profile_of_another_one() {
+    let (fake, url) = fake_apple().await;
+    let e = env_with(apple_cfg(&url, "C1"));
+    let ios = r#"{"details":{"name":"Shop App","ios":true,"iosPublishMode":"PLATFORM_ACCOUNT","pushNotifications":true}}"#;
+    let made = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], ios).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let id = made.id();
+
+    // Renamed: the same bundle and profile, no bundle for the new name.
+    finish_build(&e, &id).await;
+    fake.calls.lock().unwrap().clear();
+    let renamed = made.text().replace("Shop App", "Shop App New");
+    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &renamed).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.obj().get("iosBundleId"), Some(&s("com.modlix.apps.system.shopapp")));
+    assert_eq!(r.obj().get("iosProvisioningProfile"), Some(&s("PROFILE1")));
+    assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
+
+    // Renamed before the fix: the stored profile is the other bundle's, push was turned on there.
+    let plist = "<key>application-identifier</key>\n<string>TEAM.com.modlix.apps.system.shopappnew</string>";
+    let wrong = overridable::write::transport::base64_encode(plist.as_bytes());
+    *fake.profiles.lock().unwrap() = vec![("B2".into(), wrong.clone()), ("B1".into(), "NOPUSH".into())];
+    fake.bundles.lock().unwrap().insert("com.modlix.apps.system.shopappnew".into(), "B2".into());
+    finish_build(&e, &id).await;
+    let mut row = e.raw(&ui::editor::mobile::MOBILE_APP, "mobileApp", &id);
+    row.insert("iosProvisioningProfile".into(), s(&wrong));
+    use overridable::backend::Backend;
+    e.mem
+        .replace("mobileApp", overridable::write::persist::id_bson(&id), to_document(&ui::editor::mobile::MOBILE_APP, &row, None, &[]))
+        .await
+        .unwrap();
+    fake.calls.lock().unwrap().clear();
+    let mut body = r.obj();
+    body.insert("iosProvisioningProfile".into(), s(&wrong));
+    let healed = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &to_compact(&JValue::Object(body))).await;
+    assert_eq!(healed.status, StatusCode::OK, "{}", healed.text());
+    assert_eq!(healed.obj().get("iosBundleId"), Some(&s("com.modlix.apps.system.shopapp")));
+    assert_eq!(healed.obj().get("iosProvisioningProfile"), Some(&s("PROFILE2")), "made for its own bundle, after push was turned on");
+    assert_eq!(healed.obj().get("iosPushReady"), Some(&JValue::Bool(true)));
+    let calls = fake.calls.lock().unwrap().clone();
+    assert!(calls.contains(&"PUSH_NOTIFICATIONS B1".to_string()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.ends_with(" B2") || c.contains("shopappnew")), "the other bundle is left alone: {calls:?}");
+    assert_eq!(fake.profile_names.lock().unwrap().last().unwrap(), "shopapp - SYSTEM - App Store", "not the name the other bundle's profile holds");
+
+    // Set up once: the next save asks for nothing new.
+    finish_build(&e, &id).await;
+    fake.calls.lock().unwrap().clear();
+    let after = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &healed.text()).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text());
     assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
 }
 
@@ -2246,6 +2386,7 @@ async fn an_android_app_with_push_is_registered_in_the_platform_firebase_project
     );
 
     // Saved again: the values are kept and Firebase is not asked.
+    finish_build(&e, &made.id()).await;
     fake.calls.lock().unwrap().clear();
     let mut forgot = made.obj();
     forgot.shift_remove("firebaseAndroid");
@@ -2253,18 +2394,19 @@ async fn an_android_app_with_push_is_registered_in_the_platform_firebase_project
     assert_eq!(again.obj().get("firebaseAndroid"), Some(&fb));
     assert!(fake.calls.lock().unwrap().is_empty());
 
+    // Each save below is a new app: an app and client have one mobile app record (LZT-3043).
     // On the client's own accounts: its own Firebase values, used as they are, and the
     // platform's project is never asked.
     let tenant_fb = r#""firebaseAndroid":{"apiKey":"A","appId":"1:5:android:z","projectId":"tenant-fb","messagingSenderId":"5"}"#;
     let own = format!(r#"{{"details":{{"name":"Own","android":true,"pushNotifications":true,"publishMode":"TENANT_ACCOUNT"}},{tenant_fb}}}"#);
-    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &own).await;
+    let r = e.send("POST", "/api/ui/applications/fbapp0/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &own).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(path(&r.obj(), &["firebaseAndroid", "projectId"]), Some(&s("tenant-fb")));
     assert!(fake.calls.lock().unwrap().is_empty());
     // No choice at all is Modlix's accounts (both stores): saved as such, and the app's
     // already registered package is looked up in the platform's project.
     let unsaid = r#"{"details":{"name":"Shop App","android":true,"pushNotifications":true}}"#;
-    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], unsaid).await;
+    let r = e.send("POST", "/api/ui/applications/fbapp1/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], unsaid).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert_eq!(path(&r.obj(), &["details", "publishMode"]), Some(&s("PLATFORM_ACCOUNT")));
     assert_eq!(path(&r.obj(), &["details", "iosPublishMode"]), Some(&s("PLATFORM_ACCOUNT")));
@@ -2274,32 +2416,32 @@ async fn an_android_app_with_push_is_registered_in_the_platform_firebase_project
     let platform_fb = r#""firebaseAndroid":{"apiKey":"KEY99","appId":"1:99:android:new","projectId":"modlix-push","messagingSenderId":"99"}"#;
     for extra in ["", &format!(",{platform_fb}"), r#","firebaseAndroid":{"projectId":"tenant-fb"}"#] {
         let body = format!(r#"{{"details":{{"name":"Own","android":true,"publishMode":"TENANT_ACCOUNT","pushNotifications":true}}{extra}}}"#);
-        let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &body).await;
+        let r = e.send("POST", "/api/ui/applications/fbapp2/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &body).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{extra}");
         assert_eq!(path(&r.obj(), &["code"]), Some(&s("UI.MOBILE_APP_PUSH_NEEDS_OWN_FIREBASE")));
     }
     assert!(fake.calls.lock().unwrap().is_empty());
     // An iOS-only app on the client's accounts asks nothing of Firebase or Apple.
     let ios_own = r#"{"details":{"name":"Own","ios":true,"publishMode":"TENANT_ACCOUNT","pushNotifications":true}}"#;
-    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], ios_own).await;
+    let r = e.send("POST", "/api/ui/applications/fbapp3/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], ios_own).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.text());
     assert!(fake.calls.lock().unwrap().is_empty());
 
     // Moved onto the platform's accounts with some other project's values: registered in the
     // platform's project.
     let moved = format!(r#"{{"details":{{"name":"Shop App","android":true,"publishMode":"PLATFORM_ACCOUNT","pushNotifications":true}},{tenant_fb}}}"#);
-    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &moved).await;
+    let r = e.send("POST", "/api/ui/applications/fbapp4/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &moved).await;
     assert_eq!(path(&r.obj(), &["firebaseAndroid", "projectId"]), Some(&s("modlix-push")));
     fake.calls.lock().unwrap().clear();
 
     // An app already registered is found, not registered twice; without push nothing is asked.
     // An app saved before `publishMode` existed reads its `iosPublishMode`.
     let lookup = r#"{"details":{"name":"Shop App","android":true,"iosPublishMode":"PLATFORM_ACCOUNT","pushNotifications":true}}"#;
-    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], lookup).await;
+    let r = e.send("POST", "/api/ui/applications/fbapp5/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], lookup).await;
     assert_eq!(path(&r.obj(), &["firebaseAndroid", "appId"]), Some(&s("1:99:android:new")));
     assert_eq!(*fake.calls.lock().unwrap(), names(&["token", "list", "config 1:99:android:new"]));
     fake.calls.lock().unwrap().clear();
-    let quiet = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], r#"{"details":{"name":"Q","android":true}}"#).await;
+    let quiet = e.send("POST", "/api/ui/applications/fbapp6/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], r#"{"details":{"name":"Q","android":true}}"#).await;
     assert!(quiet.obj().get("firebaseAndroid").is_none_or(JValue::is_null));
     assert!(fake.calls.lock().unwrap().is_empty());
 }
