@@ -23,6 +23,8 @@ use crate::scheduler::{OneOffs, ScheduleRequest};
 use crate::state::AppState;
 
 pub const RUN_COLLECTION: &str = "automation_run";
+/// How many stuck runs one scheduler pass takes up.
+const STUCK_BATCH: i64 = 200;
 /// Events kept for a step that was not waiting yet; they expire after a day.
 pub const INBOX_COLLECTION: &str = "automation_inbox";
 /// The holds on records (LZT-3080): one per record, kept a month.
@@ -88,6 +90,7 @@ impl MongoRuns {
                     model(doc! {"appCode": 1, "clientCode": 1, "automation": 1, "createdAt": -1}, "automationRunList", false, None, false),
                     model(doc! {"appCode": 1, "clientCode": 1, "subject": 1, "createdAt": -1}, "automationRunSubject", false, None, false),
                     model(doc! {"expireAt": 1}, "automationRunExpiry", false, None, true),
+                    model(doc! {"updatedAt": 1}, "automationRunStuck", false, Some(doc! {"status": "RUNNING"}), false),
                 ] {
                     if let Err(e) = self.coll().create_index(m).await {
                         tracing::warn!("Automation run index not created: {e}");
@@ -262,6 +265,20 @@ impl RunStore for MongoRuns {
         while cursor.advance().await.map_err(mongo_error)? {
             let d = cursor.deserialize_current().map_err(mongo_error)?;
             match Self::from_doc(d) {
+                Ok(r) => out.push(r),
+                Err(e) => tracing::warn!("{}", e.text()),
+            }
+        }
+        Ok(out)
+    }
+
+    async fn stuck(&self, after: i64, before: i64) -> Result<Vec<Run>, CoreError> {
+        self.ensure_indexes().await?;
+        let filter = doc! {"status": "RUNNING", "updatedAt": {"$gte": after, "$lt": before}, "test": {"$ne": true}};
+        let mut cursor = self.coll().find(filter).sort(doc! {"updatedAt": 1}).limit(STUCK_BATCH).await.map_err(mongo_error)?;
+        let mut out = Vec::new();
+        while cursor.advance().await.map_err(mongo_error)? {
+            match Self::from_doc(cursor.deserialize_current().map_err(mongo_error)?) {
                 Ok(r) => out.push(r),
                 Err(e) => tracing::warn!("{}", e.text()),
             }
