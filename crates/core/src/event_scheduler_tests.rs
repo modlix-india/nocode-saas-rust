@@ -18,6 +18,7 @@ use parking_lot::Mutex;
 use serde_json::{json, Value};
 
 use super::*;
+use crate::automation::engine::Run;
 use crate::scheduler::{json_util_map, OneOffs, ScheduleRequest, Scheduled, Status};
 
 const APP: &str = "leadzumptwo";
@@ -117,6 +118,67 @@ impl RunLog for FakeRunLog {
     async fn record(&self, event: &EventMessage, status: Unrun, error: &str) {
         self.0.lock().push((event.client_code.clone().unwrap_or_default(), status, error.to_string()));
     }
+}
+
+/// Runs left running (LZT-3154), answered whatever the times asked for, which are kept.
+#[derive(Default)]
+struct StuckRuns(Vec<Run>, Mutex<Vec<(i64, i64)>>);
+
+#[async_trait]
+impl RunStore for StuckRuns {
+    async fn insert(&self, _: &Run) -> Result<bool, CoreError> {
+        unreachable!()
+    }
+    async fn get(&self, _: &str) -> Result<Option<Run>, CoreError> {
+        unreachable!()
+    }
+    async fn save(&self, _: &Run, _: i64) -> Result<bool, CoreError> {
+        unreachable!()
+    }
+    async fn listening(&self, _: &str, _: &str, _: bool, _: &str) -> Result<Vec<Run>, CoreError> {
+        unreachable!()
+    }
+    async fn inbox_put(&self, _: &str, _: &str, _: &str, _: &Value) -> Result<(), CoreError> {
+        unreachable!()
+    }
+    async fn inbox_take(&self, _: &str, _: &str) -> Result<Vec<Value>, CoreError> {
+        unreachable!()
+    }
+    async fn stuck(&self, after: i64, before: i64) -> Result<Vec<Run>, CoreError> {
+        self.1.lock().push((after, before));
+        Ok(self.0.clone())
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs the local stack: CORE_LOCAL_STACK=1 and config/local.toml"]
+async fn a_stuck_automation_run_is_handed_out_once_per_version() {
+    on_scratch(|h| async move {
+        let run: Run = serde_json::from_value(serde_json::json!({
+            "id": "r1", "appCode": APP, "clientCode": "FIN", "draft": false, "automation": "a", "flow": {}, "status": "RUNNING",
+            "version": 7, "createdAt": 0, "updatedAt": 0, "context": {}, "log": [], "test": false
+        }))
+        .unwrap();
+        let store = Arc::new(StuckRuns(vec![run], Mutex::default()));
+        let c = h.clock.clone();
+        let schedule_store = Arc::new(ScheduleStore::new(h.db.clone(), settings()));
+        let one_offs = Arc::new(ScheduledEventService::new(schedule_store.clone(), settings()));
+        let s = EventScheduler::new(h.definitions.clone(), h.security.clone(), h.events.clone(), schedule_store, one_offs, settings())
+            .with_clock(Arc::new(move || c.load(Ordering::SeqCst)))
+            .with_automation_runs(store.clone());
+        s.pass().await.unwrap();
+        s.pass().await.unwrap();
+        let sent = h.events.of("FIN", WAKE_EVENT);
+        assert_eq!(sent.len(), 1, "not again while the queue is behind");
+        let data = sent[0].data.as_ref().unwrap();
+        assert_eq!((data["runId"].as_str(), data[RESUME_KEY].as_i64()), (Some("r1"), Some(7)));
+        assert!(sent[0].authentication.is_none(), "a wake-up with a user on it is dropped");
+        assert_eq!(store.1.lock()[0], (h.now() - STUCK_TOO_LATE_MS, h.now() - STUCK_AFTER_MS));
+        h.advance(STUCK_AFTER_MS / 1000);
+        s.pass().await.unwrap();
+        assert_eq!(h.events.of("FIN", WAKE_EVENT).len(), 2, "still stuck much later: tried again");
+    })
+    .await;
 }
 
 struct Instance {

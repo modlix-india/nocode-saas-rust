@@ -406,9 +406,12 @@ pub fn event_scheduler_of(
     ));
     let mq = Arc::new(integrations::Mq::from_config(&cfg.mq));
     let settings = cfg.core.scheduler.clone();
+    let automation_runs = Arc::new(automation::runtime::MongoRuns::new(mongo.clone()));
     let schedule_store = Arc::new(scheduler::ScheduleStore::new(mongo, settings.clone()));
     let one_offs = Arc::new(scheduler::ScheduledEventService::new(schedule_store.clone(), settings.clone()));
-    event_scheduler::EventScheduler::new(definitions, security_calls, mq, schedule_store, one_offs, settings).with_run_log(run_log)
+    event_scheduler::EventScheduler::new(definitions, security_calls, mq, schedule_store, one_offs, settings)
+        .with_run_log(run_log)
+        .with_automation_runs(automation_runs)
 }
 
 /// The automation engine over a connected core, its wake-ups on `one_offs`.
