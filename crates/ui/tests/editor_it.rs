@@ -1896,6 +1896,8 @@ struct FakeApple {
     refuse_profile: Mutex<Option<String>>,
     /// A capability Apple already has on: 409.
     push_already_on: Mutex<bool>,
+    /// The names of the profiles made, in order.
+    profile_names: Mutex<Vec<String>>,
     /// Profiles deleted so far: a profile made after a delete is "PROFILE<n>".
     deleted: Mutex<usize>,
 }
@@ -1954,6 +1956,7 @@ async fn create_profile(State(f): State<Arc<FakeApple>>, Json(b): Json<serde_jso
     use axum::response::IntoResponse;
     let bundle = b["data"]["relationships"]["bundleId"]["data"]["id"].as_str().unwrap_or("").to_string();
     f.calls.lock().unwrap().push(format!("profile {bundle}"));
+    f.profile_names.lock().unwrap().push(b["data"]["attributes"]["name"].as_str().unwrap_or("").to_string());
     if let Some(err) = f.refuse_profile.lock().unwrap().clone() {
         return (StatusCode::CONFLICT, err).into_response();
     }
@@ -2204,6 +2207,62 @@ async fn a_save_after_the_certificate_is_renewed_replaces_the_old_profile() {
     fake.calls.lock().unwrap().clear();
     let third = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &again.text()).await;
     assert_eq!(third.obj().get("iosProvisioningProfile"), Some(&s("PROFILE1")));
+    assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
+}
+
+/// A renamed app keeps its bundle id, so its profile and its push stay with that bundle
+/// (LZT-3043: "Fincity CP" renamed to "Fincity CP APP" got a profile of another bundle, and every
+/// iOS build failed).
+#[tokio::test]
+async fn a_renamed_ios_app_keeps_its_bundle_and_heals_a_profile_of_another_one() {
+    let (fake, url) = fake_apple().await;
+    let e = env_with(apple_cfg(&url, "C1"));
+    let ios = r#"{"details":{"name":"Shop App","ios":true,"iosPublishMode":"PLATFORM_ACCOUNT","pushNotifications":true}}"#;
+    let made = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], ios).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let id = made.id();
+
+    // Renamed: the same bundle and profile, no bundle for the new name.
+    finish_build(&e, &id).await;
+    fake.calls.lock().unwrap().clear();
+    let renamed = made.text().replace("Shop App", "Shop App New");
+    let r = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &renamed).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    assert_eq!(r.obj().get("iosBundleId"), Some(&s("com.modlix.apps.system.shopapp")));
+    assert_eq!(r.obj().get("iosProvisioningProfile"), Some(&s("PROFILE1")));
+    assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
+
+    // Renamed before the fix: the stored profile is the other bundle's, push was turned on there.
+    let plist = "<key>application-identifier</key>\n<string>TEAM.com.modlix.apps.system.shopappnew</string>";
+    let wrong = overridable::write::transport::base64_encode(plist.as_bytes());
+    *fake.profiles.lock().unwrap() = vec![("B2".into(), wrong.clone()), ("B1".into(), "NOPUSH".into())];
+    fake.bundles.lock().unwrap().insert("com.modlix.apps.system.shopappnew".into(), "B2".into());
+    finish_build(&e, &id).await;
+    let mut row = e.raw(&ui::editor::mobile::MOBILE_APP, "mobileApp", &id);
+    row.insert("iosProvisioningProfile".into(), s(&wrong));
+    use overridable::backend::Backend;
+    e.mem
+        .replace("mobileApp", overridable::write::persist::id_bson(&id), to_document(&ui::editor::mobile::MOBILE_APP, &row, None, &[]))
+        .await
+        .unwrap();
+    fake.calls.lock().unwrap().clear();
+    let mut body = r.obj();
+    body.insert("iosProvisioningProfile".into(), s(&wrong));
+    let healed = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &to_compact(&JValue::Object(body))).await;
+    assert_eq!(healed.status, StatusCode::OK, "{}", healed.text());
+    assert_eq!(healed.obj().get("iosBundleId"), Some(&s("com.modlix.apps.system.shopapp")));
+    assert_eq!(healed.obj().get("iosProvisioningProfile"), Some(&s("PROFILE2")), "made for its own bundle, after push was turned on");
+    assert_eq!(healed.obj().get("iosPushReady"), Some(&JValue::Bool(true)));
+    let calls = fake.calls.lock().unwrap().clone();
+    assert!(calls.contains(&"PUSH_NOTIFICATIONS B1".to_string()), "{calls:?}");
+    assert!(!calls.iter().any(|c| c.ends_with(" B2") || c.contains("shopappnew")), "the other bundle is left alone: {calls:?}");
+    assert_eq!(fake.profile_names.lock().unwrap().last().unwrap(), "shopapp - SYSTEM - App Store", "not the name the other bundle's profile holds");
+
+    // Set up once: the next save asks for nothing new.
+    finish_build(&e, &id).await;
+    fake.calls.lock().unwrap().clear();
+    let after = e.send("POST", "/api/ui/applications/testapp/mobileApps", Some(SYSTEM), &[("x-test-auth", MOBILE)], &healed.text()).await;
+    assert_eq!(after.status, StatusCode::OK, "{}", after.text());
     assert_eq!(*fake.calls.lock().unwrap(), names(&["find com.modlix.apps.system.shopapp", "profiles"]));
 }
 

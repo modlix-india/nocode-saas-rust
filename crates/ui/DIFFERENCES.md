@@ -490,3 +490,11 @@ The write path is the `overridable` crate's, so its differences hold here too
     (`PENDING_TIMEOUT_SECS`, `RUNNING_TIMEOUT_SECS`), and store it. `POST
     /api/ui/applications/{appCode}/mobileApps/{id}/cancel` cancels a queued or running build
     (`UI.MOBILE_APP_NOTHING_BUILDING`, 409, when there is none).
+47. **A renamed iOS app keeps its bundle id everywhere (Rust only, LZT-3043).** The saved
+    `iosBundleId` never changes, but Java (and Rust until now) asked Apple for the profile and
+    turned push on by the bundle id made from today's name, so a renamed app got a profile of
+    another bundle and its iOS build failed. Later saves look the bundle up by the saved id
+    (`Apple::app_bundle`; an id that is not `<prefix>.<client>.` is still looked up by name) and
+    name a renamed app's profile after its bundle, as Apple refuses a profile name in use. A
+    stored profile made for another bundle is replaced on the next save, and push is set up again
+    for the app's own bundle (`iosPushReady` starts over).
