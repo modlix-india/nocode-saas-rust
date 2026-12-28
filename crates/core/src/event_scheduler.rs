@@ -34,6 +34,7 @@ use parking_lot::Mutex;
 use rand::seq::SliceRandom;
 use serde_json::{Map, Value};
 
+use crate::automation::engine::{RunStore, RESUME_KEY, STUCK_AFTER_MS, STUCK_TOO_LATE_MS, WAKE_EVENT};
 use crate::cron::{self, CronExpression};
 use crate::error::CoreError;
 use crate::scheduler::{
@@ -271,6 +272,11 @@ pub struct EventScheduler {
     one_offs: Arc<ScheduledEventService>,
     settings: EventSchedulerSettings,
     run_log: Option<Arc<dyn RunLog>>,
+    /// The automation runs, for those whose worker died ([`Self::resume_stuck_runs`]).
+    automation_runs: Option<Arc<dyn RunStore>>,
+    /// The stuck runs handed out, each with its version and when: spares a repeat while the queue is behind;
+    /// the version check of the run is what guarantees that one delivery goes on with it.
+    resumed: Mutex<HashMap<String, (i64, i64)>>,
     instance_id: String,
     pass_running: AtomicBool,
     /// The last tick dealt with per schedule and client: only spares a repeat insert every
@@ -300,6 +306,8 @@ impl EventScheduler {
             one_offs,
             settings,
             run_log: None,
+            automation_runs: None,
+            resumed: Mutex::default(),
             instance_id: instance_id(),
             pass_running: AtomicBool::new(false),
             handled: Mutex::default(),
@@ -313,6 +321,36 @@ impl EventScheduler {
     pub fn with_run_log(mut self, run_log: Arc<dyn RunLog>) -> Self {
         self.run_log = Some(run_log);
         self
+    }
+
+    pub fn with_automation_runs(mut self, runs: Arc<dyn RunStore>) -> Self {
+        self.automation_runs = Some(runs);
+        self
+    }
+
+    /// Hands the automation runs whose worker died back to core-events (LZT-3154), as a wake-up that names the
+    /// run and the version it stopped at. A failure is logged and does not fail the pass: the next one looks again.
+    async fn resume_stuck_runs(&self, now: i64) {
+        let Some(runs) = &self.automation_runs else { return };
+        let stuck = match runs.stuck(now - STUCK_TOO_LATE_MS, now - STUCK_AFTER_MS).await {
+            Ok(r) => r,
+            Err(e) => return tracing::warn!("Stuck automation runs could not be read: {}", e.text()),
+        };
+        self.resumed.lock().retain(|_, (_, at)| now - *at < STUCK_AFTER_MS);
+        for run in stuck {
+            if self.resumed.lock().get(&run.id).is_some_and(|(v, _)| *v == run.version) {
+                continue;
+            }
+            let data = Map::from_iter([("runId".to_string(), Value::from(run.id.clone())), (RESUME_KEY.to_string(), Value::from(run.version))]);
+            let qob = que_object(&run.app_code, &run.client_code, WAKE_EVENT, data, run.draft);
+            match self.raiser.create_event(qob, run.draft).await {
+                Ok(_) => {
+                    tracing::warn!("Automation run {} of {} for {} lost its worker; handed out again", run.id, run.app_code, run.client_code);
+                    self.resumed.lock().insert(run.id, (run.version, now));
+                }
+                Err(e) => tracing::warn!("Automation run {} could not be handed out again: {}", run.id, e.text()),
+            }
+        }
     }
 
     /// Tests only (`setClock`).
@@ -395,6 +433,7 @@ impl EventScheduler {
         let counts = Counts::default();
         let done = async {
             self.store.ensure_indexes().await?;
+            self.resume_stuck_runs(now).await;
             self.recurring(now, &counts).await?;
             self.due_one_offs(now, &counts).await
         }
