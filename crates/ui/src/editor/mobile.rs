@@ -746,8 +746,8 @@ impl MobileApps {
             Self::set_details_version(&mut app, &existing)?;
             let name = Self::app_name(&app);
             let made = async {
-                let (_, apple_id) = self.apple.get_or_create_bundle_id(&client, &name).await?;
-                let profile = self.apple.provisioning_profile(&apple_id, &format!("{name} - {client} - App Store")).await?;
+                let (apple_id, profile_name) = self.apple.app_bundle(&client, &name, str_field(&existing, "iosBundleId")).await?;
+                let profile = self.apple.provisioning_profile(&apple_id, &profile_name).await?;
                 if profile.trim().is_empty() && !self.apple.cfg.apple_certificate_id.trim().is_empty() {
                     anyhow::bail!("Failed to create or retrieve provisioning profile. Certificate ID is configured but no profile could be obtained.");
                 }
@@ -779,9 +779,15 @@ impl MobileApps {
         // the stored profile: the save itself never fails for it.
         if platform && configured && has(&existing, "iosBundleId") && !self.apple.cfg.apple_certificate_id.trim().is_empty() {
             let name = Self::app_name(&app);
+            // A stored profile of another bundle (an app renamed before LZT-3043's fix): push was
+            // turned on for that bundle too, so it is set up again for the app's own.
+            let made_for = str_field(&existing, "iosProvisioningProfile").and_then(crate::editor::apple::profile_bundle);
+            if made_for.is_some() && made_for.as_deref() != str_field(&existing, "iosBundleId") {
+                app.insert("iosPushReady".into(), JValue::Bool(false));
+            }
             let current = async {
-                let (_, apple_id) = self.apple.get_or_create_bundle_id(&client, &name).await?;
-                self.apple.provisioning_profile(&apple_id, &format!("{name} - {client} - App Store")).await
+                let (apple_id, profile_name) = self.apple.app_bundle(&client, &name, str_field(&existing, "iosBundleId")).await?;
+                self.apple.provisioning_profile(&apple_id, &profile_name).await
             }
             .await;
             match current {
@@ -849,9 +855,9 @@ impl MobileApps {
         let ready = app.get("iosPushReady") == Some(&JValue::Bool(true));
         if Self::platform_ios(app) && !ready && self.apple.configured_for_bundle_id() {
             let made = async {
-                let (_, apple_id) = self.apple.get_or_create_bundle_id(client, &name).await?;
+                let (apple_id, profile_name) = self.apple.app_bundle(client, &name, str_field(app, "iosBundleId")).await?;
                 self.apple.enable_push(&apple_id).await?;
-                self.apple.replace_profile(&apple_id, &format!("{name} - {client} - App Store")).await
+                self.apple.replace_profile(&apple_id, &profile_name).await
             }
             .await
             .map_err(|e| Self::push_failure(e, "Failed to turn on push notifications for the iOS app"))?;
