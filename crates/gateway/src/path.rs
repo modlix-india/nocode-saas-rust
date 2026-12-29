@@ -78,10 +78,16 @@ pub fn first_label(host: &str) -> &str {
 
 /// A `t-<32 lowercase hex>` first label: an editing session's draft grant.
 pub fn is_draft_token_label(host: &str) -> bool {
-    let l = first_label(host);
-    l.len() == 34
-        && l.starts_with("t-")
-        && l[2..].bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    first_label(host).strip_prefix("t-").is_some_and(is_hex32)
+}
+
+/// A `d<32 lowercase hex>` first label: an app's minted draft host (security's `new_draft_host`).
+pub fn is_draft_host_label(host: &str) -> bool {
+    first_label(host).strip_prefix('d').is_some_and(is_hex32)
+}
+
+fn is_hex32(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 #[cfg(test)]
@@ -171,5 +177,9 @@ mod tests {
         assert!(!is_draft_token_label("t-0123456789ABCDEF0123456789abcdef.apps.modlix.com"));
         assert!(!is_draft_token_label("tea.modlix.com"));
         assert!(!is_draft_token_label("t-123.modlix.com"));
+        assert!(is_draft_host_label("d0123456789abcdef0123456789abcdef.dev.modlix.com"));
+        assert!(!is_draft_host_label("d0123456789ABCDEF0123456789abcdef.dev.modlix.com"));
+        assert!(!is_draft_host_label("t-0123456789abcdef0123456789abcdef.modlix.com"));
+        assert!(!is_draft_host_label("demo.modlix.com"));
     }
 }
