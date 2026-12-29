@@ -466,6 +466,44 @@ async fn draft_hosts() {
     assert_eq!((hd["clientcode"].as_str(), hd["appcode"].as_str()), (Some("SYSTEM"), Some("nothing")));
 }
 
+/// A minted draft host (`d<32 hex>`) is the draft of its own app and client, whether or not the
+/// address names them: the app shell links its stylesheet as `/<app>/<client>/page/api/ui/style`,
+/// and a draft page got the live one (SZ-1044).
+#[tokio::test]
+async fn a_draft_host_with_its_own_codes_in_the_url_is_the_draft() {
+    let (app, fake) = setup().await;
+    let host = "d0123456789abcdef0123456789abcdef.example";
+    fake.hosts.lock().unwrap().insert(host.into(), json!(["FIN", "leadzump", "DRAFT"]));
+    let draft_of = |b: &[u8]| j(b)["headers"].get("x-draft").cloned();
+
+    let (_, _, b) = call(&app, req("GET", "/leadzump/FIN/page/api/ui/style?theme=x", &[("host", host)], "")).await;
+    assert_eq!(draft_of(&b), Some(json!("true")));
+    let hd = &j(&b)["headers"];
+    assert_eq!((hd["clientcode"].as_str(), hd["appcode"].as_str()), (Some("FIN"), Some("leadzump")));
+
+    // Another app or another client named on that host is served live, as before.
+    for path in ["/other/FIN/page/api/x", "/leadzump/ELSE/page/api/x"] {
+        let (_, _, b) = call(&app, req("GET", path, &[("host", host)], "")).await;
+        assert_eq!(draft_of(&b), None, "{path}");
+    }
+
+    // The same label on a host that is not a draft, and a host that is no minted draft: live.
+    let live = "dffffffffffffffffffffffffffffffff.example";
+    fake.hosts.lock().unwrap().insert(live.into(), json!(["FIN", "leadzump", "LIVE"]));
+    fake.hosts.lock().unwrap().insert("d.example".into(), json!(["FIN", "leadzump", "DRAFT"]));
+    for h in [live, "d.example"] {
+        let (_, _, b) = call(&app, req("GET", "/leadzump/FIN/page/api/x", &[("host", h)], "")).await;
+        assert_eq!(draft_of(&b), None, "{h}");
+    }
+
+    // Security failing: the codes in the address still answer, live.
+    *fake.security_down.lock().unwrap() = true;
+    let down = "deeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee.example";
+    let (s, _, b) = call(&app, req("GET", "/leadzump/FIN/page/api/x", &[("host", down)], "")).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(draft_of(&b), None);
+}
+
 #[tokio::test]
 async fn host_resolution_edge_answers() {
     let (app, fake) = setup().await;
