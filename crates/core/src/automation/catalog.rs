@@ -15,7 +15,7 @@
 //! title, sentence, description, category
 //! trigger only: subject ("deal"), subjectPath ("dealId"), fields [ { name, label, type, options } ],
 //!               params [ { name, label, type, required, options, match } ], oneLivePer, oneLiveMessage, runEvent,
-//!               finishAfter, stopWhen [ { event, outcome, words, by } ], holds { flag, match, messaging, drop,
+//!               finishAfter, stopWhen [ { event, outcome, words, by, filter } ], holds { flag, match, messaging, drop,
 //!               fresh, waiting, safety }
 //! action only:  params [ { name, label, type, required, options, variables, keys, keysFrom } ],
 //!               outputs [ { name, label, type } ], idempotent, ask
@@ -310,7 +310,7 @@ pub struct TriggerRules {
     pub holds: Option<HoldRule>,
 }
 
-/// One event of a trigger's `stopWhen` (LZT-3081): `{ event, outcome, words, by, subjectPath }`. `words` may
+/// One event of a trigger's `stopWhen` (LZT-3081): `{ event, outcome, words, by, subjectPath, filter }`. `words` may
 /// name the event's fields in braces ("Taken over by {userName}"); `by` is the field that names who.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TriggerStop {
@@ -325,6 +325,10 @@ pub struct TriggerStop {
     /// Without it, the event's own catalog entry says, as for a "Stop when".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject_path: Option<String>,
+    /// Only an event these conditions hold for stops the run (LZT-3031), as a "Stop when" line's own:
+    /// `event.*` is the event, `trigger.*` what started the run (this visit, moved or cancelled).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter: Option<serde_json::Value>,
 }
 
 /// A trigger's `holds` (LZT-3080): `{ flag, match, messaging, drop, fresh, waiting, safety }`.
@@ -395,6 +399,7 @@ pub fn trigger_rules(def: &JMap) -> Option<TriggerRules> {
                     words: text(x, "words").map(str::to_string),
                     by: text(x, "by").map(str::to_string),
                     subject_path: text(x, "subjectPath").map(str::to_string),
+                    filter: x.get("filter").filter(|f| f.as_object().is_some()).map(|f| serde_json::to_value(f).unwrap_or_default()),
                 })
             })
             .collect(),
@@ -692,7 +697,8 @@ mod tests {
                 outcome: Some("TAKEN_OVER".into()),
                 words: Some("Taken over by {userName}".into()),
                 by: Some("userName".into()),
-                subject_path: Some("dealId".into())
+                subject_path: Some("dealId".into()),
+                filter: None
             }],
             "a stop without an event is left out"
         );
@@ -705,6 +711,13 @@ mod tests {
         let t = trigger(&def).unwrap();
         assert_eq!(get(&t, "finishAfter").as_str(), Some("P1D"));
         assert_eq!(get(&t, "holdsWaiting").as_str(), Some("Waiting for the questions"));
+        // A stop's own conditions (LZT-3031); anything but an object is no condition.
+        let r = trigger_rules(&doc(
+            r#"{"name":"E","automation":{"stopWhen":[{"event":"MOVED","filter":{"field":"event.id","operator":"EQUALS","value":"{{trigger.id}}"}},{"event":"GONE","filter":"x"}]}}"#,
+        ))
+        .unwrap();
+        assert_eq!(r.stops[0].filter, Some(serde_json::json!({"field": "event.id", "operator": "EQUALS", "value": "{{trigger.id}}"})));
+        assert_eq!(r.stops[1].filter, None);
         // A hold without its flag says nothing; each part alone is enough to make rules.
         assert!(trigger_rules(&doc(r#"{"name":"E","automation":{"holds":{"match":"productId"}}}"#)).is_none());
         assert!(trigger_rules(&doc(r#"{"name":"E","automation":{"finishAfter":"PT1H"}}"#)).is_some());

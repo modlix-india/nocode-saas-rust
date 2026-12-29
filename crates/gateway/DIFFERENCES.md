@@ -43,6 +43,13 @@ stripping).
   straight through. This is what makes a tenant's webhook address
   `https://<host>/<appCode>/<CLIENTCODE>/api/webhooks/<provider>` (ui DIFFERENCES.md item 39)
   run for that tenant.
+- **A draft host with its own codes in the address is the draft** (SZ-1044; `resolve.rs`
+  `own_draft_host`). In Java, and here until now, codes in the address always meant the live
+  surface. The app shell and the server renderer link the stylesheet as
+  `/<appCode>/<clientCode>/page/api/ui/style`, so a draft page showed the live styles and an edited
+  style never appeared before a publish. Now, on a minted draft host (`d<32 hex>`) whose own app and
+  client are the ones named, `x-draft` is set. Other codes on that host stay live, no other host is
+  looked up, and a failed lookup is live.
 
 - **Routes with a rewrite and fixed codes** (2026-10-23, website lead intake; `routes.rs`,
   `proxy.rs` `upstream_headers`). A route may set `rewrite` (its prefix in the forwarded path is

@@ -559,6 +559,8 @@ async fn sso_bounce_logout_and_one_time_tokens() {
     assert_eq!(ok.header("cache-control").as_deref(), Some("no-store"));
     assert_eq!(ok.header("x-frame-options").as_deref(), Some("DENY"));
     assert!(ok.text().contains("var back='https://app.example/x';var targetAppCode='testapp';var targetClientCode='SYSTEM';"));
+    // PLAT-1779: the one-time token asks for rememberMe, so a Remember me session stays one.
+    assert!(ok.text().contains("authMode:'COOKIE',rememberMe:true"));
     let out = s.call(get_req("/hassso?targetAppCode=testapp&mode=logout&returnUrl=https://app.example:8443/")).await;
     assert!(out.text().contains("window.location.replace('https://app.example:8443/');"));
     for (query, status) in [

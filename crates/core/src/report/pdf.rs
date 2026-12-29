@@ -10,6 +10,15 @@
 //! caller's own screen, so there is no scope check, and the app's wrapper (`<App>.reportPdf`)
 //! decides who may export (the function is reachable only inside a KIRun definition).
 //!
+//! A column object may give (ADZ-2749) `decimals` (0 to 4) for its number cells; without it MONEY
+//! and plain numbers keep 2 and PERCENT 1, as before.
+//!
+//! An item may also carry (ADZ-2749) `chart` instead of `image`: a chart drawn here as an SVG
+//! from its rows ([`super::chart_svg`]), so a PDF built with no screen still has its charts;
+//! `kpis` (at most 6 tiles: `{"label", "value", "format", "currency", "change", "note"}`,
+//! `change` a percent) and `text` (a paragraph, or a list of at most 20). A column key or a chart
+//! key may name a nested value with dots (`metrics.spend`).
+//!
 //! Output `result`: `{"ok": true, "fileName": "Sales dashboard 2026-11-21.pdf", "contentType":
 //! "application/pdf", "size": <bytes>, "sha256": "<hex>", "data": "data:application/pdf;base64,..."}`
 //! (the UI turns `data` into a Blob and downloads it as `fileName`), or `{"ok": false, "error":
@@ -20,6 +29,7 @@ use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 
+use super::chart_svg::{self, Chart};
 use super::spec::{Obj, ReportError, R};
 
 pub const MAX_ITEMS: usize = 24;
@@ -29,6 +39,9 @@ pub const MAX_COLUMNS: usize = 40;
 pub const MAX_BYTES: usize = 8 * 1024 * 1024;
 const PNG_PREFIX: &str = "data:image/png;base64,";
 const PNG_MAGIC: &[u8] = b"\x89PNG\r\n\x1a\n";
+pub const MAX_KPIS: usize = 6;
+pub const MAX_PARAGRAPHS: usize = 20;
+pub const MAX_PARAGRAPH_CHARS: usize = 4000;
 
 /// Where the HTML becomes a PDF (the sidecar live, a fake in tests).
 #[async_trait]
@@ -52,6 +65,8 @@ pub struct Column {
     pub label: String,
     pub format: Option<String>,
     pub currency: Option<String>,
+    /// Decimals of a number cell (0 to 4); none = 2 for MONEY and plain numbers, 1 for PERCENT.
+    pub decimals: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -60,9 +75,23 @@ pub struct Item {
     pub subtitle: Option<String>,
     /// The base64 of a PNG (checked), without the data URL prefix.
     pub image: Option<String>,
+    /// A chart drawn here (never with `image`).
+    pub chart: Option<Chart>,
+    pub kpis: Vec<Kpi>,
+    /// Paragraphs of text.
+    pub text: Vec<String>,
     pub columns: Vec<Column>,
     /// One text per column.
     pub rows: Vec<Vec<Cell>>,
+}
+
+/// A KPI tile: its value already as shown; `change` a percent against the period before.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kpi {
+    pub label: String,
+    pub value: String,
+    pub change: Option<f64>,
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -133,7 +162,7 @@ pub fn parse(doc: &Value) -> R<Document> {
 
 fn parse_item(v: &Value, path: &str, indian: bool) -> R<Item> {
     let Value::Object(o) = v else { return err("BAD_KIND", path, format!("{path} must be an object.")) };
-    keys(o, &["name", "subtitle", "image", "columns", "rows"], path)?;
+    keys(o, &["name", "subtitle", "image", "chart", "kpis", "text", "columns", "rows"], path)?;
     let image = match text(o, "image", path)? {
         None => None,
         Some(url) => {
@@ -147,6 +176,15 @@ fn parse_item(v: &Value, path: &str, indian: bool) -> R<Item> {
             Some(b64.to_string())
         }
     };
+    let chart = match o.get("chart") {
+        None | Some(Value::Null) => None,
+        Some(c) => Some(chart_svg::parse(c, &format!("{path}.chart"))?),
+    };
+    if chart.is_some() && image.is_some() {
+        return err("BAD_KIND", format!("{path}.chart"), "An item takes an image or a chart, not both.");
+    }
+    let kpis = parse_kpis(o, path, indian)?;
+    let paragraphs = parse_text(o, path)?;
     let columns_in = match o.get("columns") {
         None | Some(Value::Null) => &[][..],
         Some(Value::Array(a)) => a.as_slice(),
@@ -158,7 +196,7 @@ fn parse_item(v: &Value, path: &str, indian: bool) -> R<Item> {
     for (j, c) in columns_in.iter().enumerate() {
         let cp = format!("{path}.columns[{j}]");
         match c {
-            Value::String(k) if !k.trim().is_empty() => columns.push(Column { key: k.clone(), label: k.clone(), format: None, currency: None }),
+            Value::String(k) if !k.trim().is_empty() => columns.push(Column { key: k.clone(), label: k.clone(), format: None, currency: None, decimals: None }),
             Value::Object(co) => {
                 if matches!(co.get("hidden"), Some(Value::Bool(true))) {
                     continue;
@@ -169,7 +207,12 @@ fn parse_item(v: &Value, path: &str, indian: bool) -> R<Item> {
                     Some(_) => return err("BAD_KIND", format!("{cp}.key"), format!("{cp}.key must be a text.")),
                 };
                 let label = text(co, "label", &cp)?.unwrap_or_else(|| key.clone());
-                columns.push(Column { key, label, format: text(co, "format", &cp)?, currency: text(co, "currency", &cp)? });
+                let decimals = match co.get("decimals") {
+                    None | Some(Value::Null) => None,
+                    Some(Value::Number(n)) if n.as_u64().is_some_and(|d| d <= 4) => n.as_u64().map(|d| d as usize),
+                    Some(_) => return err("BAD_KIND", format!("{cp}.decimals"), format!("{cp}.decimals must be a whole number from 0 to 4.")),
+                };
+                columns.push(Column { key, label, format: text(co, "format", &cp)?, currency: text(co, "currency", &cp)?, decimals });
             }
             _ => return err("BAD_KIND", cp.clone(), format!("{cp} must be a column key or an object with key and label.")),
         }
@@ -196,7 +239,7 @@ fn parse_item(v: &Value, path: &str, indian: bool) -> R<Item> {
                 .iter()
                 .map(|c| match ro.get(&format!("{}_label", c.key)).filter(|v| !v.is_null()) {
                     Some(l) => cell(l, &Column { format: None, ..c.clone() }, indian),
-                    None => cell(ro.get(&c.key).unwrap_or(&Value::Null), c, indian),
+                    None => cell(at(ro, &c.key).unwrap_or(&Value::Null), c, indian),
                 })
                 .collect(),
             // A row list: values by position.
@@ -205,7 +248,76 @@ fn parse_item(v: &Value, path: &str, indian: bool) -> R<Item> {
         };
         rows.push(cells);
     }
-    Ok(Item { name: text(o, "name", path)?.unwrap_or_default(), subtitle: text(o, "subtitle", path)?, image, columns, rows })
+    Ok(Item { name: text(o, "name", path)?.unwrap_or_default(), subtitle: text(o, "subtitle", path)?, image, chart, kpis, text: paragraphs, columns, rows })
+}
+
+fn parse_kpis(o: &Obj, path: &str, indian: bool) -> R<Vec<Kpi>> {
+    let list = match o.get("kpis") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(Value::Array(a)) => a,
+        Some(_) => return err("BAD_KIND", format!("{path}.kpis"), format!("{path}.kpis must be a list.")),
+    };
+    if list.len() > MAX_KPIS {
+        return err("TOO_MANY", format!("{path}.kpis"), format!("An item takes at most {MAX_KPIS} KPI tiles; this one has {}.", list.len()));
+    }
+    let mut out = Vec::new();
+    for (i, k) in list.iter().enumerate() {
+        let kp = format!("{path}.kpis[{i}]");
+        let Value::Object(ko) = k else { return err("BAD_KIND", kp.clone(), format!("{kp} must be an object (label, value).")) };
+        keys(ko, &["label", "value", "format", "currency", "change", "note"], &kp)?;
+        let format = text(ko, "format", &kp)?;
+        let currency = text(ko, "currency", &kp)?;
+        let value = match ko.get("value") {
+            None | Some(Value::Null) => "–".to_string(),
+            Some(Value::Number(n)) => chart_svg::full(n.as_f64().unwrap_or(0.0), format.as_deref(), currency.as_deref(), indian),
+            Some(Value::String(s)) => s.trim().to_string(),
+            Some(_) => return err("BAD_KIND", format!("{kp}.value"), format!("{kp}.value must be a number or a text.")),
+        };
+        let change = match ko.get("change") {
+            None | Some(Value::Null) => None,
+            Some(Value::Number(n)) => n.as_f64().filter(|x| x.is_finite()),
+            Some(_) => return err("BAD_KIND", format!("{kp}.change"), format!("{kp}.change must be a number (a percent).")),
+        };
+        out.push(Kpi { label: text(ko, "label", &kp)?.unwrap_or_default(), value, change, note: text(ko, "note", &kp)? });
+    }
+    Ok(out)
+}
+
+fn parse_text(o: &Obj, path: &str) -> R<Vec<String>> {
+    let paras: Vec<&Value> = match o.get("text") {
+        None | Some(Value::Null) => return Ok(vec![]),
+        Some(v @ Value::String(_)) => vec![v],
+        Some(Value::Array(a)) => a.iter().collect(),
+        Some(_) => return err("BAD_KIND", format!("{path}.text"), format!("{path}.text must be a text or a list of texts.")),
+    };
+    if paras.len() > MAX_PARAGRAPHS {
+        return err("TOO_MANY", format!("{path}.text"), format!("An item takes at most {MAX_PARAGRAPHS} paragraphs."));
+    }
+    let mut out = Vec::new();
+    for (i, p) in paras.into_iter().enumerate() {
+        let Value::String(s) = p else { return err("BAD_KIND", format!("{path}.text[{i}]"), "A paragraph must be a text.") };
+        if s.chars().count() > MAX_PARAGRAPH_CHARS {
+            return err("TOO_LARGE", format!("{path}.text[{i}]"), format!("A paragraph takes at most {MAX_PARAGRAPH_CHARS} characters."));
+        }
+        if !s.trim().is_empty() {
+            out.push(s.trim().to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// A row's value by key; a key with dots (`metrics.spend`) that is not itself a key walks into
+/// nested objects.
+pub fn at<'a>(o: &'a Obj, key: &str) -> Option<&'a Value> {
+    if let Some(v) = o.get(key) {
+        return Some(v);
+    }
+    let mut parts = key.split('.');
+    let mut v = o.get(parts.next()?)?;
+    for p in parts {
+        v = v.as_object()?.get(p)?;
+    }
+    Some(v)
 }
 
 /// A value as the table shows it; `indian` groups digits as the en-IN locale does (12,34,567).
@@ -217,12 +329,12 @@ fn cell(v: &Value, c: &Column, indian: bool) -> Cell {
         Value::Number(n) => {
             let x = n.as_f64().unwrap_or(0.0);
             let text = match c.format.as_deref() {
-                Some("PERCENT") => format!("{}%", group(x, 1, indian)),
+                Some("PERCENT") => format!("{}%", group(x, c.decimals.unwrap_or(1), indian)),
                 Some("MONEY") => match &c.currency {
-                    Some(cur) => format!("{cur} {}", group(x, 2, indian)),
-                    None => group(x, 2, indian),
+                    Some(cur) => format!("{cur} {}", group(x, c.decimals.unwrap_or(2), indian)),
+                    None => group(x, c.decimals.unwrap_or(2), indian),
                 },
-                _ => group(x, 2, indian),
+                _ => group(x, c.decimals.unwrap_or(2), indian),
             };
             Cell { text, number: true }
         }
@@ -305,6 +417,13 @@ h2 { font-size: 12pt; margin: 0 0 1mm 0; font-weight: 600; }\
 .item-sub { color: #555; font-size: 8.5pt; margin: 0 0 2mm 0; }\
 .chart { text-align: center; margin: 1mm 0 3mm 0; break-inside: avoid; }\
 .chart img { max-width: 100%; max-height: 115mm; }\
+.chart svg { width: 100%; height: auto; }\
+.kpis { display: flex; flex-wrap: wrap; gap: 3mm; margin: 1mm 0 3mm 0; break-inside: avoid; }\
+.kpi { flex: 0 0 56mm; border: 1px solid #ddd; padding: 2.5mm 3mm; }\
+.kpi-label { color: #555; font-size: 8pt; }\
+.kpi-value { font-size: 14pt; font-weight: 600; margin: 0.5mm 0; white-space: nowrap; }\
+.kpi-change, .kpi-note { color: #555; font-size: 8pt; }\
+.para { margin: 0 0 2mm 0; line-height: 1.4; }\
 table { width: 100%; border-collapse: collapse; }\
 thead { display: table-header-group; }\
 tr { break-inside: avoid; }\
@@ -326,6 +445,7 @@ pub fn html(doc: &Document, now: DateTime<Utc>) -> String {
         h.push_str(&format!("<div class=\"doc-sub\">{}</div>", escape(s)));
     }
     h.push_str(&format!("<div class=\"generated\">Generated on {}</div>", escape(&generated_on(doc.generated_at.as_deref(), now))));
+    let indian = doc.locale.as_deref().is_some_and(|l| l.to_ascii_uppercase().ends_with("-IN"));
     for it in &doc.items {
         h.push_str("<section class=\"item\"><div class=\"item-head\">");
         if !it.name.is_empty() {
@@ -335,6 +455,28 @@ pub fn html(doc: &Document, now: DateTime<Utc>) -> String {
             h.push_str(&format!("<div class=\"item-sub\">{}</div>", escape(s)));
         }
         h.push_str("</div>");
+        for p in &it.text {
+            h.push_str(&format!("<p class=\"para\">{}</p>", escape(p)));
+        }
+        if !it.kpis.is_empty() {
+            h.push_str("<div class=\"kpis\">");
+            for k in &it.kpis {
+                h.push_str(&format!("<div class=\"kpi\"><div class=\"kpi-label\">{}</div><div class=\"kpi-value\">{}</div>", escape(&k.label), escape(&k.value)));
+                if let Some(c) = k.change {
+                    let arrow = if c > 0.0 { "▲ " } else if c < 0.0 { "▼ " } else { "" };
+                    h.push_str(&format!("<div class=\"kpi-change\">{arrow}{}% vs before</div>", group(c.abs(), 1, false)));
+                }
+                if let Some(n) = &k.note {
+                    h.push_str(&format!("<div class=\"kpi-note\">{}</div>", escape(n)));
+                }
+                h.push_str("</div>");
+            }
+            h.push_str("</div>");
+        }
+        if let Some(c) = &it.chart {
+            // Every text inside is escaped by chart_svg.
+            h.push_str(&format!("<div class=\"chart\">{}</div>", chart_svg::svg(c, &it.name, indian)));
+        }
         if let Some(b64) = &it.image {
             // The base64 alphabet has no quote or angle bracket; checked as a PNG in `parse`.
             h.push_str(&format!("<div class=\"chart\"><img alt=\"{}\" src=\"{PNG_PREFIX}{}\"></div>", escape(&it.name), escape(b64)));

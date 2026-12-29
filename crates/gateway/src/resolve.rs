@@ -20,7 +20,7 @@ use platform::cache::LocalCaches;
 use platform::upstream::Upstream;
 use serde_json::Value;
 
-use crate::path::{codes_from_url, is_draft_token_label, plausible_codes};
+use crate::path::{codes_from_url, is_draft_host_label, is_draft_token_label, plausible_codes};
 
 pub const DEFAULT_CLIENT: &str = "SYSTEM";
 pub const DEFAULT_APP: &str = "nothing";
@@ -102,7 +102,8 @@ impl Resolver {
         if !is_draft_token_label(host) {
             if let Some((client_code, app_code)) = codes_from_url(codes_part) {
                 if !codes_unverified || self.names_real_app(&client_code, &app_code).await {
-                    return Ok(Resolved { client_code, app_code, draft: false });
+                    let draft = self.own_draft_host(scheme, host, port, &client_code, &app_code).await;
+                    return Ok(Resolved { client_code, app_code, draft });
                 }
             }
             let (client_code, app_code, surface) = self.host_codes(scheme, host, port).await?;
@@ -119,6 +120,25 @@ impl Resolver {
             ),
         };
         Ok(self.draft_surface(host, &client, &app).await)
+    }
+
+    /// Whether `host` is the minted draft host of this very client and app. Codes in the address
+    /// used to mean live on such a host too, so a draft page, whose shell links its stylesheet as
+    /// `/<app>/<client>/page/api/ui/style`, showed the live styles (SZ-1044). Only a draft label
+    /// is looked up; a failed lookup is live, as before.
+    async fn own_draft_host(&self, scheme: &str, host: &str, port: &str, client_code: &str, app_code: &str) -> bool {
+        if !is_draft_host_label(host) {
+            return false;
+        }
+        match self.host_codes(scheme, host, port).await {
+            Ok((client, app, surface)) => {
+                surface.eq_ignore_ascii_case("DRAFT") && client == client_code && app == app_code
+            }
+            Err(e) => {
+                tracing::warn!(host, error = %e, "draft host lookup failed, serving live");
+                false
+            }
+        }
     }
 
     /// Whether the client owns the app or has access to it (`hasReadAccess`), cached (see the
