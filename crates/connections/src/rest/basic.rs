@@ -166,7 +166,7 @@ fn java_class_name(v: &Value) -> &'static str {
 }
 
 /// `BasicRestService.call`.
-pub async fn call(svc: &Connections, conn: &Connection, request: RestRequest, file_download: bool) -> ConnResult<Option<RestResponse>> {
+pub async fn call(svc: &Connections, conn: &Connection, mut request: RestRequest, file_download: bool) -> ConnResult<Option<RestResponse>> {
     let Some(applied) = apply_connection_details(conn, &request.url, request.ignore_default_headers, request.timeout)? else {
         return Err(ConnError::msg_as(StatusCode::BAD_REQUEST, messages::CONNECTION_DETAILS_MISSING, "CORE.CONNECTION_INCOMPLETE", &[conn.name()]));
     };
@@ -207,9 +207,13 @@ pub async fn call(svc: &Connections, conn: &Connection, request: RestRequest, fi
     let content_type = headers.content_type()?;
 
     if let Some(ct) = content_type.as_ref().filter(|ct| ct.is_compatible_with(&media_type::multipart_form_data())) {
-        let payload = request.payload.as_ref().ok_or_else(npe_form_payload)?;
-        let parts = body::multipart_parts(payload)?;
+        // Each form of the file goes as soon as the next one is made: only the body itself is held
+        // while it is sent.
+        let payload = request.payload.take().ok_or_else(npe_form_payload)?;
+        let parts = body::multipart_parts(&payload)?;
+        drop(payload);
         let (bytes, header) = body::multipart_body(&parts, ct, &body::boundary());
+        drop(parts);
         headers.set("Content-Type", &header);
         let out = OutboundRequest { method, uri, headers: headers.lines(), body: Some(bytes) };
         return exchange(svc, out, applied.timeout, file_download).await.map(Some);

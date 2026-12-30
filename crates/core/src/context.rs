@@ -36,6 +36,50 @@ pub struct RequestContext {
     /// only text, so a `GenericException` (with its status) travels up the runtime as its
     /// message and is recovered here at the edge: Java lets it through unwrapped.
     pub raised: parking_lot::Mutex<Option<CoreError>>,
+    /// Rust only (LZT-3168): files read for one upload ([`SetAside`]).
+    pub set_aside: SetAside,
+}
+
+/// Files a run has read only to send them on. KIRun copies a step's result into every step and
+/// nested function it passes through, which for a 100 MB file came to more than 1 GB; so the file
+/// waits here and the definition carries a short ticket instead. `FileToBase64` with `forUpload`
+/// puts it here, and the `CoreServices.REST` call that is given the ticket takes it out.
+///
+/// A ticket is random, opens a file only in the request that read it, and only once.
+#[derive(Default)]
+pub struct SetAside(parking_lot::Mutex<std::collections::HashMap<String, String>>);
+
+/// Never the files themselves, nor their tickets.
+impl std::fmt::Debug for SetAside {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SetAside({})", self.0.lock().len())
+    }
+}
+
+impl SetAside {
+    const TICKET: &'static str = "upload-file:";
+
+    /// Keeps `file` and answers its ticket.
+    pub fn put(&self, file: String) -> String {
+        let ticket = format!("{}{}", Self::TICKET, uuid::Uuid::new_v4());
+        self.0.lock().insert(ticket.clone(), file);
+        ticket
+    }
+
+    /// Replaces each ticket among the payload's own values with its file. Any other text stays as
+    /// it is, a ticket of another request or one already used included.
+    pub fn fill(&self, payload: &mut serde_json::Value) {
+        let serde_json::Value::Object(m) = payload else { return };
+        for v in m.values_mut() {
+            let serde_json::Value::String(s) = v else { continue };
+            if !s.starts_with(Self::TICKET) {
+                continue;
+            }
+            if let Some(file) = self.0.lock().remove(s.as_str()) {
+                *s = file;
+            }
+        }
+    }
 }
 
 /// What `DefinitionFunction` puts in the context of the runtime it starts.
@@ -278,6 +322,30 @@ mod tests {
             .await;
         })
         .await;
+    }
+
+    #[test]
+    fn a_file_set_aside_is_opened_once_by_its_own_request() {
+        use serde_json::json;
+        let (mine, other) = (SetAside::default(), SetAside::default());
+        let ticket = mine.put("data:text/plain;name:a.txt;base64,aGk=".into());
+        assert_eq!(format!("{mine:?}"), "SetAside(1)");
+
+        let sent = json!({"file": ticket, "type": "text/plain", "n": 1, "in": {"file": ticket}});
+        let mut p = sent.clone();
+        other.fill(&mut p);
+        assert_eq!(p, sent, "another request's ticket opens nothing");
+
+        mine.fill(&mut p);
+        assert_eq!(p["file"], "data:text/plain;name:a.txt;base64,aGk=");
+        assert_eq!((&p["type"], &p["n"], &p["in"]), (&sent["type"], &sent["n"], &sent["in"]));
+
+        let mut again = sent.clone();
+        mine.fill(&mut again);
+        assert_eq!(again, sent, "a ticket is used once");
+        let mut text = json!("upload-file:x");
+        mine.fill(&mut text);
+        assert_eq!(text, "upload-file:x");
     }
 
     fn draft_request() -> Arc<RequestContext> {
