@@ -181,7 +181,8 @@ impl JavaFunction for CallRequest {
 
     async fn run(&self, args: &KMap<Value>) -> Result<FunctionOutput, CoreError> {
         let app_code = arg_string(args, "appCode")?;
-        let payload = args.get("payload").cloned();
+        // Rust only: a file `FileToBase64` set aside for this call (`forUpload`) goes in here.
+        let mut payload = args.get("payload").cloned();
         let client_code = arg_string(args, "clientCode")?;
         let url = arg_string(args, "url")?;
         let method = if self.method.is_empty() { arg_string(args, "methodName")? } else { self.method.to_string() };
@@ -204,7 +205,7 @@ impl JavaFunction for CallRequest {
             ignore_connection_headers: ignore,
             timeout,
             method,
-            payload,
+            payload: None,
             download_as_a_file: download,
             file_name: file("fileName")?,
             file_location: file("fileLocation")?,
@@ -215,7 +216,10 @@ impl JavaFunction for CallRequest {
         require_signed_in_outside_definition(self.full)?;
         check_connection_client(&self.integrations.checks.security, self.full, &call_args.app_code, &call_args.client_code).await?;
         let downloads = self.integrations.downloads.as_deref().map(|d| d as &dyn call::DownloadSink);
-        let events = call::call(&self.integrations.connections, &caller(), &call_args, downloads).await.map_err(core_error)?;
+        if let (Some(p), Some(req)) = (payload.as_mut(), context::request()) {
+            req.set_aside.fill(p);
+        }
+        let events = call::call_with_payload(&self.integrations.connections, &caller(), &call_args, payload, downloads).await.map_err(core_error)?;
         match events {
             Some(events) => Ok(FunctionOutput::new(
                 events.into_iter().map(|e| EventResult::of(e.name, e.result.into_iter().collect())).collect(),

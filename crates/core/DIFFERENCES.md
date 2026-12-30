@@ -504,6 +504,11 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   once. Anything else, no sidecar, or a sidecar failure (logged) returns the file as stored.
   WhatsApp sends use it: Meta fails a fragmented MP4 with 131053, and accepts many H.264 files the
   phone then cannot play ("something is wrong with the video file", LZT-2853).
+  Rust only: `FileToBase64` takes `forUpload` (false by default); with it, `result` is a short random
+  ticket and the file waits in the request's context until a `CoreServices.REST.*` call of the same
+  request has the ticket as a value of its `payload`, which sends the file and uses the ticket up.
+  KIRun copies a value at every step it passes, so one 99 MB WhatsApp document took more than 1 GB
+  of a core-exec limited to 2 GB (LZT-3168).
 - **D32 the definition marker's value.** Java's message, file, e-mail, AI, notification and event
   functions compare `DefinitionFunction.CONTEXT_KEY` with `"true"`; core-exec only knows whether
   a definition is running, so "present but not true" (which core never sets) is unreachable.

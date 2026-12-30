@@ -56,7 +56,8 @@ pub(crate) async fn text(rb: reqwest::RequestBuilder) -> Result<Option<String>, 
     if bytes.is_empty() {
         return Ok(None);
     }
-    Ok(Some(String::from_utf8_lossy(&bytes).into_owned()))
+    // Moved, not copied: a file read as base64 can be over 100 MB.
+    Ok(Some(String::from_utf8(bytes.into()).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())))
 }
 
 fn string_list(s: Option<String>) -> Result<Vec<String>, CoreError> {
