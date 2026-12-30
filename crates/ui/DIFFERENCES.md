@@ -196,6 +196,13 @@ headers for a control character in a query parameter name); and no `WWW-Authenti
     person, so the app's opt-in to measuring its visitors does not gate them; sign in,
     `Application_UPDATE`, write access and the managed-client check still do. Every other widget
     keeps the 403.
+48. **An app may collect its analytics at its owner** (Rust only). With
+    `properties.analytics.collectAt` = `owner`, a query by the app's owner client reads every
+    client of the app as one (`<app>_*` to the engine), or one of them named by the body's
+    `client`. Without it, or with `client` (the default), a query reads the requested client's
+    own numbers as before, and a body naming another client is refused
+    (`UI.ANALYTICS_CLIENT_NOT_MANAGED`, 403). Events are still filed under the client they
+    happened at, so the setting also covers what was collected before it.
 
 ## ui-editor
 

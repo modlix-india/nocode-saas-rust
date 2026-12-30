@@ -96,10 +96,61 @@ pub fn client_zone(client: Option<&serde_json::Value>) -> String {
     }
 }
 
+/// `properties.analytics.collectAt`: whose numbers the app's are. `client` (the default) keeps
+/// each client's own. `owner` gives the app's owner the numbers of every client as one.
+pub const COLLECT_AT: &str = "collectAt";
+pub const COLLECT_AT_OWNER: &str = "owner";
+
+/// The request's key naming one client of an app that collects at its owner. It is read here
+/// and never sent on.
+pub const CLIENT: &str = "client";
+
+fn text<'a>(m: &'a JMap, key: &str) -> Option<&'a str> {
+    m.get(key).and_then(JValue::as_str).map(str::trim).filter(|s| !s.is_empty())
+}
+
+/// Whether `client_code` is the app's owner and the app collects at its owner. The owner's is
+/// the definition that stands on no other: a client's own copy carries `baseClientCode`.
+pub fn collects_here(app: &JMap, client_code: &str) -> bool {
+    let at_owner = app
+        .get("properties")
+        .and_then(JValue::as_object)
+        .and_then(|p| p.get("analytics"))
+        .and_then(JValue::as_object)
+        .and_then(|a| text(a, COLLECT_AT))
+        == Some(COLLECT_AT_OWNER);
+    at_owner && text(app, "baseClientCode").is_none() && text(app, "clientCode") == Some(client_code)
+}
+
+/// The site the engine is asked about: the requested client's own or, for the owner of an app
+/// that collects at its owner, all of the app's clients (`<app>_*`, a family of sites to the
+/// engine) or the one the body names. An event always stays filed under the client it happened
+/// at, so this only decides what is read: the setting covers what was collected before it was
+/// switched on, and switching it off loses nothing.
+///
+/// Naming another client is refused everywhere else: there the header names the client, and it
+/// has been checked against the caller.
+pub fn site_for(app: &JMap, body: &JMap, app_code: &str, client_code: &str) -> Result<String, AppError> {
+    let named = text(body, CLIENT);
+    if !collects_here(app, client_code) {
+        return match named {
+            Some(c) if c != client_code => Err(crate::catalogue::error(StatusCode::FORBIDDEN, CLIENT_NOT_MANAGED, &[])),
+            _ => Ok(site_key(app_code, client_code)),
+        };
+    }
+    match named {
+        None => Ok(format!("{}_*", app_code.to_lowercase())),
+        // Only a code: a star or a dot would name other sites.
+        Some(c) if c.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => Ok(site_key(app_code, c)),
+        Some(_) => Err(crate::catalogue::error(StatusCode::FORBIDDEN, CLIENT_NOT_MANAGED, &[])),
+    }
+}
+
 /// `engineRequest`: the body as sent, `site` and `timezone` overwritten.
-pub fn engine_request(body: &JMap, app_code: &str, client_code: &str, zone: &str) -> JMap {
+pub fn engine_request(body: &JMap, site: &str, zone: &str) -> JMap {
     let mut r = body.clone();
-    r.insert("site".into(), JValue::Str(site_key(app_code, client_code)));
+    r.shift_remove(CLIENT);
+    r.insert("site".into(), JValue::Str(site.to_string()));
     r.insert("timezone".into(), JValue::Str(zone.to_string()));
     r
 }
@@ -243,8 +294,7 @@ mod tests {
     fn the_callers_own_site_is_overwritten() {
         let sent = engine_request(
             &body(serde_json::json!({"widget": "topPages", "site": "someoneelse_OTHER", "timezone": "Europe/London"})),
-            "modlix",
-            "SYSTEM",
+            "modlix_SYSTEM",
             "Asia/Kolkata",
         );
         assert_eq!(sent["site"], JValue::from("modlix_SYSTEM"));
@@ -362,11 +412,53 @@ mod tests {
 
     #[test]
     fn the_site_is_overwritten_never_trusted() {
-        let r = engine_request(&body(serde_json::json!({"widget": "topPages", "site": "other_TENANT"})), "leadzump", "system", "UTC");
+        let r = engine_request(&body(serde_json::json!({"widget": "topPages", "site": "other_TENANT", "client": "FIN"})), "leadzump_SYSTEM", "UTC");
         assert_eq!(r["site"], JValue::from("leadzump_SYSTEM"));
         assert_eq!(r["timezone"], JValue::from("UTC"));
         assert_eq!(r["widget"], JValue::from("topPages"));
         assert_eq!(r.keys().collect::<Vec<_>>(), vec!["widget", "site", "timezone"], "a key the body has keeps its place");
+    }
+
+    fn app_collecting(at: Option<&str>, client: &str, base: Option<&str>) -> JMap {
+        body(serde_json::json!({
+            "clientCode": client, "baseClientCode": base,
+            "properties": {"analytics": {"enabled": true, "collectAt": at}}
+        }))
+    }
+
+    fn site(app: &JMap, named: Option<&str>, client: &str) -> Result<String, StatusCode> {
+        site_for(app, &body(serde_json::json!({"widget": "topPages", "client": named})), "cxzump", client).map_err(|e| e.status())
+    }
+
+    #[test]
+    fn a_client_keeps_its_own_numbers_unless_the_app_collects_at_its_owner() {
+        for at in [None, Some("client"), Some("OWNER"), Some("")] {
+            let app = app_collecting(at, "SYSTEM", None);
+            assert_eq!(site(&app, None, "SYSTEM"), Ok("cxzump_SYSTEM".into()), "{at:?}");
+            assert_eq!(site(&app, Some("SYSTEM"), "SYSTEM"), Ok("cxzump_SYSTEM".into()));
+            assert_eq!(site(&app, Some("DISHA1"), "SYSTEM"), Err(StatusCode::FORBIDDEN), "{at:?}");
+        }
+        assert!(!collects_here(&JMap::new(), "SYSTEM"));
+    }
+
+    #[test]
+    fn the_owner_reads_every_client_or_one() {
+        let app = app_collecting(Some("owner"), "SYSTEM", None);
+        assert_eq!(site(&app, None, "SYSTEM"), Ok("cxzump_*".into()));
+        assert_eq!(site(&app, Some(" "), "SYSTEM"), Ok("cxzump_*".into()));
+        assert_eq!(site(&app, Some("DISHA1"), "SYSTEM"), Ok("cxzump_DISHA1".into()));
+        for bad in ["*", "DISHA1.crawl", "a_*", "../x"] {
+            assert_eq!(site(&app, Some(bad), "SYSTEM"), Err(StatusCode::FORBIDDEN), "{bad}");
+        }
+    }
+
+    #[test]
+    fn nobody_but_the_owner_reads_the_other_clients() {
+        // DISHA1 reads the owner's definition (it has no copy), or its own copy of it.
+        for app in [app_collecting(Some("owner"), "SYSTEM", None), app_collecting(Some("owner"), "DISHA1", Some("SYSTEM"))] {
+            assert_eq!(site(&app, None, "DISHA1"), Ok("cxzump_DISHA1".into()));
+            assert_eq!(site(&app, Some("VALMA"), "DISHA1"), Err(StatusCode::FORBIDDEN));
+        }
     }
 
     #[test]
@@ -419,8 +511,8 @@ mod tests {
 
     #[test]
     fn cache_keys_follow_the_request() {
-        let a = engine_request(&body(serde_json::json!({"widget": "a"})), "x", "y", "UTC");
-        let b = engine_request(&body(serde_json::json!({"widget": "b"})), "x", "y", "UTC");
+        let a = engine_request(&body(serde_json::json!({"widget": "a"})), "x_Y", "UTC");
+        let b = engine_request(&body(serde_json::json!({"widget": "b"})), "x_Y", "UTC");
         assert_eq!(cache_key(&a).len(), 64);
         assert_ne!(cache_key(&a), cache_key(&b));
         assert_eq!(cache_key(&a), cache_key(&a.clone()));
