@@ -62,8 +62,6 @@ Kept so both implementations answer alike while both run; each is a candidate fi
 - An app's platform subdomain host (`<appcode>.local.modlix.com`) with no `clientCode` header makes
   the anonymous context a 500 ("Empty input string"): the subdomain pattern has an empty
   identifier. The gateway always sends `clientCode`, so callers through it never see it.
-- `refreshToken` mints the new token without an `appCode` claim; the next context takes the app
-  from the request header.
 - `authenticateWithOneTimeToken` answers a context with `"authenticated": false`
   (`makeContextAuthentication` never sets it).
 - `refreshToken` re-sets the `Authorization` cookie only when the cookie sent is blank (with the
@@ -720,3 +718,16 @@ Now (Kiran's decision: defaults from the "Owner or own chain", saved by "Owner a
   SYSTEM or the app owner's client. A client's own override of a root that is already a default may keep the flag (it
   only mirrors the root and reaches no one outside that client's chain).
 Tests: `admin::users::profiles::live::default_profiles_stay_in_their_chain`, `live_mysql::authority_reads_for_user_142`.
+
+## A renewed token keeps its app (2026-12-30)
+
+Java's `refreshToken` minted the new token without the `appCode` claim: the refresh is older than the claim, and was
+not changed when sign-in began to set it. The context then took the app from the `appCode` header of whichever request
+came first and cached it. Someone signed in to AppBuilder whose first request after a renewal named another app lost
+every AppBuilder right (lists 200, an item by id 404), and a renewed token could name an app its user could not have
+signed in to.
+Now the new token carries the old token's app. A token without one (renewed before this change) takes the app its
+session was verified for, so it is tied to that app from its next renewal. A blank app is never written. The answer's
+shape is unchanged (`verifiedAppCode` stays out of it). A session used in a second app on the same host keeps the rights
+of the app it was signed in to after a renewal, as it did before one.
+Tests: `refresh_token_tests` in `tests/authentication_service.rs`.

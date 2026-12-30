@@ -240,8 +240,8 @@ mod tests {
     }
 
     #[test]
-    fn refreshed_token_has_no_app_code_claim() {
-        // generateNewToken builds its parameters without appCode, so the claim is left out.
+    fn a_token_without_an_app_code_leaves_the_claim_out() {
+        // A registration token, or a sign-in that named no app.
         let c = Claims { app_code: None, ..java_claims() };
         let json = payload_json(&c, "j", 1, 2);
         assert_eq!(
