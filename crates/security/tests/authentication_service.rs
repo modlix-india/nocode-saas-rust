@@ -1414,6 +1414,7 @@ mod make_one_time_token_tests {
 
 mod refresh_token_tests {
     use super::*;
+    use security::tokens::OneTimeTokenRequest;
 
     #[tokio::test]
     async fn refresh_token_not_authenticated_throws_unauthorized() {
@@ -1435,7 +1436,7 @@ mod refresh_token_tests {
     }
 
     #[tokio::test]
-    async fn refresh_token_near_expiry_revokes_and_mints_without_app_code() {
+    async fn refresh_token_near_expiry_revokes_and_mints_for_the_same_app() {
         let h = harness();
         let token = sign_in(&h, &sys_req("appbuilder"), &pw("kirangrandhi", "Pass@1234")).await;
         let later = security::clock::Clock::fixed(clock().instant() + chrono::Duration::minutes(55), 19_800);
@@ -1448,12 +1449,123 @@ mod refresh_token_tests {
         let new = m.response.access_token.clone().unwrap();
         assert_ne!(new, token);
         let c = jwt::parse(KEY, &new, later.millis()).unwrap();
-        assert_eq!((c.app_code, c.host_name.as_deref(), c.logged_in_client_code.as_deref()), (None, Some("apps.local"), Some("SYSTEM")));
+        assert_eq!(
+            (c.app_code.as_deref(), c.host_name.as_deref(), c.logged_in_client_code.as_deref()),
+            (Some("appbuilder"), Some("apps.local"), Some("SYSTEM"))
+        );
+        assert_eq!(m.response.verified_app_code, None, "refresh never sets it");
         let rows = h2.store.with(|d| d.tokens.clone());
         assert_eq!(rows.len(), 1, "the old token is revoked");
         assert_eq!((rows[0].created_by, rows[0].ip.as_deref()), (Some(142), Some("10.1.2.3")));
         // The blank cookie sent is set again (blank), as Java does.
         assert!(m.cookie.unwrap().starts_with("Authorization=; Max-Age=3600; Expires="));
+    }
+
+    /// A harness `minutes` after the sign-in, holding the same token rows.
+    fn at(minutes: i64, from: &Harness) -> (Harness, security::clock::Clock) {
+        let later = security::clock::Clock::fixed(clock().instant() + chrono::Duration::minutes(minutes), 19_800);
+        let h = harness_with(seed(), later, settings());
+        h.store.with(|d| d.tokens = from.store.with(|o| o.tokens.clone()));
+        (h, later)
+    }
+
+    /// Renews `token` with a request naming `app`; the new token and the app it was minted for.
+    async fn renew(h: &Harness, later: security::clock::Clock, app: &str, token: &str) -> (String, Option<String>) {
+        let r = with_bearer(&sys_req(app), token);
+        let ca = h.auth.context(&r).await.unwrap();
+        let new = h.auth.refresh_token(&r, &ca).await.unwrap().unwrap().response.access_token.unwrap();
+        assert_ne!(new, token, "a real renewal");
+        let claim = jwt::parse(KEY, &new, later.millis()).unwrap().app_code;
+        (new, claim)
+    }
+
+    /// A stored, valid token with this app claim, as a refresh minted it before the claim was kept.
+    fn stored(h: &Harness, app_code: Option<&str>) -> String {
+        let claims = jwt::Claims {
+            user_id: 142,
+            host_name: Some("apps.local".into()),
+            port: Some("443".into()),
+            logged_in_client_id: 1,
+            logged_in_client_code: Some("SYSTEM".into()),
+            app_code: app_code.map(str::to_string),
+            one_time: false,
+        };
+        let made = jwt::make(KEY, &claims, clock().instant().timestamp(), 60);
+        h.store.with(|d| {
+            d.tokens.push(FakeToken {
+                id: 1,
+                user_id: 142,
+                token: made.token.clone(),
+                part: security::context::part_token(&made.token).into(),
+                expires_at: clock().utc() + chrono::Duration::minutes(60),
+                last_used: None,
+                created_by: None,
+                ip: None,
+            })
+        });
+        made.token
+    }
+
+    #[tokio::test]
+    async fn a_renewed_token_keeps_its_app_whatever_app_the_first_request_names() {
+        let h = harness();
+        let token = sign_in(&h, &sys_req("appbuilder"), &pw("kirangrandhi", "Pass@1234")).await;
+        let before = h.auth.context(&with_bearer(&sys_req("appbuilder"), &token)).await.unwrap();
+        let (h, later) = at(55, &h);
+        let (new, _) = renew(&h, later, "appbuilder", &token).await;
+        for app in ["crm", "appbuilder"] {
+            let ca = h.auth.context(&with_bearer(&sys_req(app), &new)).await.unwrap();
+            assert_eq!((ca.verified_app_code.as_deref(), ca.url_app_code.as_deref()), (Some("appbuilder"), Some(app)));
+            assert_eq!(ca.user.string_authorities, before.user.string_authorities);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_renewal_asked_for_from_another_app_and_a_second_renewal_keep_the_app() {
+        let h = harness();
+        let token = sign_in(&h, &sys_req("appbuilder"), &pw("kirangrandhi", "Pass@1234")).await;
+        let (h, later) = at(55, &h);
+        let (second, claim) = renew(&h, later, "crm", &token).await;
+        assert_eq!(claim.as_deref(), Some("appbuilder"));
+        let (h, later) = at(110, &h);
+        let (_, claim) = renew(&h, later, "crm", &second).await;
+        assert_eq!(claim.as_deref(), Some("appbuilder"));
+    }
+
+    #[tokio::test]
+    async fn a_token_without_an_app_is_tied_to_the_app_its_session_was_verified_for() {
+        let h = harness();
+        let token = stored(&h, None);
+        let (h, later) = at(55, &h);
+        // The session's first request settles the app; the renewal names another.
+        h.auth.context(&with_bearer(&sys_req("appbuilder"), &token)).await.unwrap();
+        assert_eq!(renew(&h, later, "crm", &token).await.1.as_deref(), Some("appbuilder"));
+    }
+
+    #[tokio::test]
+    async fn a_blank_app_is_never_carried_over() {
+        for claim in [None, Some(""), Some(" ")] {
+            let h = harness();
+            let token = stored(&h, claim);
+            let (h, later) = at(55, &h);
+            assert_eq!(renew(&h, later, "", &token).await.1, None, "{claim:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_one_time_token_from_a_renewed_session_names_the_session_app() {
+        let h = harness();
+        let token = sign_in(&h, &sys_req("appbuilder"), &pw("kirangrandhi", "Pass@1234")).await;
+        let (h, later) = at(55, &h);
+        let (new, _) = renew(&h, later, "appbuilder", &token).await;
+        h.store.with(|d| d.apps.push(app(9, 1, "private")));
+        let r = with_bearer(&sys_req("private"), &new);
+        let ca = h.auth.context(&r).await.unwrap();
+        // Naming an unrelated app in the header no longer makes it the source.
+        let b = OneTimeTokenRequest { target_app_code: Some("private".into()), ..Default::default() };
+        assert_eq!(status(&h.auth.make_one_time_token(&b, &r, &ca, false).await.unwrap_err()), StatusCode::FORBIDDEN);
+        h.auth.make_one_time_token(&OneTimeTokenRequest::default(), &r, &ca, false).await.unwrap();
+        assert_eq!(h.store.with(|d| d.otts.last().unwrap().row.origin_app_code.clone()).as_deref(), Some("appbuilder"));
     }
 
     #[tokio::test]

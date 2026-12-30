@@ -113,8 +113,8 @@ impl Auth {
     }
 
     /// `refreshToken`: within `jwt.token.default.refresh` minutes of expiry the token is revoked
-    /// and a new one minted (without an app code claim, as Java mints it); otherwise the current
-    /// one is returned. `None` where Java answers an empty 200 (the client is gone).
+    /// and a new one minted for the same host, client and app; otherwise the current one is
+    /// returned. `None` where Java answers an empty 200 (the client is gone).
     pub async fn refresh_token(&self, req: &RequestInfo, ca: &ContextAuth) -> AuthResult<Option<Minted>> {
         if !ca.authenticated {
             return Err(AuthError::literal(StatusCode::UNAUTHORIZED, "SEC.TOKEN_UNAUTHORIZED", "Unauthorized"));
@@ -128,13 +128,17 @@ impl Auth {
             let token = ca.access_token.clone().unwrap_or_default();
             let old = jwt::parse(&self.settings.jwt_key, &token, self.clock.millis()).map_err(AuthError::internal)?;
             let minutes = if client.token_validity_minutes <= 0 { self.settings.default_expiry_minutes } else { client.token_validity_minutes };
+            // Java left the app out, so the first request after a renewal chose the app (and the
+            // rights) by its header. A token renewed that way has no claim to carry: it takes the
+            // app its session was verified for (DIFFERENCES.md).
+            let app_code = [&old.app_code, &ca.verified_app_code].into_iter().flatten().find(|a| !a.trim().is_empty()).cloned();
             let claims = Claims {
                 user_id: ca.user.id(),
                 host_name: old.host_name.clone(),
                 port: old.port.clone(),
                 logged_in_client_id: old.logged_in_client_id,
                 logged_in_client_code: old.logged_in_client_code.clone(),
-                app_code: None,
+                app_code,
                 one_time: false,
             };
             let now = self.clock.instant();
