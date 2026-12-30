@@ -345,6 +345,10 @@ async fn seed(s: &Shell) {
         )
         .await;
     s.env
+        .insert("application", doc! {"name": "owned", "appCode": "owned", "clientCode": "SYSTEM", "version": 1_i32,
+            "properties": {"title": "Owned", "analytics": {"enabled": true, "collectAt": "owner"}}})
+        .await;
+    s.env
         .insert("application", doc! {"name": "plain", "appCode": "plain", "clientCode": "SYSTEM", "version": 1_i32, "properties": {"title": "Plain"}})
         .await;
     s.env
@@ -980,6 +984,22 @@ async fn analytics_queries() {
     assert!(gone.text().contains("Asia/Kolkata"));
     let fails = s.call(raw(r#"{"widget":"f"}"#).client("FAILS").user("FAILS", "Authorities.Application_UPDATE")).await;
     assert_eq!(fails.status, StatusCode::NOT_FOUND);
+    // An app that collects at its owner: the owner reads every client, or one it names; a client
+    // reads its own.
+    let asked = |c: &Arc<Calls>| c.last().split_once(" | ").unwrap().1.to_string();
+    assert_eq!(s.call(q(r#"{"widget":"o1"}"#).app("owned")).await.status, StatusCode::OK);
+    assert_eq!(asked(&s.calls), r#"{"widget":"o1","site":"owned_*","timezone":"Asia/Kolkata"}"#);
+    assert_eq!(s.call(q(r#"{"widget":"o2","client":"NYC"}"#).app("owned")).await.status, StatusCode::OK);
+    assert_eq!(asked(&s.calls), r#"{"widget":"o2","site":"owned_NYC","timezone":"Asia/Kolkata"}"#);
+    assert_eq!(s.call(raw(r#"{"widget":"o3"}"#).app("owned").client("NYC").user("NYC", "Authorities.Application_UPDATE")).await.status, StatusCode::OK);
+    assert_eq!(asked(&s.calls), r#"{"widget":"o3","site":"owned_NYC","timezone":"America/New_York"}"#);
+    for r in [
+        raw(r#"{"widget":"o4","client":"GONE"}"#).app("owned").client("NYC").user("NYC", "Authorities.Application_UPDATE"),
+        q(r#"{"widget":"o5","client":"NYC"}"#),
+        q(r#"{"widget":"o6","client":"*"}"#).app("owned"),
+    ] {
+        assert_eq!(s.call(r).await.coded().0, "UI.ANALYTICS_CLIENT_NOT_MANAGED");
+    }
     // Refusals in order.
     assert_eq!(s.call(raw("{}").user("SYSTEM", "Authorities.Logged_IN")).await.coded().1, "You do not have write access to this application.");
     assert_eq!(s.call(raw("{}").user("NOWRITE", "Authorities.Application_UPDATE")).await.status, StatusCode::FORBIDDEN);
