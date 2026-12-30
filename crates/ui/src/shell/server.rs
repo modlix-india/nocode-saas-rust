@@ -1105,7 +1105,8 @@ async fn analytics_query(State(st): State<ShellState>, req: Request) -> Response
                 resolve_time_zone(&body, record.as_ref())?
             }
         };
-        let request = engine_request(&body, app, client, &zone);
+        let site = analytics::site_for(&read.entity, &body, app, client)?;
+        let request = engine_request(&body, &site, &zone);
         let key = analytics::cache_key(&request);
         let answer = st
             .inner
