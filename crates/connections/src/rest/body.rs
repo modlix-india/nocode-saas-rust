@@ -3,6 +3,8 @@
 //! `multipart/form-data` (with `data:<type>;name:<file>;base64,...` values turned into file
 //! parts).
 
+use std::borrow::Cow;
+
 use base64::Engine;
 use serde_json::Value;
 
@@ -55,12 +57,13 @@ pub enum Part {
     File { name: String, content_type: String, filename: String, bytes: Vec<u8> },
 }
 
-/// `JsonElement.getAsString()`: primitives as their text; anything else fails as Gson does.
-fn as_string(v: &Value) -> Result<String, ConnError> {
+/// `JsonElement.getAsString()`: primitives as their text; anything else fails as Gson does. A
+/// string is borrowed: it can be a whole file.
+fn as_string(v: &Value) -> Result<Cow<'_, str>, ConnError> {
     match v {
-        Value::String(s) => Ok(s.clone()),
-        Value::Bool(b) => Ok(b.to_string()),
-        Value::Number(_) => Ok(json::gson_element(v)),
+        Value::String(s) => Ok(Cow::Borrowed(s)),
+        Value::Bool(b) => Ok(Cow::Owned(b.to_string())),
+        Value::Number(_) => Ok(Cow::Owned(json::gson_element(v))),
         Value::Null => Err(ConnError::other("JsonNull")),
         Value::Object(_) => Err(ConnError::other("JsonObject")),
         Value::Array(a) if a.len() == 1 => as_string(&a[0]),
@@ -161,7 +164,13 @@ pub fn multipart_body(parts: &[Part], content_type: &MediaType, boundary: &str) 
         .collect();
     let header = MediaType { type_: content_type.type_.clone(), subtype: content_type.subtype.clone(), params }.to_header();
 
-    let mut out = Vec::new();
+    let size = |p: &Part| match p {
+        Part::Text { name, value } => name.len() + value.len(),
+        Part::File { name, content_type, filename, bytes } => name.len() + content_type.len() + filename.len() + bytes.len(),
+    };
+    // Room for everything at once (each part's own lines are under 300 bytes), so a large file is
+    // not copied again each time the body grows.
+    let mut out = Vec::with_capacity(parts.iter().map(|p| size(p) + 300).sum::<usize>() + 100);
     for p in parts {
         out.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
         match p {

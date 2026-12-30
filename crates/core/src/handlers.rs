@@ -95,6 +95,7 @@ pub(crate) async fn request_context(st: &AppState, h: &HeaderMap) -> Result<Arc<
         client_ip: context::client_ip(h),
         user_agent,
         raised: Default::default(),
+        set_aside: Default::default(),
     }))
 }
 

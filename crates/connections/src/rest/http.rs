@@ -134,7 +134,7 @@ impl OutboundResponse {
 }
 
 impl HttpClient {
-    pub async fn send(&self, req: OutboundRequest) -> ConnResult<OutboundResponse> {
+    pub async fn send(&self, mut req: OutboundRequest) -> ConnResult<OutboundResponse> {
         let url = reqwest::Url::parse(&req.uri).map_err(|e| ConnError::other(format!("{e}: {}", req.uri)))?;
         let scheme = url.scheme().to_string();
         let https = match scheme.as_str() {
@@ -157,7 +157,7 @@ impl HttpClient {
         let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
         let path_and_query = raw_path_and_query(&req.uri);
 
-        let request = build_request(&req, &url, &host, &path_and_query)?;
+        let request = build_request(&mut req, &url, &host, &path_and_query)?;
 
         let response = if https {
             let tls = tls_connect(&host, tcp).await?;
@@ -389,8 +389,9 @@ async fn tls_connect(host: &str, tcp: TcpStream) -> ConnResult<tokio_rustls::cli
 
 /// The request as Reactor Netty writes it: its defaults first (`accept-encoding: gzip`,
 /// `user-agent`, `host`, `accept`), then the request's headers, then the framing
-/// (`content-length`, `0` when there is no body; chunked for multipart).
-fn build_request(req: &OutboundRequest, url: &reqwest::Url, host: &str, path_and_query: &str) -> ConnResult<Request<Full<Bytes>>> {
+/// (`content-length`, `0` when there is no body; chunked for multipart). The body moves out of
+/// `req`: a file being uploaded is not copied once more.
+fn build_request(req: &mut OutboundRequest, url: &reqwest::Url, host: &str, path_and_query: &str) -> ConnResult<Request<Full<Bytes>>> {
     let method = Method::from_bytes(req.method.as_bytes())
         .map_err(|_| ConnError::other(format!("Invalid HTTP method: {}", req.method)))?;
     let mut builder = Request::builder().method(method).uri(path_and_query);
@@ -429,7 +430,7 @@ fn build_request(req: &OutboundRequest, url: &reqwest::Url, host: &str, path_and
         let len = req.body.as_ref().map(Vec::len).unwrap_or(0);
         headers.insert(http::header::CONTENT_LENGTH, HeaderValue::from(len));
     }
-    let body = Full::new(Bytes::from(req.body.clone().unwrap_or_default()));
+    let body = Full::new(Bytes::from(req.body.take().unwrap_or_default()));
     builder.body(body).map_err(|e| ConnError::other(e.to_string()))
 }
 

@@ -173,7 +173,29 @@ pub async fn call(
     args: &CallArgs,
     downloads: Option<&dyn DownloadSink>,
 ) -> ConnResult<Option<Vec<Event>>> {
-    let request = rest_request(args)?;
+    call_request(svc, caller, args, rest_request(args)?, downloads).await
+}
+
+/// [`call`] with the payload handed over, not copied from `args` (whose own `payload` is not
+/// read): a payload can hold a whole file.
+pub async fn call_with_payload(
+    svc: &Connections,
+    caller: &Caller,
+    args: &CallArgs,
+    payload: Option<Value>,
+    downloads: Option<&dyn DownloadSink>,
+) -> ConnResult<Option<Vec<Event>>> {
+    let request = RestRequest { payload, ..rest_request(args)? };
+    call_request(svc, caller, args, request, downloads).await
+}
+
+async fn call_request(
+    svc: &Connections,
+    caller: &Caller,
+    args: &CallArgs,
+    request: RestRequest,
+    downloads: Option<&dyn DownloadSink>,
+) -> ConnResult<Option<Vec<Event>>> {
     let result = do_call(
         svc,
         caller,
