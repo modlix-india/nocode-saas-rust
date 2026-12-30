@@ -11,7 +11,9 @@
 //! Rust only: `FileToBase64`'s `remuxVideo` (optional, false) hands an MP4 back made playable on
 //! phones by the pdf-render sidecar ([`crate::pdf_render::remux_video`] with `transcode`): a
 //! fragmented MP4 (screen and browser recordings) rewritten as a plain one, as WhatsApp cannot read
-//! the fragmented form (Meta 131053), and a picture or sound phones cannot play re-encoded.
+//! the fragmented form (Meta 131053), and a picture or sound phones cannot play re-encoded. And
+//! `forUpload` (optional, false) answers a ticket for the file in place of the file, for a
+//! `CoreServices.REST` call of the same run to send ([`crate::context::SetAside`]).
 
 use std::sync::Arc;
 
@@ -64,7 +66,7 @@ const FILE_TO_BASE64: &str = "CoreServices.File.FileToBase64";
 
 /// A stored file as base64 (a data URL with `metadataRequired`), read for the caller's client.
 /// Output `result`; the `error` event when the path is blank or the files service answers
-/// nothing. Rust only: `remuxVideo` (see the module text; never a reason to fail).
+/// nothing. Rust only: `remuxVideo` (see the module text; never a reason to fail) and `forUpload`.
 pub struct FileToBase64 {
     pub files: Arc<FilesCalls>,
 }
@@ -86,8 +88,11 @@ impl JavaFunction for FileToBase64 {
         // `CommonsUtil.nonNullValue(ca.getClientCode(), ca.getUrlClientCode())`.
         let client = req.auth.client_code().or(req.auth.url_client_code());
         match self.files.read_file_as_base64(&file_type, client, &path, Some(metadata_required)).await? {
-            Some(base64) if arg_true(args, "remuxVideo") => Ok(output("result", Value::String(remuxed_mp4(&path, base64).await))),
-            Some(base64) => Ok(output("result", Value::String(base64))),
+            Some(base64) => {
+                let file = if arg_true(args, "remuxVideo") { remuxed_mp4(&path, base64).await } else { base64 };
+                let result = if arg_true(args, "forUpload") { req.set_aside.put(file) } else { file };
+                Ok(output("result", Value::String(result)))
+            }
             None => Ok(event_output("error", [("result", Value::String("File cannot be converted to base64".into()))])),
         }
     }
@@ -628,6 +633,16 @@ mod tests {
         let remux = args(json!({"filePath": "a/b.png", "fileType": "static", "metadataRequired": true, "remuxVideo": true}));
         let (_, r) = event(context::with_request(ctx(), b.internal_execute(&remux)).await);
         assert_eq!(r["result"], json!("data:a/b.png;client=SYSTEM;meta=true"));
+
+        // forUpload: a ticket, which the same request's upload turns back into the file
+        let aside = args(json!({"filePath": "a/b.png", "fileType": "static", "metadataRequired": true, "forUpload": true}));
+        let req = ctx();
+        let (name, r) = event(context::with_request(req.clone(), b.internal_execute(&aside)).await);
+        assert_eq!(name, "output");
+        assert!(r["result"].as_str().unwrap().starts_with("upload-file:"), "{r:?}");
+        let mut payload = json!({"file": r["result"]});
+        req.set_aside.fill(&mut payload);
+        assert_eq!(payload["file"], "data:a/b.png;client=SYSTEM;meta=true");
     }
 
     #[tokio::test]
