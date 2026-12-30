@@ -35,8 +35,14 @@ use crate::docs::{ConfigurationDoc, CONFIGURATION_COLLECTION};
 /// unmaskFunction? } } }`.
 pub const PRIVACY_RULES: &str = "privacyRules";
 
+/// The `analyticsFeatures` type: `{ "features": [ { key, name, area, actions?, pages? } ] }`.
+/// Which page actions and pages make up each feature of the app, in the words people use for
+/// it. AppBuilder's Analytics reads it and sends it with the `featureUsage` question; nothing
+/// runs on it, and the app's visitors never get it.
+pub const ANALYTICS_FEATURES: &str = "analyticsFeatures";
+
 /// The types a configuration may have: a closed list, an unknown one is refused on save.
-pub const TYPES: &[&str] = &[PRIVACY_RULES];
+pub const TYPES: &[&str] = &[PRIVACY_RULES, ANALYTICS_FEATURES];
 
 /// The cache the resolved privacy rules of an app are kept in, per client and surface:
 /// `ConfigurationRules_<app>`, evicted on every configuration save of the app.
@@ -61,6 +67,7 @@ pub fn problems(type_: Option<&str>, value: Option<&JValue>) -> Vec<String> {
     match type_.map(str::trim).filter(|t| !t.is_empty()) {
         None => vec![format!("type is missing; it must be one of {}", TYPES.join(", "))],
         Some(PRIVACY_RULES) => privacy_rules_problems(value),
+        Some(ANALYTICS_FEATURES) => analytics_features_problems(value),
         Some(t) => vec![format!("{t} is not a configuration type; it must be one of {}", TYPES.join(", "))],
     }
 }
@@ -102,6 +109,83 @@ pub fn privacy_rules_problems(value: Option<&JValue>) -> Vec<String> {
         out.extend(crate::editor::storage::privacy_setting_problems(name, r));
     }
     out
+}
+
+/// An `analyticsFeatures` value: an object holding `features`, a list where each has a `key` of
+/// its own, a `name` and an `area`, and names at least one action (`page.function`, or the start
+/// of some with a `*` at the end) or page. An action may be in one feature only, as it is
+/// counted once.
+pub fn analytics_features_problems(value: Option<&JValue>) -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(JValue::Object(v)) = value else {
+        return vec!["value must be an object holding features".into()];
+    };
+    for k in v.keys().filter(|k| k.as_str() != "features") {
+        out.push(format!("value holds {k}; an analyticsFeatures value holds only features"));
+    }
+    let features = match v.get("features") {
+        None | Some(JValue::Null) => return out,
+        Some(JValue::Array(a)) => a,
+        Some(_) => {
+            out.push("features must be a list".into());
+            return out;
+        }
+    };
+    let mut keys = BTreeSet::new();
+    let mut taken: IndexMap<&str, &str> = IndexMap::new();
+    for (i, f) in features.iter().enumerate() {
+        let Some(f) = f.as_object() else {
+            out.push(format!("feature {}: must be an object", i + 1));
+            continue;
+        };
+        let Some(key) = text(f, "key").filter(|k| name_ok(k)) else {
+            out.push(format!("feature {}: key must be letters, digits, _ and - only", i + 1));
+            continue;
+        };
+        if !keys.insert(key) {
+            out.push(format!("{key}: the key is used twice"));
+        }
+        for k in f.keys().filter(|k| !["key", "name", "area", "actions", "pages"].contains(&k.as_str())) {
+            out.push(format!("{key}: {k} is not a feature setting (key, name, area, actions, pages)"));
+        }
+        for k in ["name", "area"] {
+            if text(f, k).is_none() {
+                out.push(format!("{key}: {k} is missing"));
+            }
+        }
+        let mut members = 0;
+        for k in ["actions", "pages"] {
+            match f.get(k) {
+                None | Some(JValue::Null) => {}
+                Some(JValue::Array(a)) => {
+                    for one in a {
+                        members += 1;
+                        let one = one.as_str().unwrap_or_default();
+                        let known = if k == "pages" { name_ok(one) } else { action_ok(one) };
+                        if !known {
+                            out.push(format!("{key}: {one:?} is not {}", if k == "pages" { "a page name" } else { "an action (page.function)" }));
+                        } else if k == "actions" {
+                            if let Some(other) = taken.insert(one, key) {
+                                out.push(format!("{key}: {one} is already in {other}"));
+                            }
+                        }
+                    }
+                }
+                Some(_) => out.push(format!("{key}: {k} must be a list")),
+            }
+        }
+        if members == 0 {
+            out.push(format!("{key}: name at least one action or page"));
+        }
+    }
+    out
+}
+
+/// `page.function`, or `page.*` and `page.func*` for all that start so.
+fn action_ok(action: &str) -> bool {
+    let Some((page, function)) = action.split_once('.') else { return false };
+    let function = function.strip_suffix('*').map_or(function, |start| if start.is_empty() { "x" } else { start });
+    name_ok(page) && !function.is_empty() && !function.contains('*')
 }
 
 /// The rules of a `privacyRules` value, as privacy field settings (`field` is the rule's name).
@@ -232,10 +316,35 @@ mod tests {
 
     #[test]
     fn the_types_are_a_closed_list() {
-        assert_eq!(problems(None, None), vec!["type is missing; it must be one of privacyRules".to_string()]);
-        assert_eq!(problems(Some("colours"), Some(&val("{}"))), vec!["colours is not a configuration type; it must be one of privacyRules".to_string()]);
+        assert_eq!(problems(None, None), vec!["type is missing; it must be one of privacyRules, analyticsFeatures".to_string()]);
+        assert_eq!(problems(Some("colours"), Some(&val("{}"))), vec!["colours is not a configuration type; it must be one of privacyRules, analyticsFeatures".to_string()]);
         assert!(problems(Some("privacyRules"), Some(&val(r#"{"rules":{}}"#))).is_empty());
         assert!(problems(Some("privacyRules"), Some(&val(r#"{}"#))).is_empty());
+    }
+
+    #[test]
+    fn analytics_features_are_checked() {
+        let ok = r#"{"features":[
+            {"key":"receipt","name":"Record a payment","area":"Money","actions":["caseView.saveRecord","caseView.txReceipt*"]},
+            {"key":"updates","name":"Updates","area":"Customers","pages":["updates"],"actions":["updates.*"]}]}"#;
+        assert_eq!(problems(Some("analyticsFeatures"), Some(&val(ok))), Vec::<String>::new());
+        assert!(problems(Some("analyticsFeatures"), Some(&val("{}"))).is_empty());
+        let p = |s: &str| analytics_features_problems(Some(&val(s)));
+        assert_eq!(p("[]"), vec!["value must be an object holding features".to_string()]);
+        assert_eq!(p(r#"{"features":{}}"#), vec!["features must be a list".to_string()]);
+        assert_eq!(p(r#"{"rules":{}}"#).len(), 1);
+        let one = |f: &str| p(&format!(r#"{{"features":[{f}]}}"#));
+        assert_eq!(one(r#"{"key":"a b","name":"A","area":"X","pages":["p"]}"#), vec!["feature 1: key must be letters, digits, _ and - only".to_string()]);
+        assert_eq!(one(r#"{"key":"a","area":"X","pages":["p"]}"#), vec!["a: name is missing".to_string()]);
+        assert_eq!(one(r#"{"key":"a","name":"A","area":"X"}"#), vec!["a: name at least one action or page".to_string()]);
+        assert_eq!(one(r#"{"key":"a","name":"A","area":"X","pages":["p"],"hide":true}"#).len(), 1);
+        for bad in ["save", "*", "p.", ".save", "p.a*b", "*.save"] {
+            assert_eq!(one(&format!(r#"{{"key":"a","name":"A","area":"X","actions":["{bad}"]}}"#)).len(), 1, "{bad}");
+        }
+        assert_eq!(
+            p(r#"{"features":[{"key":"a","name":"A","area":"X","actions":["p.s"]},{"key":"a","name":"B","area":"X","actions":["p.s"]}]}"#),
+            vec!["a: the key is used twice".to_string(), "a: p.s is already in a".to_string()]
+        );
     }
 
     #[test]
