@@ -300,7 +300,10 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   a configuration's type never changes. `privacyRules`: `value` holds only `rules`, each named by
   letters, digits, `_` or `-`, with a `mask` and optionally `chars`, `unmaskAuth`,
   `unmaskFunction`, checked as a privacy field's settings are. A rule defined in two
-  configurations of the app is refused.
+  configurations of the app is refused. `analyticsFeatures` (2026-12-30): `value` holds only
+  `features`, a list of `{key, name, area, actions, pages}` that says which buttons (`page.function`,
+  a trailing `*` for any ending) and pages make up one feature. AppBuilder's Analytics tab sends it
+  with the `featureUsage` question; nothing else on the server reads it.
 - **No authorities of its own.** The app's own copy (the app owner's, or an EXPLICIT app's
   explicit owner's) is guarded as the filler is: `Authorities.Application_CREATE` / `_UPDATE` /
   `_DELETE` and write access to the app for the caller's client (and the copy's). Another
