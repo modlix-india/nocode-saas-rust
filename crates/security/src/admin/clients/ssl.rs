@@ -306,6 +306,13 @@ async fn evict_certificates(s: &AdminState) {
     evict_last_updated(s).await;
 }
 
+/// The certificate of this URL changed: the reverse proxies are told.
+async fn tell_proxies(s: &AdminState, url_id: Option<u64>) {
+    if let Some(id) = url_id {
+        s.hosting.proxies.changed(&s.db.pool, id).await;
+    }
+}
+
 /// `SSLRequestDAO.readByURLId`.
 async fn request_by_url(s: &AdminState, url_id: u64) -> AuthResult<Option<Row>> {
     let sql = format!("SELECT {} FROM security_ssl_request WHERE URL_ID = ? LIMIT 1", REQUEST.select_list());
@@ -422,6 +429,7 @@ pub async fn create_external(s: &AdminState, ca: &ContextAuth, mut cert: Row) ->
     cert.insert("createdBy".into(), Value::Null);
     let created = insert_certificate(s, &cert).await?;
     evict_certificates(s).await;
+    tell_proxies(s, entity::u64_of(&created, "urlId")).await;
     Ok(created)
 }
 
@@ -680,6 +688,7 @@ pub async fn create_certificate(s: &AdminState, ssl: &Ssl<'_>, request_id: u64) 
     });
     insert_certificate(s, cert.as_object().unwrap_or(&Row::new())).await?;
     evict_certificates(s).await;
+    tell_proxies(s, entity::u64_of(&request, "urlId")).await;
     Ok(true)
 }
 
@@ -696,7 +705,8 @@ pub async fn delete_certificate(s: &AdminState, ca: &ContextAuth, id: u64) -> Au
     let cert = entity::read_by_id(&s.db, &CERTIFICATE, id).await?;
     super::urls::read(s, ca, entity::u64_of(&cert, "urlId").unwrap_or(0)).await?;
     let n = entity::delete(&s.db, &CERTIFICATE, id).await?;
-    evict_last_updated(s).await;
+    evict_certificates(s).await;
+    tell_proxies(s, entity::u64_of(&cert, "urlId")).await;
     Ok(n == 1)
 }
 
