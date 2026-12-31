@@ -160,6 +160,42 @@ async fn sync_to_cloudflare(cf: &CustomHostnames, row: &Row, add: bool) {
     }
 }
 
+/// The reverse proxies are told once the caches no longer hold the old answer.
+async fn tell_proxies(s: &AdminState, row: &Row) {
+    if let Some(id) = entity::u64_of(row, "id") {
+        s.hosting.proxies.changed(&s.db.pool, id).await;
+    }
+}
+
+/// The type and pattern of the URLs with these ids, read before they are deleted with their app or client.
+pub async fn patterns_of(conn: &mut sqlx::MySqlConnection, ids: &[u64]) -> AuthResult<Vec<Row>> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::MySql>::new("SELECT URL_TYPE, URL_PATTERN FROM security_client_url WHERE ID IN (");
+        let mut list = qb.separated(", ");
+        for id in chunk {
+            list.push_bind(*id);
+        }
+        qb.push(")");
+        for (kind, pattern) in qb.build_query_as::<(Option<String>, Option<String>)>().fetch_all(&mut *conn).await? {
+            out.push(Row::from_iter([("urlType".to_string(), Value::from(kind)), ("urlPattern".to_string(), Value::from(pattern))]));
+        }
+    }
+    Ok(out)
+}
+
+/// What [`delete`] does outside the table, for URLs that went with their app or client.
+pub async fn gone(s: &AdminState, rows: &[Row]) {
+    if rows.is_empty() {
+        return;
+    }
+    for r in rows {
+        sync_to_cloudflare(&s.hosting.cloudflare, r, false).await;
+    }
+    evict_url_caches(s).await;
+    s.hosting.proxies.deleted(rows.iter().filter_map(|r| entity::str_of(r, "urlPattern")));
+}
+
 /// The evictions every write to the table makes.
 pub async fn evict_url_caches(s: &AdminState) {
     let svc = &s.caches().service;
@@ -238,6 +274,7 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthRe
     let created = entity::read_by_id(&s.db, &CLIENT_URL, id).await?;
     sync_to_cloudflare(&s.hosting.cloudflare, &created, true).await;
     evict_url_caches(s).await;
+    tell_proxies(s, &created).await;
     Ok(Some(created))
 }
 
@@ -252,6 +289,7 @@ pub async fn create_for_registration(s: &AdminState, ca: &ContextAuth, mut entit
     let id = entity::insert(&s.db, &CLIENT_URL, &entity).await?;
     let created = entity::read_by_id(&s.db, &CLIENT_URL, id).await?;
     evict_url_caches(s).await;
+    tell_proxies(s, &created).await;
     Ok(created)
 }
 
@@ -261,6 +299,7 @@ pub async fn delete(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<u64
     let n = entity::delete(&s.db, &CLIENT_URL, id).await?;
     sync_to_cloudflare(&s.hosting.cloudflare, &r, false).await;
     evict_url_caches(s).await;
+    s.hosting.proxies.deleted(entity::str_of(&r, "urlPattern"));
     Ok(n)
 }
 
