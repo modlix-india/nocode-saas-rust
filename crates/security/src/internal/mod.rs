@@ -40,6 +40,8 @@ pub struct Internal {
     pub billing: Arc<dyn BillingStore>,
     /// `EventCreationService` for the wallet events.
     pub wallet_events: Arc<dyn EventSink>,
+    /// What a reverse proxy reads `ssl/internal/hosts` with; empty refuses everyone.
+    pub proxy_secret: String,
 }
 
 impl Internal {
@@ -61,7 +63,7 @@ pub fn build(cfg: &AuthConfig, pool: sqlx::MySqlPool, cache: CacheService) -> Ar
         Arc::new(LoggedEvents)
     };
     let db = Db::new(pool);
-    Arc::new(Internal { auth, billing: Arc::new(db.clone()), db, wallet_events })
+    Arc::new(Internal { auth, billing: Arc::new(db.clone()), db, wallet_events, proxy_secret: cfg.reverse_proxies.secret.trim().to_string() })
 }
 
 /// Loads configuration, connects, and serves until shut down.
