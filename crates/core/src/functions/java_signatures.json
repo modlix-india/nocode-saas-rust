@@ -506,6 +506,19 @@
     "parameterName": "remuxVideo",
     "variableArgument": false,
     "type": "EXPRESSION"
+   },
+   "forUpload": {
+    "schema": {
+     "namespace": "_",
+     "name": "forUpload",
+     "version": 1,
+     "type": "BOOLEAN",
+     "defaultValue": false,
+     "description": "The result is a short ticket, not the file. Put it as a value of the payload of one CoreServices.REST call in the same run, and that call sends the file. Use it for large files. Rust only."
+    },
+    "parameterName": "forUpload",
+    "variableArgument": false,
+    "type": "EXPRESSION"
    }
   },
   "events": {
