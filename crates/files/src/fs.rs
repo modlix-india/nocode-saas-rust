@@ -54,6 +54,49 @@ pub fn mime_of(name: &str) -> &'static str {
     mime_guess::from_path(name).first_raw().unwrap_or("application/octet-stream")
 }
 
+/// The most files one `move_folder` takes; a caller waits for the answer.
+pub const MOVE_FOLDER_MAX_FILES: usize = 2000;
+
+/// What `move_folder` did: the files it found, how many it copied and how many it took away.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    pub files: usize,
+    pub copied: usize,
+    pub removed: usize,
+}
+
+/// One file of a folder being moved.
+struct MoveJob {
+    /// Its path in the other file system, and the object keys here and there.
+    path: String,
+    key: String,
+    new_key: String,
+    size: u64,
+    /// An object of this size is at the new key already.
+    there: bool,
+}
+
+impl MoveJob {
+    /// Copies the file unless it may stay as it is, then takes the old one away when asked. True
+    /// when it was copied.
+    async fn run(self, st: &AppState, cc: &str, from: Kind, dest: Kind, remove: bool) -> Result<bool> {
+        let dao = st.dao();
+        let row = dao.get_id(dest, cc, &self.path).await?.is_some();
+        let copy = !(remove && row && self.there);
+        if copy {
+            let dst = st.store(dest);
+            dst.copy_from(st.store(from), &self.key, &self.new_key).await?;
+            dst.drop_local_copies(&self.new_key).await;
+            let name = self.path.rsplit('/').next().unwrap_or(&self.path);
+            dao.create_or_update_file(dest, cc, &self.path, Some(name), self.size, row, None).await?;
+        }
+        if remove {
+            Fs::new(st, from).delete(&self.key).await?;
+        }
+        Ok(copy)
+    }
+}
+
 pub struct Fs<'a> {
     pub st: &'a AppState,
     pub kind: Kind,
@@ -249,6 +292,78 @@ impl<'a> Fs<'a> {
         let len = tokio::fs::metadata(&local).await?.len();
         self.create_from_file(dest_cc, dest_path, Some(file_name), &local, len, true, "inline", None)
             .await
+    }
+
+    /// Every file under `from` (a folder of `cc` in this file system) written under `to` in `dest`,
+    /// keeping its place below the folder. Copies inside the object store; a file already there is
+    /// replaced. With `remove`, a file is taken away here once its copy is there: one that is there
+    /// already with the same size is not copied again, so a first call without `remove` and a second
+    /// with it move a folder with both addresses working in between, and a call that was cut short
+    /// is finished by calling again.
+    pub async fn move_folder(&self, cc: &str, from: &str, dest: Kind, to: &str, remove: bool) -> Result<Moved> {
+        let (src_prefix, dest_prefix) = (format!("{cc}/{from}/"), format!("{cc}/{to}/"));
+        let objects: Vec<(String, i64)> = self
+            .st
+            .store(self.kind)
+            .list_objects(&src_prefix)
+            .await?
+            .into_iter()
+            .filter_map(|(k, size)| k.strip_prefix(&src_prefix).filter(|r| !r.is_empty() && !r.ends_with('/')).map(|r| (r.to_string(), size)))
+            .collect();
+        if objects.len() > MOVE_FOLDER_MAX_FILES {
+            return Err(anyhow::Error::from(err_as(
+                "FILES.MOVE_TOO_MANY_FILES",
+                axum::http::StatusCode::BAD_REQUEST,
+                UNKNOWN_ERROR,
+                &[&objects.len().to_string(), &MOVE_FOLDER_MAX_FILES.to_string()],
+            )));
+        }
+        let there: HashMap<String, i64> = if remove { self.st.store(dest).list_objects(&dest_prefix).await?.into_iter().collect() } else { HashMap::new() };
+        let target = Fs::new(self.st, dest);
+
+        // The folders first, one after another: two files of one new folder would each make it.
+        let mut folders: Vec<&str> = objects.iter().filter_map(|(r, _)| r.rsplit_once('/').map(|(d, _)| d)).collect();
+        folders.sort_unstable();
+        folders.dedup();
+        if !objects.is_empty() {
+            target.create_folder(cc, to).await?;
+        }
+        for d in folders {
+            target.create_folder(cc, &format!("{to}/{d}")).await?;
+        }
+
+        let files = objects.len();
+        let jobs: Vec<MoveJob> = objects
+            .into_iter()
+            .map(|(rel, size)| {
+                let new_key = format!("{dest_prefix}{rel}");
+                MoveJob {
+                    path: format!("{to}/{rel}"),
+                    key: format!("{src_prefix}{rel}"),
+                    there: there.get(&new_key) == Some(&size),
+                    new_key,
+                    size: size.max(0) as u64,
+                }
+            })
+            .collect();
+        let copied = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let done = stream::iter(jobs.into_iter().map(Ok::<_, anyhow::Error>))
+            .try_for_each_concurrent(8, |job| {
+                let (st, cc, kind, copied) = (self.st.clone(), cc.to_string(), self.kind, copied.clone());
+                async move {
+                    if job.run(&st, &cc, kind, dest, remove).await? {
+                        copied.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
+                    Ok(())
+                }
+            })
+            .await;
+        // Also after a failure: the files moved before it are where they are.
+        target.evict(cc).await;
+        self.evict(cc).await;
+        done?;
+        let copied = copied.load(std::sync::atomic::Ordering::Relaxed);
+        Ok(Moved { files, copied, removed: if remove { files } else { 0 } })
     }
 
     /// `createFileForZipUpload`: one extracted file, unless it exists and may not be replaced.

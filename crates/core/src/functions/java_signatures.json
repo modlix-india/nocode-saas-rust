@@ -5874,5 +5874,92 @@
     }
    }
   }
+ },
+ "CoreServices.File.MoveFolder": {
+  "namespace": "CoreServices.File",
+  "name": "MoveFolder",
+  "parameters": {
+   "from": {
+    "schema": {
+     "namespace": "_",
+     "name": "from",
+     "version": 1,
+     "type": "STRING"
+    },
+    "parameterName": "from",
+    "variableArgument": false,
+    "type": "EXPRESSION"
+   },
+   "fromPath": {
+    "schema": {
+     "namespace": "_",
+     "name": "fromPath",
+     "version": 1,
+     "type": "STRING"
+    },
+    "parameterName": "fromPath",
+    "variableArgument": false,
+    "type": "EXPRESSION"
+   },
+   "to": {
+    "schema": {
+     "namespace": "_",
+     "name": "to",
+     "version": 1,
+     "type": "STRING"
+    },
+    "parameterName": "to",
+    "variableArgument": false,
+    "type": "EXPRESSION"
+   },
+   "toPath": {
+    "schema": {
+     "namespace": "_",
+     "name": "toPath",
+     "version": 1,
+     "type": "STRING"
+    },
+    "parameterName": "toPath",
+    "variableArgument": false,
+    "type": "EXPRESSION"
+   },
+   "remove": {
+    "schema": {
+     "namespace": "_",
+     "name": "remove",
+     "version": 1,
+     "type": "BOOLEAN",
+     "defaultValue": false
+    },
+    "parameterName": "remove",
+    "variableArgument": false,
+    "type": "EXPRESSION"
+   }
+  },
+  "events": {
+   "output": {
+    "name": "output",
+    "parameters": {
+     "files": {
+      "namespace": "_",
+      "name": "files",
+      "version": 1,
+      "type": "INTEGER"
+     },
+     "copied": {
+      "namespace": "_",
+      "name": "copied",
+      "version": 1,
+      "type": "INTEGER"
+     },
+     "removed": {
+      "namespace": "_",
+      "name": "removed",
+      "version": 1,
+      "type": "INTEGER"
+     }
+    }
+   }
+  }
  }
 }
