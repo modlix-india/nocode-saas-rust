@@ -234,20 +234,21 @@ async fn notification(State(st): State<AppState>, Path(name): Path<String>, RawQ
                 out.insert("mail".into(), written(&m));
             }
         }
-        // Rust only: `push: true` is push with the platform's credentials (`{}`); a name is the
-        // PUSH connection that holds the client's own. The AppBuilder form saves text, so
-        // "true" and "false" count as the booleans.
-        let push = details.get("push").map(|v| match v {
-            JValue::Str(s) if s.trim().eq_ignore_ascii_case("true") => JValue::Bool(true),
-            JValue::Str(s) if s.trim().eq_ignore_ascii_case("false") || s.trim().is_empty() => JValue::Bool(false),
+        // Rust only: push is on unless the connection says `push: false`. On, it goes with the
+        // platform's credentials (`{}`); a name is the PUSH connection that holds the client's
+        // own. The AppBuilder form saves text, so "true" and "false" count as the booleans, and
+        // a field left empty is one that was never set.
+        let push = details.get("push").filter(|v| !v.is_null()).map_or(JValue::Bool(true), |v| match v {
+            JValue::Str(s) if s.trim().eq_ignore_ascii_case("true") || s.trim().is_empty() => JValue::Bool(true),
+            JValue::Str(s) if s.trim().eq_ignore_ascii_case("false") => JValue::Bool(false),
             JValue::Str(s) => JValue::Str(s.trim().to_string()),
             other => other.clone(),
         });
-        match push.as_ref() {
-            Some(JValue::Bool(true)) => {
+        match &push {
+            JValue::Bool(true) => {
                 out.insert("push".into(), JValue::Object(JMap::new()));
             }
-            Some(JValue::Str(push_name)) => {
+            JValue::Str(push_name) => {
                 match docs.read_jmap(push_name, &app, &url_client, &client).await?.filter(|d| connection_type(d) == Some("PUSH")) {
                     Some(p) => {
                         out.insert("push".into(), written(&p));
