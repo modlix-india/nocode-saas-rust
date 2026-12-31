@@ -704,6 +704,15 @@ is a named setting of an app: `name`, `description`, `type` and `value`. An app 
   client, start with its code, or be the file's `/api/files/secured/file/...` URL; another client,
   another app's folder, `.`, `..` or empty segments are refused (`CORE.FILE_PATH_OUTSIDE_APP`). Only
   inside a server function, for a signed-in user.
+- **D62 `CoreServices.File.MoveFolder`** (2026-12-31, Rust only). `MoveFolder(from, fromPath, to, toPath,
+  remove = false)`: every file of a folder of the signed-in caller's own client goes from the public
+  files to the secured ones or back (`static`, `secured`), keeping its place below the folder, copied
+  inside the object store through files-manage's new internal `POST /internal/folder/move`. Both
+  paths must be below the owning app's folder; a secured one may be below `_withInClient/<app>/`.
+  Without `remove` the files are at both addresses, so what points at them can be changed first; the
+  same call with `remove` then takes the old ones away and copies only what is missing, so a call cut
+  short is finished by calling again. At most 2000 files. Answers `files`, `copied`, `removed`. Only
+  inside a server function, for a signed-in user.
 - **D60 `CoreServices.File.TemplateToDocx`** (2026-11-19, Rust only, CXZ-1959). `TemplateToPdf`'s
   arguments without `seal`; the file is written as an editable Word document (give `fileName` a
   `.docx` ending) and `fileData` is answered as `TemplateToPdf`'s is (with `sha256`). The template is

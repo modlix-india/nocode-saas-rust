@@ -21,10 +21,14 @@ use kirun::{Map, Value};
 use super::support::{forbidden, gson_tree, has_user, invalid_argument, output_map, required_argument, server_function_only, Java, JavaFunction};
 use crate::context;
 use crate::error::CoreError;
-use crate::files_calls::FilesCalls;
+use crate::files_calls::{FilesCalls, Folder};
 
 const CREATE_SECURED_KEY: &str = "CoreServices.File.CreateSecuredKey";
 const SAVE_SECURED_FILE: &str = "CoreServices.File.SaveSecuredFile";
+const MOVE_FOLDER: &str = "CoreServices.File.MoveFolder";
+
+/// Where the secured files every signed-in user of a client may open live (`_withInClient/<app>/...`).
+const WITHIN_CLIENT: &str = "_withInClient/";
 
 /// The marker of a secured file's URL (`/api/files/secured/file/<clientCode>/<path>`).
 const SECURED_FILE_MARKER: &str = "api/files/secured/file/";
@@ -247,9 +251,75 @@ impl JavaFunction for SaveSecuredFile {
     }
 }
 
-/// The two functions, after `file::all`'s.
+// -------------------------------------------------------------------------------------------
+// MoveFolder
+
+/// The folder `path` names inside the caller's client: one below the owning app's own folder, or, among
+/// the secured files, below `_withInClient/<app>/`. Never the app's folder itself, never an address.
+pub fn app_folder(path: &str, client_code: &str, app_code: &str, secured: bool) -> Option<String> {
+    let p = path.trim().trim_matches('/');
+    if p.contains(SECURED_FILE_MARKER) {
+        return None;
+    }
+    match p.strip_prefix(WITHIN_CLIENT) {
+        Some(rest) if secured => rest.starts_with(&format!("{app_code}/")).then(|| app_relative_path(rest, client_code, app_code, false)).flatten().map(|r| format!("{WITHIN_CLIENT}{r}")),
+        Some(_) => None,
+        None => app_relative_path(p, client_code, app_code, false),
+    }
+}
+
+/// `CoreServices.File.MoveFolder(from, fromPath, to, toPath, remove)`: every file of a folder of the
+/// caller's own client goes from the public files to the secured ones or back (`static`, `secured`),
+/// keeping its place below the folder. Both paths are below the owning app's folder (a secured one may
+/// be under `_withInClient/<app>/`). Without `remove` the files stay where they were too, so what
+/// points at them can be changed first; the same call with `remove` then takes them away, copying
+/// only what is not there yet. An empty or missing folder moves nothing.
+///
+/// Output: `files` (found), `copied` and `removed`.
+pub struct MoveFolder {
+    pub files: Arc<FilesCalls>,
+}
+
+#[async_trait]
+impl JavaFunction for MoveFolder {
+    fn full_name(&self) -> &'static str {
+        MOVE_FOLDER
+    }
+
+    async fn run(&self, args: &Map<Value>) -> Result<FunctionOutput, CoreError> {
+        let c = file_caller(MOVE_FOLDER)?;
+        let side = |name: &str| -> Result<&'static str, CoreError> {
+            match text_arg(args, name).as_deref() {
+                Some("static") => Ok("static"),
+                Some("secured") => Ok("secured"),
+                None => Err(required_argument(name)),
+                Some(_) => Err(invalid_argument(name, "static or secured", format!("{name} must be static or secured"))),
+            }
+        };
+        let (from, to) = (side("from")?, side("to")?);
+        if from == to {
+            return Err(invalid_argument("to", "the other of static and secured", "from and to must be different"));
+        }
+        let prefix = format!("{}/", c.app_code);
+        let folder = |name: &str, kind: &str| -> Result<String, CoreError> {
+            let p = text_arg(args, name).ok_or_else(|| required_argument(name))?;
+            app_folder(&p, &c.client_code, &c.app_code, kind == "secured").ok_or_else(|| outside(MOVE_FOLDER, &p, &prefix))
+        };
+        let (from_path, to_path) = (folder("fromPath", from)?, folder("toPath", to)?);
+        let remove = matches!(args.get("remove"), Some(Value::Bool(true))) || matches!(args.get("remove"), Some(Value::String(s)) if s.eq_ignore_ascii_case("true"));
+        let answer = self
+            .files
+            .move_folder(&c.client_code, Folder { file_type: from, path: &from_path }, Folder { file_type: to, path: &to_path }, remove)
+            .await?
+            .ok_or_else(|| CoreError::coded(StatusCode::BAD_GATEWAY, "CORE.FILES_NO_ANSWER", format!("{MOVE_FOLDER}: the files service answered nothing")).param("function", MOVE_FOLDER))?;
+        let count = |k: &str| Value::from(answer.get(k).and_then(|v| v.as_i64()).unwrap_or(0));
+        Ok(output_map([("files", count("files")), ("copied", count("copied")), ("removed", count("removed"))]))
+    }
+}
+
+/// The three functions, after `file::all`'s.
 pub fn all(files: &Arc<FilesCalls>) -> Vec<Arc<dyn kirun::function::Function>> {
-    vec![Java::function(CreateSecuredKey { files: files.clone() }), Java::function(SaveSecuredFile { files: files.clone() })]
+    vec![Java::function(CreateSecuredKey { files: files.clone() }), Java::function(SaveSecuredFile { files: files.clone() }), Java::function(MoveFolder { files: files.clone() })]
 }
 
 #[cfg(test)]
@@ -280,6 +350,76 @@ mod tests {
         assert_eq!(app_relative_path("hrms", "ACME", "hrms", true).as_deref(), Some("hrms"));
         assert_eq!(app_relative_path("hrms/employees/7/", "ACME", "hrms", true).as_deref(), Some("hrms/employees/7"));
         assert_eq!(app_relative_path("ACME", "ACME", "hrms", true), None);
+    }
+
+    #[test]
+    fn a_folder_to_move_is_below_the_apps_own() {
+        let f = |s: &str, secured: bool| app_folder(s, "ACME", "docs", secured);
+        assert_eq!(f("docs/files/7", false).as_deref(), Some("docs/files/7"));
+        assert_eq!(f("/docs/files/7/", false).as_deref(), Some("docs/files/7"));
+        assert_eq!(f("/_withInClient/docs/7", true).as_deref(), Some("_withInClient/docs/7"));
+        // The public files have no such folder; the app's folder itself, another app or client, stepping out.
+        assert_eq!(f("_withInClient/docs/7", false), None);
+        assert_eq!(f("docs", false), None);
+        assert_eq!(f("_withInClient/docs", true), None);
+        assert_eq!(f("_withInClient/docs/", true), None);
+        assert_eq!(f("_withInClient/hrms/7", true), None);
+        assert_eq!(f("_withInClient/ACME/docs/7", true), None);
+        assert_eq!(f("_withInClient/docs/../hrms/7", true), None);
+        assert_eq!(f("_withInClient", true), None);
+        assert_eq!(f("hrms/7", true), None);
+        assert_eq!(f("OTHER/docs/7", true), None);
+        assert_eq!(f("docs/../hrms", false), None);
+        assert_eq!(f("docs//7", false), None);
+        assert_eq!(f("/api/files/secured/file/ACME/docs/7", true), None);
+        assert_eq!(f("", false), None);
+    }
+
+    #[tokio::test]
+    async fn a_folder_moves_for_the_signed_in_users_client() {
+        use crate::functions::CoreFunction;
+        use axum::extract::RawQuery;
+        use parking_lot::Mutex;
+        let seen: Arc<Mutex<Vec<String>>> = Default::default();
+        let s = seen.clone();
+        let router = axum::Router::new().route(
+            "/api/files/internal/folder/move",
+            axum::routing::post(move |RawQuery(q): RawQuery| {
+                let s = s.clone();
+                async move {
+                    s.lock().push(q.unwrap_or_default());
+                    axum::Json(serde_json::json!({"files": 3, "copied": 2, "removed": 3}))
+                }
+            }),
+        );
+        let base = crate::testing::serve(router).await;
+        let files = Arc::new(FilesCalls::new(platform::upstream::Upstream::fixed(&[&base])).unwrap());
+        let run = |pairs: &[(&str, Value)]| {
+            let (f, a): (_, Map<Value>) = (Java::new(MoveFolder { files: files.clone() }), pairs.iter().map(|(k, v)| (k.to_string(), v.clone())).collect());
+            async move {
+                let req = crate::testing::request(crate::testing::user(&[]), false, None);
+                context::with_request(req, context::with_run(context::RunScope { owner_app_code: Some("docs".into()), ..Default::default() }, f.internal_execute(&a))).await
+            }
+        };
+        let t = |s: &str| Value::from(s);
+        let ok = [("from", t("static")), ("fromPath", t("docs/files/7")), ("to", t("secured")), ("toPath", t("_withInClient/docs/7")), ("remove", Value::from(true))];
+        let out = run(&ok).await.unwrap().next().unwrap();
+        assert_eq!((out.get_result()["files"].as_i64(), out.get_result()["copied"].as_i64(), out.get_result()["removed"].as_i64()), (Some(3), Some(2), Some(3)));
+        assert_eq!(seen.lock()[0], "clientCode=SYSTEM&from=static&fromPath=docs%2Ffiles%2F7&to=secured&toPath=_withInClient%2Fdocs%2F7&remove=true");
+        // Not removing is the default.
+        run(&ok[..4]).await.unwrap();
+        assert!(seen.lock()[1].ends_with("&remove=false"));
+        // Refused before any call: one side twice, an unknown side, another app's folder on either side.
+        for (i, v, status) in [(2, "static", StatusCode::BAD_REQUEST), (0, "other", StatusCode::BAD_REQUEST), (1, "hrms/7", StatusCode::FORBIDDEN), (3, "_withInClient/hrms/7", StatusCode::FORBIDDEN)] {
+            let mut bad = ok.clone();
+            bad[i].1 = t(v);
+            assert_eq!(run(&bad).await.unwrap_err().status(), status, "{v}");
+        }
+        assert_eq!(seen.lock().len(), 2);
+        // Outside a server function.
+        let a: Map<Value> = ok.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        let e = Java::new(MoveFolder { files: files.clone() }).internal_execute(&a).await.unwrap_err();
+        assert_eq!(e.status(), StatusCode::FORBIDDEN);
     }
 
     #[test]

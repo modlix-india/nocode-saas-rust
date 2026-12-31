@@ -51,6 +51,7 @@ async fn every_route_reports_its_spring_pattern() {
         (Method::GET, "/api/files/generic/internal/fs/populate?resourceType=none", "/api/files/generic/internal/fs/populate"),
         (Method::GET, "/api/files/internal/secured/createKey", "/api/files/internal/secured/createKey"),
         (Method::POST, "/api/files/internal/static", "/api/files/internal/{resourceType}"),
+        (Method::POST, "/api/files/internal/folder/move", "/api/files/internal/folder/move"),
         (Method::POST, "/api/files/internal/static/cleanupExpired", "/api/files/internal/{resourceType}/cleanupExpired"),
         (Method::POST, "/api/files/internal/secured/applyRetention", "/api/files/internal/{resourceType}/applyRetention"),
         (Method::GET, "/api/files/internal/static/convertToBase64", "/api/files/internal/{resourceType}/convertToBase64"),
@@ -601,6 +602,11 @@ async fn internal_binding_errors() {
         (Method::POST, "/api/files/internal/aiUploader", "Required parameter 'clientCode' is not present."),
         (Method::POST, "/api/files/internal/aiUploader?clientCode=CLIA", "file is/are missing"),
         (Method::POST, "/api/files/internal/billing/reconcile?date=2026-13-01", "Invalid date '2026-13-01'"),
+        (Method::POST, "/api/files/internal/folder/move?from=static", "Required parameter 'clientCode' is not present."),
+        (Method::POST, "/api/files/internal/folder/move?clientCode=A", "Required parameter 'from' is not present."),
+        (Method::POST, "/api/files/internal/folder/move?clientCode=A&from=both&to=static", "Invalid value 'both' for parameter 'from'"),
+        (Method::POST, "/api/files/internal/folder/move?clientCode=A&from=static&to=secured&fromPath=a", "Required parameter 'toPath' is not present."),
+        (Method::POST, "/api/files/internal/folder/move?clientCode=A&from=static&to=static&fromPath=a&toPath=b", "from and to must be different file systems"),
     ] {
         let r = h.call(m.clone(), uri, None).await;
         assert_eq!(r.status, StatusCode::BAD_REQUEST, "{m} {uri}");
@@ -613,6 +619,12 @@ async fn internal_binding_errors() {
         (Method::POST, "/api/files/internal/secured/applyRetention?limit=3"),
     ] {
         assert_eq!(h.call(m.clone(), uri, None).await.status, StatusCode::INTERNAL_SERVER_ERROR, "{m} {uri}");
+    }
+    // A folder to move is a plain path below the client, never the whole client.
+    for p in ["", "/", "a/../b", "a//b"] {
+        let uri = format!("/api/files/internal/folder/move?clientCode=A&from=static&to=secured&fromPath={p}&toPath=x");
+        let s = h.call(Method::POST, &uri, None).await.status;
+        assert!(s == StatusCode::FORBIDDEN || s == StatusCode::BAD_REQUEST, "{p}: {s}");
     }
     // A limit of zero sweeps nothing and reads nothing.
     let r = h.call(Method::POST, "/api/files/internal/static/applyRetention?limit=0", None).await;

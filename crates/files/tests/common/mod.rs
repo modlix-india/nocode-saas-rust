@@ -132,6 +132,16 @@ async fn s3_handler(State(st): State<Arc<S3State>>, req: Request) -> Response {
             )
                 .into_response(),
         },
+        // CopyObject: the source's bytes, type and disposition.
+        Method::PUT if headers.contains_key("x-amz-copy-source") => {
+            let src = headers["x-amz-copy-source"].to_str().unwrap_or("").trim_start_matches('/').to_string();
+            let src = percent_decode_str(&src).decode_utf8_lossy().into_owned();
+            let mut objects = st.objects.lock().unwrap();
+            let Some(obj) = objects.get(&src).cloned() else { return s3_error(StatusCode::NOT_FOUND, "NoSuchKey") };
+            objects.insert(full, obj);
+            let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><CopyObjectResult><LastModified>2026-10-15T00:00:00.000Z</LastModified><ETag>&quot;e&quot;</ETag></CopyObjectResult>";
+            (StatusCode::OK, [(header::CONTENT_TYPE, "application/xml")], xml).into_response()
+        }
         Method::PUT => {
             let text = |h: header::HeaderName| headers.get(h).and_then(|v| v.to_str().ok()).map(str::to_string);
             let obj = S3Object {
