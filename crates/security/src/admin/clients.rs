@@ -11,6 +11,7 @@ pub mod activities;
 pub mod app_reg;
 pub mod app_routes;
 pub mod apps;
+pub mod reverse_proxies;
 pub mod client_admin;
 pub mod cloudflare;
 pub mod common;
