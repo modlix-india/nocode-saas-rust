@@ -733,3 +733,17 @@ session was verified for, so it is tied to that app from its next renewal. A bla
 shape is unchanged (`verifiedAppCode` stays out of it). A session used in a second app on the same host keeps the rights
 of the app it was signed in to after a renewal, as it did before one.
 Tests: `refresh_token_tests` in `tests/authentication_service.rs`.
+
+## A manager never gives a profile above their own (2026-12-31, LZT-3173)
+
+Java let anyone with `User_UPDATE` and `Profile_READ` give any profile their client can hold to themselves or to people
+under them, so a LeadZump Inside Sales Manager could make themselves LeadZump Admin. Now (Kiran's decision, "Narrower
+rule"), when the target user is of the caller's own client and the caller does not hold the Owner role, the profile's
+every role and permission must be held by the caller, in the profile's app. It is judged on the profile's root with the
+client's overrides, which is what a user holds; the profile's own `PROFILE_` name is not counted.
+- `users/{id}/assignProfile`, `POST users/invite` and `users/acceptRequest`: 403 `SEC.PROFILE_ABOVE_GIVER`.
+- `users/{id}/removeProfile`: 403 `SEC.PROFILE_ABOVE_REMOVER`.
+- As before: Owners, SYSTEM, a caller acting on a client they manage, and giving oneself a profile that adds no right.
+- Invitations sent before this change are not judged again when they are accepted.
+Tests: `admin::users::accounts::live::a_manager_never_gives_a_profile_above_their_own`,
+`admin::users::accounts::tests::rights_are_compared_without_the_profile_name`.
