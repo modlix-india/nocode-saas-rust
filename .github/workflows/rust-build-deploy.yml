@@ -266,6 +266,8 @@ jobs:
 
       # Every <sha> tag first, then every latest, so a push that fails half way leaves latest
       # on one release for all the units built.
+      # A refused push is tried again: OCIR answers 429 Too Many Requests when dev and stage push
+      # every unit at the same time. Layers that are already there are not sent twice.
       - name: Push the images
         if: steps.units.outputs.units != ''
         env:
@@ -273,8 +275,19 @@ jobs:
           TAG: ${{ github.sha }}
           SELECTED: ${{ steps.units.outputs.units }}
         run: |
-          for unit in $SELECTED; do docker push "$OCIR_NAMESPACE/$ENV_NAME-$unit:$TAG"; done
-          for unit in $SELECTED; do docker push "$OCIR_NAMESPACE/$ENV_NAME-$unit:latest"; done
+          push() {
+            local wait
+            for wait in 15 30 60 120; do
+              if docker push "$1"; then return 0; fi
+              # A few seconds apart from another run that was refused at the same moment.
+              wait=$((wait + RANDOM % 10))
+              echo "::warning::pushing $1 failed, trying again in $wait seconds"
+              sleep "$wait"
+            done
+            docker push "$1"
+          }
+          for unit in $SELECTED; do push "$OCIR_NAMESPACE/$ENV_NAME-$unit:$TAG"; done
+          for unit in $SELECTED; do push "$OCIR_NAMESPACE/$ENV_NAME-$unit:latest"; done
 
   # On every deploy, not only when sql/ changed: an environment left behind (prod was three
   # security, one core and one files migration short at the move) is caught up before units that
