@@ -199,6 +199,14 @@ split. A missing file's empty 404 stays empty.
   only for protected paths, and the root listing reads rules only when a protected folder is
   on the page.
 
+- **`POST /api/files/internal/folder/move` (new, 2026-12-31, no Java counterpart).** For core's
+  `CoreServices.File.MoveFolder`: `clientCode`, `from` / `to` (`static` or `secured`, never the same),
+  `fromPath`, `toPath`, `remove`. Lists the objects under the folder, copies each inside the store
+  (CopyObject, eight at a time), writes the rows, and with `remove` deletes an old object and its row
+  once the new one is there (one already there with the same size is not copied again). Folder rows
+  of the old place stay, empty. Unchecked like the other internal routes. A browser or a CDN may
+  still hold a public file for up to an hour after it is gone (`max-age=3600`).
+
 ## Known, kept
 
 - Only 32 bits of randomness in a secured access key (`base36UUID`).
