@@ -7,6 +7,7 @@
 //! (`isUserClientManageClient`), and a non-Owner of that same client may only touch themselves or
 //! people below them in the reporting tree (`checkSubOrgAndRun`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::http::StatusCode;
@@ -287,6 +288,17 @@ fn member_json(id: u64, first: Option<String>, last: Option<String>, user_name: 
         .build()
 }
 
+/// The refusals of `refuse_profile_above_caller`: giving a profile, and taking one away.
+pub(super) const PROFILE_ABOVE_GIVER: &str = "SEC.PROFILE_ABOVE_GIVER";
+const PROFILE_ABOVE_REMOVER: &str = "SEC.PROFILE_ABOVE_REMOVER";
+
+/// Does `held` cover every role and permission in `wanted`? A profile's own name
+/// (`Authorities.<APP>.PROFILE_<name>`) is a label, not a right, so it is left out.
+fn holds_every_right(held: &[String], wanted: &[String]) -> bool {
+    let held: HashSet<&str> = held.iter().map(String::as_str).collect();
+    wanted.iter().filter(|a| !a.rsplit('.').next().is_some_and(|n| n.starts_with("PROFILE_"))).all(|a| held.contains(a.as_str()))
+}
+
 impl Admin {
     /// `isSameClientNonOwner`.
     fn same_client_non_owner(ca: &ContextAuth, target_client: u64) -> bool {
@@ -299,6 +311,34 @@ impl Admin {
             return Ok(true);
         }
         self.db.is_user_in_sub_org(client_id, ca.user.id(), target).await
+    }
+
+    /// LZT-3173 (2026-12-31): inside their own client, a caller without the Owner role gives (or
+    /// takes) only a profile whose every role and permission they hold themselves, for others and
+    /// for themselves; otherwise anyone with `User_UPDATE` could make themselves the app's admin.
+    /// Owners, SYSTEM, and a caller acting on a client they manage are not limited here.
+    pub(super) async fn refuse_profile_above_caller(&self, ca: &ContextAuth, target_client: u64, profile_id: u64, code: &'static str) -> AuthResult<()> {
+        if !Self::same_client_non_owner(ca, target_client) {
+            return Ok(());
+        }
+        let refused = || forbidden("profile_forbidden_for_selected_user", &[&profile_id.to_string(), &ca.user.id().to_string()]).with_code(code);
+        // A user holds the profile's root, read with their client's overrides, so that is what is compared.
+        let Some(given) = self.db.profile(profile_id).await? else { return Err(refused()) };
+        let root = match given.root_profile_id {
+            Some(r) => self.db.profile(r).await?,
+            None => Some(given),
+        };
+        let Some((root_id, app_id)) = root.and_then(|r| r.app_id.map(|a| (r.id, a))) else { return Err(refused()) };
+        let app = self.dir().app_by_id(app_id).await?;
+        // The caller's rights in the PROFILE's app, not in the app they are signed in to.
+        let held = self.dir().user_authorities(Some(&app.app_code), target_client, ca.user.id()).await?;
+        let hierarchy = self.dir().hierarchy(target_client).await?;
+        let wanted = self.dir().profile_authorities_of(root_id, hierarchy).await?;
+        if holds_every_right(&held, &wanted) {
+            Ok(())
+        } else {
+            Err(refused())
+        }
     }
 
     /// `UserSubOrganizationService.evictOwnerCache`.
@@ -879,6 +919,7 @@ impl Admin {
             return Err(refused());
         }
         let Some(profile) = self.db.profile(profile_id).await? else { return Err(refused()) };
+        self.refuse_profile_above_caller(ca, u.client_id, profile_id, PROFILE_ABOVE_GIVER).await?;
         // A user's first profile of an app takes a seat of the plan: a capped plan (Free) says no.
         self.refuse_user_over_limit(profile.app_id, u.client_id, Some(user_id), false).await?;
         let Some(n) = self.db.add_profile_to_user(user_id, profile_id).await? else { return Err(refused()) };
@@ -908,6 +949,7 @@ impl Admin {
             return Err(refused());
         }
         let Some(profile) = self.db.profile(profile_id).await? else { return Err(refused()) };
+        self.refuse_profile_above_caller(ca, u.client_id, profile_id, PROFILE_ABOVE_REMOVER).await?;
         let removed = self.db.remove_profile_for_user(user_id, profile_id).await? != 0;
         if removed {
             activity(
@@ -1138,6 +1180,18 @@ pub fn router() -> Router<AdminState> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// LZT-3173: every role and permission must be held; a profile's own name is no right.
+    #[test]
+    fn rights_are_compared_without_the_profile_name() {
+        let v = |l: &[&str]| l.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let held = v(&["Authorities.ROLE_User_Manager", "Authorities.User_UPDATE", "Authorities.LZ.PROFILE_Manager"]);
+        assert!(holds_every_right(&held, &v(&["Authorities.User_UPDATE", "Authorities.LZ.PROFILE_Member"])));
+        assert!(holds_every_right(&held, &[]), "a profile without roles");
+        assert!(!holds_every_right(&held, &v(&["Authorities.User_UPDATE", "Authorities.ROLE_Owner"])));
+        assert!(!holds_every_right(&held, &v(&["Authorities.LZ.User_UPDATE"])), "the same name in an app is another right");
+        assert!(!holds_every_right(&held, &v(&["Authorities.Profile_READ"])), "a permission on profiles is a right");
+    }
 
     /// PLAT-178 (2026-12-02): `PUT`/`PATCH users/{id}` on another user without `User_UPDATE` is a
     /// 403 before anything is read (the offline pool is never reached), for a line manager and an
@@ -1537,6 +1591,9 @@ mod live {
         assert_eq!(status(s.user_assign_profile(&below, b.id, pid).await).0, StatusCode::FORBIDDEN);
         assert_eq!(status(s.user_assign_profile(&sys, b.id, NONE).await).0, StatusCode::FORBIDDEN, "no such profile");
         assert_eq!(status(s.user_assign_profile(&member, d.id, pid).await).0, StatusCode::FORBIDDEN);
+        // LZT-3173: the member gives it once they hold what it grants.
+        assert_eq!(s.user_assign_profile(&member, b.id, pid).await.unwrap_err().code(), PROFILE_ABOVE_GIVER);
+        assert!(s.user_assign_profile(&sys, a.id, pid).await.unwrap());
         assert!(s.user_assign_profile(&member, b.id, pid).await.unwrap());
         assert!(!s.user_assign_profile(&member, b.id, pid).await.unwrap(), "already assigned");
         assert_eq!(status(s.user_remove_profile(&below, b.id, pid).await).0, StatusCode::FORBIDDEN);
@@ -1642,6 +1699,77 @@ mod live {
         fx.finish().await;
     }
 
+    /// LZT-3173 (2026-12-31): in their own client, a manager without the Owner role gives, takes,
+    /// invites with and accepts a request with only a profile whose every right they hold. The
+    /// Owner, SYSTEM and a caller acting on a client they manage are as before.
+    #[tokio::test]
+    async fn a_manager_never_gives_a_profile_above_their_own() {
+        let Some(fx) = fx().await else { return };
+        let (s, c, m) = (&fx.s, fx.c, fx.m);
+        let sys = sys();
+        let run = fx.run.clone();
+        let mut roles = Vec::new();
+        for n in ["low", "high"] {
+            let r = Role { client_id: Some(c), name: Some(format!("zz {n} {run}")), ..Default::default() };
+            roles.push(s.role_create(&sys, r).await.unwrap().id);
+        }
+        let mk = |name: &str, held: &[u64]| {
+            let lines: serde_json::Map<String, Value> = held.iter().map(|r| (format!("k{r}"), json!({"roleId": r}))).collect();
+            let v = json!({"appId": 2, "clientId": c, "name": format!("zz {name} {run}"), "arrangement": lines});
+            super::super::profiles::profile_from_body(v.as_object().unwrap()).unwrap()
+        };
+        let low = s.profile_create(&sys, mk("low", &roles[..1])).await.unwrap().id.unwrap();
+        let same = s.profile_create(&sys, mk("same", &roles[..1])).await.unwrap().id.unwrap();
+        let high = s.profile_create(&sys, mk("high", &roles)).await.unwrap().id.unwrap();
+
+        let (boss, mate, below) = (fx.user(c, "pm").await, fx.user(c, "pt").await, fx.user(m, "pb").await);
+        s.user_set_manager(&sys, mate.id, Some(boss.id)).await.unwrap();
+        assert!(s.user_assign_profile(&sys, boss.id, low).await.unwrap());
+        let mut manager = fx.as_user(&boss, "ZZRUL", MEMBER);
+        manager.url_app_code = None;
+        let mut owner = manager.clone();
+        owner.user.string_authorities.as_mut().unwrap().push(OWNER_ROLE.into());
+
+        // Above the manager: refused for themselves and for their team, nothing written.
+        for user in [boss.id, mate.id] {
+            let e = s.user_assign_profile(&manager, user, high).await.unwrap_err();
+            assert_eq!((e.status(), e.code().as_str()), (StatusCode::FORBIDDEN, PROFILE_ABOVE_GIVER));
+        }
+        assert_eq!(s.db.assigned_profile_ids(boss.id, Some(2)).await.unwrap(), vec![low]);
+        assert!(s.db.assigned_profile_ids(mate.id, Some(2)).await.unwrap().is_empty());
+        // The same rights under another name: given and taken.
+        assert!(s.user_assign_profile(&manager, mate.id, same).await.unwrap());
+        assert!(s.user_remove_profile(&manager, mate.id, same).await.unwrap());
+        // The Owner gives the higher one, and the manager cannot take it away.
+        assert!(s.user_assign_profile(&owner, mate.id, high).await.unwrap());
+        assert_eq!(s.user_remove_profile(&manager, mate.id, high).await.unwrap_err().code(), PROFILE_ABOVE_REMOVER);
+        assert!(s.user_remove_profile(&owner, mate.id, high).await.unwrap());
+        // A user of a client below is not limited by this rule.
+        if s.caller_manages_client(&manager, m).await.unwrap() && s.has_access_to_profiles(m, &[high]).await.unwrap() {
+            assert!(s.user_assign_profile(&manager, below.id, high).await.unwrap());
+        }
+        s.refuse_profile_above_caller(&manager, m, high, PROFILE_ABOVE_GIVER).await.unwrap();
+
+        // Invitations, to a new person and to an existing one.
+        let invite = |email: String, p: u64| crate::data::users_admin::Invite { email_id: Some(email), profile_id: Some(p), ..Default::default() };
+        let mail = format!("zzrl{run}pn@example.invalid");
+        for to in [mail.clone(), mate.email_id.clone().unwrap()] {
+            assert_eq!(s.invite_create(&manager, invite(to, high)).await.unwrap_err().code(), PROFILE_ABOVE_GIVER);
+        }
+        assert!(s.db.invite_with_identity(Some(c), Some(&mail), None).await.unwrap().is_none(), "no invite written");
+        assert!(s.db.assigned_profile_ids(mate.id, Some(2)).await.unwrap().is_empty());
+        let ok = s.invite_create(&manager, invite(mail, same)).await.unwrap();
+        assert!(s.invite_revoke(&sys, ok["userRequest"]["inviteCode"].as_str().unwrap()).await.unwrap());
+
+        // An access request: stays pending when refused, then accepted with a profile they may give.
+        let asker = fx.as_user(&mate, "ZZRUL", MEMBER);
+        let made = s.request_create(&asker, Some("appbuilder")).await.unwrap();
+        let rid = made["requestId"].as_str().map(str::to_string).unwrap_or_else(|| made["requestId"].to_string());
+        assert_eq!(s.request_accept(&manager, Some(&rid), Some(high)).await.unwrap_err().code(), PROFILE_ABOVE_GIVER);
+        assert!(s.request_accept(&manager, Some(&rid), Some(same)).await.unwrap());
+        fx.finish().await;
+    }
+
     /// QA-0599 (2026-10-26): a client that overrides a profile reads the user's assignment
     /// under the OVERRIDE's id, while the row holds the root; removing by that id removes it.
     #[tokio::test]
@@ -1653,7 +1781,8 @@ mod live {
         let root = s.profile_create(&sys, body(json!({"appId": 2, "clientId": c, "name": format!("zz rp {}", fx.run), "arrangement": {"k": {"roleId": 70}}}))).await.unwrap().id.unwrap();
         let over = s.profile_create(&sys, body(json!({"rootProfileId": root, "appId": 2, "clientId": m, "name": "", "title": "Below"}))).await.unwrap().id.unwrap();
         let u = fx.user(m, "po").await;
-        let owner = fx.as_user(&u, "ZZRUM", MEMBER);
+        let mut owner = fx.as_user(&u, "ZZRUM", MEMBER);
+        owner.user.string_authorities.as_mut().unwrap().push(OWNER_ROLE.into());
 
         assert!(s.user_assign_profile(&owner, u.id, over).await.unwrap());
         assert_eq!(s.db.assigned_profile_ids(u.id, Some(2)).await.unwrap(), vec![root], "the root is stored");
