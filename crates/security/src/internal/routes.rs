@@ -7,6 +7,7 @@
 //! | `users/internal/**`, `app/profiles/internal/**`, `internal/billing/**` | yes |
 //! | `internal/contactCodes/**` (Rust only) | yes |
 //! | `internal/cache/**`, `ssl/internal/certificates` | no |
+//! | `ssl/internal/hosts` (Rust only) | no sign-in, the reverse proxies' secret instead |
 
 use std::sync::Arc;
 
@@ -16,6 +17,7 @@ use axum::routing::{delete, get, post};
 use axum::Router;
 use chrono::{Duration, NaiveDate};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 
 use super::billing::{AiChargeRequest, ChargeRequest, RecordRequest};
 use super::clients::ClientFill;
@@ -89,6 +91,7 @@ pub fn router(state: State_) -> Router {
         .route("/api/security/internal/cache/{cacheName}", delete(cache_evict))
         // SSLCertificateController
         .route("/api/security/ssl/internal/certificates", get(certificates))
+        .route("/api/security/ssl/internal/hosts", get(proxy_hosts))
         // UserController
         .route("/api/security/users/internal", get(users_by_ids))
         .route("/api/security/users/internal/adminEmails", get(admin_emails))
@@ -576,6 +579,21 @@ route!(certificates, "/ssl/internal/certificates", true, |s, r, ca| {
     if let Ok(v) = HeaderValue::from_str(&format!("\"{updated}\"")) {
         resp.headers_mut().insert(header::ETAG, v);
     }
+    Ok(resp)
+});
+
+// The hosts with their certificates and keys, for `proxy-config`: all of them, or `?hosts=a,b`. Read
+// from the database each time, because it is asked right after a change.
+route!(proxy_hosts, "/ssl/internal/hosts", false, |s, r, ca| {
+    let sent = r.info.header(crate::admin::clients::reverse_proxies::KEY_HEADER).unwrap_or_default();
+    // Compared as digests, so the time taken says nothing about the secret.
+    if s.proxy_secret.is_empty() || Sha256::digest(sent.as_bytes()) != Sha256::digest(s.proxy_secret.as_bytes()) {
+        return Ok(empty(StatusCode::UNAUTHORIZED));
+    }
+    let only: Option<Vec<String>> = r.params.get("hosts").map(|h| h.split(',').map(|h| h.trim().to_lowercase()).filter(|h| !h.is_empty()).collect());
+    let list = s.db.proxy_hosts(only.as_deref()).await?;
+    let mut resp = json(&Value::Array(list.iter().map(|c| c.to_json()).collect()));
+    resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     Ok(resp)
 });
 
