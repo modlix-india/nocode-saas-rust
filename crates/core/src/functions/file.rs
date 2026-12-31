@@ -883,7 +883,7 @@ mod tests {
         let names: Vec<String> = all.iter().map(|x| x.get_signature().get_full_name()).collect();
         assert_eq!(
             names,
-            ["CoreServices.File.FileToBase64", "CoreServices.File.TemplateToPdf", "CoreServices.File.TemplateToDocx", "CoreServices.File.CreateSecuredKey", "CoreServices.File.SaveSecuredFile"]
+            ["CoreServices.File.FileToBase64", "CoreServices.File.TemplateToPdf", "CoreServices.File.TemplateToDocx", "CoreServices.File.CreateSecuredKey", "CoreServices.File.SaveSecuredFile", "CoreServices.File.MoveFolder"]
         );
         let fep = |a: Map<Value>| {
             FunctionExecutionParameters::new(Arc::new(KIRunFunctionRepository::new()), Arc::new(KIRunSchemaRepository::new())).set_arguments(a)

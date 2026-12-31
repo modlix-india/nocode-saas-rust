@@ -52,6 +52,15 @@ java = "unknown_error"
 when = "Copying a file (copyToClientPage) whose source is missing or is a folder (500, as Java answers)."
 audience = "signed-in"
 
+[FILES.MOVE_TOO_MANY_FILES]
+status = 400
+params = ["count", "limit"]
+text = "[This folder holds {count} files, and at most {limit} can be moved at once.|This folder holds more files than can be moved at once.]"
+action = "Move the folders inside it one by one."
+java = "unknown_error"
+when = "Moving a folder between the public and the secured files through the internal route."
+audience = "signed-in"
+
 # ---- Paths and names ----
 
 [FILES.NAME_BLANK]
