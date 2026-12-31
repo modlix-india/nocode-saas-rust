@@ -237,7 +237,8 @@ milliseconds) on the same exchange. The listener reads those properties too (a m
 A third channel, `push`, reaches the recipients' registered browsers (Web Push), Android phones
 (FCM HTTP v1) and iPhones (APNs, token auth over HTTP/2). Code: `src/push_send/`.
 
-- **When.** The NOTIFICATION connection has `push` (core answers `"push": {}` for `push: true`,
+- **When.** The NOTIFICATION connection does not say `push: false` (on by default since 2026-12-31;
+  core answers `"push": {}` when it is unset, empty or `true`,
   or the client's PUSH connection inlined for a name), and the definition has a `push` template
   or, without one, an `inapp` template. The `push` parts are `title`, `body`, `image`, `url`; the
   `inapp` fallback uses `title`, `description`, `image`, `url` (and `body` when there is no
