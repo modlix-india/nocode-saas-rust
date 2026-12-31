@@ -4161,6 +4161,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "proxy-config"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "chrono",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4884,6 +4902,7 @@ dependencies = [
  "instant-acme",
  "kirun",
  "lapin",
+ "parking_lot",
  "percent-encoding",
  "platform",
  "rand 0.8.8",
