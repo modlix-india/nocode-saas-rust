@@ -153,6 +153,20 @@ impl Store {
         Ok(())
     }
 
+    /// The object at `key` of another bucket written here at `dest`, inside the object store: no byte
+    /// passes through this service, and the content type and disposition go along.
+    pub async fn copy_from(&self, src: &Store, key: &str, dest: &str) -> Result<()> {
+        self.s3
+            .copy_object()
+            .bucket(&self.bucket)
+            .key(dest)
+            .copy_source(copy_source(&src.bucket, key))
+            .send()
+            .await
+            .with_context(|| format!("copy {}/{key} to {}/{dest}", src.bucket, self.bucket))?;
+        Ok(())
+    }
+
     /// `deleteObject`; a missing key is not an error (S3 semantics).
     pub async fn delete_object(&self, key: &str) -> Result<()> {
         self.s3
@@ -225,6 +239,13 @@ pub fn is_missing_object(e: &anyhow::Error) -> bool {
     })
 }
 
+/// `<bucket>/<key>` as the copy header wants it: every segment percent-encoded, `/` kept.
+fn copy_source(bucket: &str, key: &str) -> String {
+    use percent_encoding::{utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+    const KEEP: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~').remove(b'/');
+    format!("{bucket}/{}", utf8_percent_encode(key, KEEP))
+}
+
 pub fn collapse_slashes(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut prev = '\0';
@@ -252,6 +273,11 @@ mod tests {
             .context("get local-secured/FIN/shriram.jpg");
         assert!(is_missing_object(&missing));
         assert!(!is_missing_object(&anyhow::anyhow!("connection refused").context("get local-secured/x")));
+    }
+
+    #[test]
+    fn a_copy_names_its_source_encoded() {
+        assert_eq!(copy_source("local-static", "SYSTEM/a b/ü+1%.png"), "local-static/SYSTEM/a%20b/%C3%BC%2B1%25.png");
     }
 
     #[tokio::test]

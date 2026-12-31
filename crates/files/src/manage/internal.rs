@@ -77,6 +77,37 @@ pub async fn create_timed_key(cx: &Ctx) -> AppResult<Response> {
     Ok(jackson::text(format!("{}{key}", cx.st.config().secured_keys.key_uri)))
 }
 
+/// Rust only (core's `CoreServices.File.MoveFolder`): `POST
+/// /internal/folder/move?clientCode=&from=&fromPath=&to=&toPath=&remove=`, every file of a folder of
+/// a client copied from one file system (`static` or `secured`) to the other, and with `remove` taken
+/// away from the first. Unchecked, like the other internal routes: core decides who may. A route of
+/// two segments, so a files unit without it answers 404 instead of reading it as an upload.
+pub async fn move_folder(cx: &Ctx) -> AppResult<Response> {
+    let cc = required(&cx.params, "clientCode")?;
+    let kind = |name: &str| -> AppResult<Kind> {
+        match required(&cx.params, name)? {
+            "static" => Ok(Kind::Static),
+            "secured" => Ok(Kind::Secured),
+            v => Err(crate::errors::param_invalid(name, format!("Invalid value '{v}' for parameter '{name}'"))),
+        }
+    };
+    let (from, to) = (kind("from")?, kind("to")?);
+    let path = |name: &str, k: Kind| -> AppResult<String> {
+        let p = required(&cx.params, name)?.trim_matches('/').to_string();
+        if p.is_empty() || p.contains("//") || crate::paths::has_dot_segment(&p) {
+            return Err(forbidden_path(k, &p));
+        }
+        Ok(p)
+    };
+    let (from_path, to_path) = (path("fromPath", from)?, path("toPath", to)?);
+    if from == to {
+        return Err(crate::errors::param_invalid("to", "from and to must be different file systems"));
+    }
+    let remove = spring_bool(&cx.params, "remove", false)?;
+    let m = Fs::new(&cx.st, from).move_folder(cc, &from_path, to, &to_path, remove).await.app()?;
+    Ok(json(&serde_json::json!({"files": m.files, "copied": m.copied, "removed": m.removed})))
+}
+
 /// `POST /internal/{resourceType}`: the raw body stored at `<filePath>/<fileName>`.
 pub async fn upload(cx: &Ctx, kind: Kind, req: Request) -> AppResult<Response> {
     let cc = required(&cx.params, "clientCode")?.to_string();
