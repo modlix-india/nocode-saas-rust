@@ -7,6 +7,7 @@ use axum::routing::{get, post};
 use axum::Router;
 use serde_json::{Map, Value};
 
+use super::accounts::PROFILE_ABOVE_GIVER;
 use super::common::{object_body, pre_authorize, Fields};
 use crate::admin::{Admin, AdminState};
 use crate::condition::{from_params, Cond, Filter, Op};
@@ -569,6 +570,7 @@ impl Admin {
             if !self.inviter_reaches_profile(ca, p).await? {
                 return Err(refused());
             }
+            self.refuse_profile_above_caller(ca, client_id, p, PROFILE_ABOVE_GIVER).await?;
         }
         let existing = self.db.users_with_any_identity(client_id, i.user_name.as_deref(), i.email_id.as_deref(), i.phone_number.as_deref(), None).await?;
         let profile_app = self.profile_app_id(i.profile_id).await?;
@@ -1029,6 +1031,7 @@ impl Admin {
         if !self.has_access_to_profiles(r.client_id.unwrap_or_default(), &[pid]).await? {
             return Err(profile_refused());
         }
+        self.refuse_profile_above_caller(ca, r.client_id.unwrap_or_default(), pid, PROFILE_ABOVE_GIVER).await?;
         self.refuse_user_over_limit(profile.app_id, r.client_id.unwrap_or_default(), r.user_id, false).await?;
         if self.db.add_profile_to_user(r.user_id.unwrap_or_default(), pid).await?.is_none() {
             return Err(forbidden("forbidden_update", &["User Request"]));

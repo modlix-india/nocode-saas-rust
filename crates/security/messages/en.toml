@@ -372,6 +372,22 @@ java = "forbidden_create"
 when = "Creating a user, role, profile, app, invitation, client or policy for a client the caller does not manage."
 audience = "signed-in"
 
+[SEC.PROFILE_ABOVE_GIVER]
+status = 403
+text = "You can't give a profile that has more access than yours."
+action = "Choose a profile with the same or less access, or ask an admin of your organisation to give it."
+java = "profile_forbidden_for_selected_user"
+when = "Someone without the Owner role gives a person of their own client (or themselves) a profile holding a role or permission they do not hold: on the user, in an invitation, or by accepting an access request."
+audience = "signed-in"
+
+[SEC.PROFILE_ABOVE_REMOVER]
+status = 403
+text = "You can't remove a profile that has more access than yours."
+action = "Ask an admin of your organisation to remove it."
+java = "profile_forbidden_for_selected_user"
+when = "Someone without the Owner role takes from a person of their own client a profile holding a role or permission they do not hold."
+audience = "signed-in"
+
 [SEC.INVITE_PROFILE_NO_APP_ACCESS]
 status = 403
 text = "You can't invite someone into this organisation with that profile: it does not have access to the app yet."
