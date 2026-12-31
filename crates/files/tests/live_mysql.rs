@@ -641,6 +641,58 @@ async fn populate_rebuilds_the_rows_from_the_bucket() {
     .await;
 }
 
+/// A folder goes from the public files to the secured ones: first copied, then taken away, and the
+/// call that was cut short in between is finished by the next one.
+#[tokio::test]
+#[ignore = "needs the local MySQL (FILES_TEST_MYSQL=1, MODLIX__DATABASE__PASSWORD)"]
+async fn a_folder_moves_to_the_other_file_system() {
+    with_scratch(|pool| async move {
+        let h = service(pool.clone()).await;
+        let dao = Dao::new(pool.clone());
+        for (k, b) in [("CLIA/docs/files/7/a b.png", "one"), ("CLIA/docs/files/7/sub/c.pdf", "three"), ("CLIA/docs/files/7/sub/d.pdf", "four"), ("CLIA/docs/files/77/other.png", "x"), ("CLIA/docs/files/7x.png", "y"), ("CHILD/docs/files/7/a b.png", "z")] {
+            h.put_object(Kind::Static, k, b.as_bytes());
+            let (cc, path) = k.split_once('/').unwrap();
+            file_row(&dao, Kind::Static, cc, path, b.len() as u64, None).await;
+        }
+        let mv = |remove: bool| format!("/api/files/internal/folder/move?clientCode=CLIA&from=static&fromPath=docs/files/7&to=secured&toPath=/_withInClient/docs/7/&remove={remove}");
+        let there = |k: &str| h.object(Kind::Secured, k).map(|o| o.bytes);
+        let has = |kind: Kind, p: &'static str| {
+            let dao = dao.clone();
+            async move { dao.detail_of(kind, "CLIA", p).await.unwrap().map(|d| d.size) }
+        };
+
+        let r = h.call(Method::POST, &mv(false), None).await;
+        assert_eq!((r.status, r.json()), (StatusCode::OK, json!({"files": 3, "copied": 3, "removed": 0})));
+        assert_eq!(there("CLIA/_withInClient/docs/7/a b.png").as_deref(), Some(&b"one"[..]));
+        assert_eq!(there("CLIA/_withInClient/docs/7/sub/c.pdf").as_deref(), Some(&b"three"[..]));
+        assert_eq!((has(Kind::Secured, "_withInClient/docs/7/a b.png").await, has(Kind::Secured, "_withInClient/docs/7/sub/d.pdf").await), (Some(3), Some(4)));
+        assert_eq!(has(Kind::Static, "docs/files/7/a b.png").await, Some(3), "still at the old address too");
+        // Two files of one new folder made it once.
+        assert_eq!(scalar_i64(&pool, "SELECT COUNT(*) FROM files_file_system WHERE CODE = 'CLIA' AND TYPE = 'SECURED' AND FILE_TYPE = 'DIRECTORY' AND NAME = 'sub'").await, 1);
+
+        // One came in after the copy: the second call takes it along.
+        h.put_object(Kind::Static, "CLIA/docs/files/7/late.png", b"late!");
+        file_row(&dao, Kind::Static, "CLIA", "docs/files/7/late.png", 5, None).await;
+        let r = h.call(Method::POST, &mv(true), None).await;
+        assert_eq!(r.json(), json!({"files": 4, "copied": 1, "removed": 4}));
+        assert_eq!(there("CLIA/_withInClient/docs/7/late.png").as_deref(), Some(&b"late!"[..]));
+        for p in ["docs/files/7/a b.png", "docs/files/7/sub/c.pdf", "docs/files/7/sub/d.pdf", "docs/files/7/late.png"] {
+            assert_eq!(dao.detail_of(Kind::Static, "CLIA", p).await.unwrap().map(|d| d.size), None, "{p}");
+            assert!(h.object(Kind::Static, &format!("CLIA/{p}")).is_none(), "{p}");
+        }
+        // Its neighbours with a similar name and another client's folder stay.
+        assert!(h.object(Kind::Static, "CLIA/docs/files/77/other.png").is_some() && h.object(Kind::Static, "CLIA/docs/files/7x.png").is_some() && h.object(Kind::Static, "CHILD/docs/files/7/a b.png").is_some());
+
+        // Nothing left: nothing to do. And back again.
+        assert_eq!(h.call(Method::POST, &mv(true), None).await.json(), json!({"files": 0, "copied": 0, "removed": 0}));
+        let back = "/api/files/internal/folder/move?clientCode=CLIA&from=secured&fromPath=_withInClient/docs/7&to=static&toPath=docs/files/7&remove=true";
+        assert_eq!(h.call(Method::POST, back, None).await.json(), json!({"files": 4, "copied": 4, "removed": 4}));
+        assert_eq!(h.object(Kind::Static, "CLIA/docs/files/7/a b.png").map(|o| o.bytes).as_deref(), Some(&b"one"[..]));
+        assert_eq!(has(Kind::Secured, "_withInClient/docs/7/a b.png").await, None);
+    })
+    .await;
+}
+
 /// `ImageUploadNamingAndAccessTest`: which id names the picture, who may write someone else's,
 /// and that replacing a picture drops this instance's disk copy of the old one.
 #[tokio::test]

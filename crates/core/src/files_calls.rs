@@ -104,6 +104,29 @@ impl FilesCalls {
     }
 }
 
+/// A folder of a client's files: the file system (`static` or `secured`) and the path in it.
+#[derive(Debug, Clone, Copy)]
+pub struct Folder<'a> {
+    pub file_type: &'a str,
+    pub path: &'a str,
+}
+
+impl FilesCalls {
+    /// Rust only (`CoreServices.File.MoveFolder`): `POST /internal/folder/move`, the counts of what
+    /// was found, copied and removed.
+    pub async fn move_folder(&self, client_code: &str, from: Folder<'_>, to: Folder<'_>, remove: bool) -> Result<Option<Map<String, Value>>, CoreError> {
+        let rb = self.http.post(self.url("folder", "/move").await?).query(&[
+            ("clientCode", client_code),
+            ("from", from.file_type),
+            ("fromPath", from.path),
+            ("to", to.file_type),
+            ("toPath", to.path),
+            ("remove", if remove { "true" } else { "false" }),
+        ]);
+        as_map(text(rb).await?)
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use std::sync::Arc;
