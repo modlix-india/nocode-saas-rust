@@ -603,3 +603,144 @@ async fn cross_client_attacks_from_a_system_host() {
     assert!(apps::read_visible(&s, &own, app_id).await.is_ok(), "an access row makes the app visible");
     remove_app(&s, &sys, app_id).await;
 }
+
+/// A changed URL has a row for each reverse proxy; the one that fails is tried again alone, also
+/// after a restart, and a change made meanwhile is not lost. A deleted URL is delivered without its rows.
+#[tokio::test]
+async fn reverse_proxies_are_told_about_changed_hosts() {
+    use std::collections::BTreeMap;
+    use std::sync::Mutex;
+
+    use super::reverse_proxies::ReverseProxies;
+    use super::hosting::Hosting;
+    use super::urls;
+    use crate::admin::{Admin, AdminState};
+
+    let Some(base) = state().await else { return };
+    let run = scratch_code("rp");
+    let host = format!("{run}.example.test");
+
+    // Two load proxies: what each was sent, and what the second answers next.
+    let posts = Arc::new(Mutex::new(Vec::<(String, serde_json::Value)>::new()));
+    let answer = Arc::new(Mutex::new("failed"));
+    let names = [format!("{run}-1"), format!("{run}-2")];
+    let mut addresses = BTreeMap::new();
+    for (i, name) in names.iter().cloned().enumerate() {
+        let (seen, next, pool) = (posts.clone(), answer.clone(), base.db.pool.clone());
+        let proxy = name.clone();
+        let app = axum::Router::new().route(
+            "/hosts",
+            axum::routing::post(move |h: axum::http::HeaderMap, axum::Json(b): axum::Json<serde_json::Value>| {
+                assert_eq!(h["X-Proxy-Key"], "the-secret");
+                seen.lock().unwrap().push((proxy.clone(), b.clone()));
+                let status = if i == 0 { "unchanged" } else { *next.lock().unwrap() };
+                let results: BTreeMap<String, serde_json::Value> =
+                    b["hosts"].as_array().unwrap().iter().map(|h| (h.as_str().unwrap().to_string(), json!({"status": status, "reason": "nginx: [emerg] x"}))).collect();
+                let (pool, proxy) = (pool.clone(), proxy.clone());
+                async move {
+                    if status == "written" {
+                        // Another process changes the URL while this answer is on its way.
+                        let again = "UPDATE security_client_url_proxy SET VERSION = VERSION + 1, STATUS = 'PENDING', ATTEMPTS = 0, NEXT_TRY_AT = CURRENT_TIMESTAMP WHERE PROXY = ?";
+                        sqlx::query(again).bind(proxy).execute(&pool).await.unwrap();
+                    }
+                    axum::Json(json!({"results": results}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        addresses.insert(name, format!("http://{}/", listener.local_addr().unwrap()));
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    }
+    let cfg = crate::config::ReverseProxiesConfig { secret: "the-secret".into(), urls: addresses };
+    // A process of its own over the same database.
+    let started = || -> AdminState {
+        let hosting = Arc::new(Hosting { proxies: ReverseProxies::from_config(&cfg), ..Default::default() });
+        Arc::new(Admin { internal: base.internal.clone(), events: base.events.clone(), files: base.files.clone(), hosting })
+    };
+    let s = started();
+    let db = &s.db.pool;
+    let sent = || {
+        let mut all = std::mem::take(&mut *posts.lock().unwrap());
+        all.sort_by(|a, b| a.0.cmp(&b.0));
+        all
+    };
+    let rows = |id: u64| async move {
+        sqlx::query_as::<_, (String, u64, u32, Option<String>, bool)>(
+            "SELECT STATUS, VERSION, ATTEMPTS, MESSAGE, NEXT_TRY_AT > CURRENT_TIMESTAMP FROM security_client_url_proxy WHERE URL_ID = ? ORDER BY PROXY",
+        )
+        .bind(id)
+        .fetch_all(db)
+        .await
+        .unwrap()
+    };
+    let due_now = |id: u64| async move {
+        sqlx::query("UPDATE security_client_url_proxy SET NEXT_TRY_AT = CURRENT_TIMESTAMP - INTERVAL 1 SECOND WHERE URL_ID = ?").bind(id).execute(db).await.unwrap();
+    };
+
+    // Added: the first takes it, the second does not and is tried again later.
+    let sys = system(&s).await;
+    let pattern = format!("https://{}/", host.to_uppercase());
+    let made = urls::create(&s, &sys, row(json!({"clientId": 1, "appCode": "appbuilder", "urlPattern": pattern, "urlType": "LIVE"}))).await.unwrap().unwrap();
+    let id = id_of(&made);
+    assert_eq!(s.hosting.proxies.deliver(db).await.unwrap(), 2);
+    let one = json!({"hosts": [host]});
+    assert_eq!(sent(), [(names[0].clone(), one.clone()), (names[1].clone(), one.clone())], "the name alone");
+    let r = rows(id).await;
+    assert_eq!((r[0].0.as_str(), r[0].2), ("DONE", 1));
+    assert_eq!((r[1].0.as_str(), r[1].2, r[1].3.as_deref(), r[1].4), ("PENDING", 1, Some("nginx: [emerg] x"), true));
+    assert_eq!((s.hosting.proxies.deliver(db).await.unwrap(), sent().len()), (0, 0), "not before its time");
+
+    // After a restart only the second is tried again. Changed while it is delivered: due once more.
+    let s = started();
+    *answer.lock().unwrap() = "written";
+    due_now(id).await;
+    assert_eq!(s.hosting.proxies.deliver(db).await.unwrap(), 1);
+    assert_eq!(sent(), [(names[1].clone(), one.clone())]);
+    let r = rows(id).await;
+    assert_eq!((r[1].0.as_str(), r[1].1, r[1].4), ("PENDING", 2, false));
+    *answer.lock().unwrap() = "unchanged";
+    assert_eq!(s.hosting.proxies.deliver(db).await.unwrap(), 1);
+    let r = rows(id).await;
+    assert_eq!((r[1].0.as_str(), r[1].3.clone()), ("DONE", None));
+    sent();
+
+    // The host list: this host only, whatever scheme and case it was typed in.
+    let listed = s.db.proxy_hosts(Some(&[host.clone()])).await.unwrap();
+    assert_eq!((listed.len(), listed[0].url.as_deref(), listed[0].app_code.as_deref()), (1, Some(host.as_str()), Some("appbuilder")));
+    assert!(s.db.proxy_hosts(Some(&["example.test".into()])).await.unwrap().is_empty(), "a part of a name is not the name");
+    // A URL whose only certificate is no longer current is still a host.
+    sqlx::query("INSERT INTO security_ssl_certificate (URL_ID, CRT, CRT_CHAIN, CRT_KEY, CSR, DOMAINS, ORGANIZATION, EXPIRY_DATE, ISSUER, CURRENT) VALUES (?, 'c', '', 'k', '', 'x', 'x', CURRENT_TIMESTAMP, 'x', 0)")
+        .bind(id)
+        .execute(db)
+        .await
+        .unwrap();
+    assert!(s.db.proxy_hosts(None).await.unwrap().iter().any(|c| c.url.as_deref() == Some(host.as_str()) && c.certificate.is_none()));
+    assert!(!s.db.certificates().await.unwrap().iter().any(|c| c.url.as_deref() == Some(host.as_str())), "the old list leaves it out");
+
+    // Its certificate deleted: both are told.
+    let cert: u64 = sqlx::query_scalar("SELECT ID FROM security_ssl_certificate WHERE URL_ID = ?").bind(id).fetch_one(db).await.unwrap();
+    assert!(super::ssl::delete_certificate(&s, &sys, cert).await.unwrap());
+    assert!(rows(id).await.iter().all(|r| r.0 == "PENDING" && r.2 == 0));
+    assert_eq!((s.hosting.proxies.deliver(db).await.unwrap(), sent().len()), (2, 2));
+
+    // Deleted: the rows go with the URL, and both are told all the same.
+    urls::delete(&s, &sys, id).await.unwrap();
+    assert!(rows(id).await.is_empty());
+    assert_eq!(s.hosting.proxies.deliver(db).await.unwrap(), 2);
+    assert_eq!(sent(), [(names[0].clone(), one.clone()), (names[1].clone(), one.clone())]);
+    assert_eq!(s.hosting.proxies.deliver(db).await.unwrap(), 0, "once");
+
+    // So are the URLs that go with an app. One that fails is kept for later.
+    let app = scratch_app(&s, &sys, json!({"appName": "ZZ Proxy", "appCode": scratch_code("zzrustrp")})).await;
+    let code = entity::str_of(&app, "appCode").unwrap().to_string();
+    let other = format!("{run}.app.example.test");
+    urls::create(&s, &sys, row(json!({"clientId": 1, "appCode": code, "urlPattern": other, "urlType": "LIVE"}))).await.unwrap().unwrap();
+    s.hosting.proxies.deliver(db).await.unwrap();
+    sent();
+    *answer.lock().unwrap() = "failed";
+    assert!(apps::delete_everything(&s, &sys, id_of(&app), true).await.unwrap());
+    s.hosting.proxies.deliver(db).await.unwrap();
+    let told = sent();
+    assert!(told.len() == 2 && told.iter().all(|(_, b)| b["hosts"].as_array().unwrap().contains(&json!(other))));
+    assert_eq!((s.hosting.proxies.deliver(db).await.unwrap(), sent().len()), (0, 0), "waiting for its next try");
+}
