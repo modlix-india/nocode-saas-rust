@@ -144,8 +144,8 @@ pub fn draft_token_json(token: &str, suffix: &str, expires_at: NaiveDateTime) ->
         .build()
 }
 
-/// `syncToCloudflare(entity, add)`: LIVE rows only, and only when configured.
-async fn sync_to_cloudflare(cf: &CustomHostnames, row: &Row, add: bool) {
+/// A LIVE URL that is gone is taken out of Cloudflare; it was put there by `domains.rs`.
+async fn leave_cloudflare(cf: &CustomHostnames, row: &Row) {
     if entity::str_of(row, "urlType") != Some("LIVE") || !cf.is_configured() {
         return;
     }
@@ -153,11 +153,43 @@ async fn sync_to_cloudflare(cf: &CustomHostnames, row: &Row, add: bool) {
     if host.trim().is_empty() {
         return;
     }
-    if add {
-        cf.add_hostname(&host).await;
-    } else {
-        cf.remove_hostname(&host).await;
+    cf.remove_hostname(&host).await;
+}
+
+/// The reverse proxies are told once the caches no longer hold the old answer.
+async fn tell_proxies(s: &AdminState, row: &Row) {
+    if let Some(id) = entity::u64_of(row, "id") {
+        s.hosting.proxies.changed(&s.db.pool, id).await;
     }
+}
+
+/// The type and pattern of the URLs with these ids, read before they are deleted with their app or client.
+pub async fn patterns_of(conn: &mut sqlx::MySqlConnection, ids: &[u64]) -> AuthResult<Vec<Row>> {
+    let mut out = Vec::new();
+    for chunk in ids.chunks(500) {
+        let mut qb = sqlx::QueryBuilder::<sqlx::MySql>::new("SELECT URL_TYPE, URL_PATTERN FROM security_client_url WHERE ID IN (");
+        let mut list = qb.separated(", ");
+        for id in chunk {
+            list.push_bind(*id);
+        }
+        qb.push(")");
+        for (kind, pattern) in qb.build_query_as::<(Option<String>, Option<String>)>().fetch_all(&mut *conn).await? {
+            out.push(Row::from_iter([("urlType".to_string(), Value::from(kind)), ("urlPattern".to_string(), Value::from(pattern))]));
+        }
+    }
+    Ok(out)
+}
+
+/// What [`delete`] does outside the table, for URLs that went with their app or client.
+pub async fn gone(s: &AdminState, rows: &[Row]) {
+    if rows.is_empty() {
+        return;
+    }
+    for r in rows {
+        leave_cloudflare(&s.hosting.cloudflare, r).await;
+    }
+    evict_url_caches(s).await;
+    s.hosting.proxies.deleted(rows.iter().filter_map(|r| entity::str_of(r, "urlPattern")));
 }
 
 /// The evictions every write to the table makes.
@@ -193,6 +225,19 @@ async fn may_access(s: &AdminState, ca: &ContextAuth, client_id: Option<u64>) ->
         return Ok(true);
     }
     s.caller_manages_client(ca, client_id.unwrap_or(0)).await
+}
+
+/// The URL with this host, however it was typed.
+pub async fn with_host(s: &AdminState, host: &str) -> AuthResult<Option<Row>> {
+    if host.is_empty() {
+        return Ok(None);
+    }
+    let sql = format!("SELECT {} FROM security_client_url WHERE URL_PATTERN IN (?, ?, ?, ?, ?, ?) LIMIT 1", CLIENT_URL.select_list());
+    let mut q = sqlx::query(&sql);
+    for scheme in ["", "https://", "http://"] {
+        q = q.bind(format!("{scheme}{host}")).bind(format!("{scheme}{host}/"));
+    }
+    q.fetch_optional(&s.db.pool).await?.as_ref().map(|r| CLIENT_URL.read_row(r)).transpose()
 }
 
 /// X18: a URL may serve an app only for a client that can read it (the owner or an access row),
@@ -233,11 +278,23 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthRe
     if !client_may_use_app(s, target, entity::str_of(&entity, "appCode")).await? {
         return Err(err(StatusCode::FORBIDDEN, super::common::FORBIDDEN_CREATE, &["Client URL"]));
     }
+    // `www.abc.com` came with `abc.com`: adding it as well is not a mistake.
+    if s.hosting.domains.cfg.automatic {
+        if let Some(have) = with_host(s, &super::reverse_proxies::host_name(entity::str_of(&entity, "urlPattern").unwrap_or(""))).await? {
+            if ["clientId", "appCode", "urlType"].iter().all(|k| have.get(*k) == entity.get(*k)) {
+                return Ok(Some(have));
+            }
+        }
+    }
     entity.insert("createdBy".into(), Value::from(ca.user.id()));
     let id = entity::insert(&s.db, &CLIENT_URL, &entity).await?;
     let created = entity::read_by_id(&s.db, &CLIENT_URL, id).await?;
-    sync_to_cloudflare(&s.hosting.cloudflare, &created, true).await;
+    let twin = super::domains::add_twin(s, ca, &created).await;
     evict_url_caches(s).await;
+    for row in std::iter::once(&created).chain(&twin) {
+        tell_proxies(s, row).await;
+        super::domains::added(s, row).await;
+    }
     Ok(Some(created))
 }
 
@@ -252,6 +309,7 @@ pub async fn create_for_registration(s: &AdminState, ca: &ContextAuth, mut entit
     let id = entity::insert(&s.db, &CLIENT_URL, &entity).await?;
     let created = entity::read_by_id(&s.db, &CLIENT_URL, id).await?;
     evict_url_caches(s).await;
+    tell_proxies(s, &created).await;
     Ok(created)
 }
 
@@ -259,8 +317,9 @@ pub async fn create_for_registration(s: &AdminState, ca: &ContextAuth, mut entit
 pub async fn delete(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<u64> {
     let r = read(s, ca, id).await?;
     let n = entity::delete(&s.db, &CLIENT_URL, id).await?;
-    sync_to_cloudflare(&s.hosting.cloudflare, &r, false).await;
+    leave_cloudflare(&s.hosting.cloudflare, &r).await;
     evict_url_caches(s).await;
+    s.hosting.proxies.deleted(entity::str_of(&r, "urlPattern"));
     Ok(n)
 }
 
@@ -640,7 +699,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_urls_sync_to_a_configured_cloudflare() {
+    async fn a_live_url_that_is_gone_leaves_cloudflare() {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let recorded = calls.clone();
         let app = axum::Router::new().fallback(move |req: axum::extract::Request| {
@@ -655,12 +714,11 @@ mod tests {
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let cf = CustomHostnames::new("t", "zone", super::super::cloudflare::OWN_DOMAINS, &base);
         let live = |p: &str| json!({"urlType": "LIVE", "urlPattern": p}).as_object().cloned().unwrap();
-        sync_to_cloudflare(&cf, &live("https://shop.example.test/"), true).await;
-        sync_to_cloudflare(&cf, &live("https://shop.example.test"), false).await;
-        sync_to_cloudflare(&cf, &live(""), true).await;
-        sync_to_cloudflare(&cf, &json!({"urlType": "DRAFT", "urlPattern": "x.test"}).as_object().cloned().unwrap(), true).await;
-        sync_to_cloudflare(&CustomHostnames::unconfigured(), &live("x.test"), true).await;
+        leave_cloudflare(&cf, &live("https://shop.example.test")).await;
+        leave_cloudflare(&cf, &live("")).await;
+        leave_cloudflare(&cf, &json!({"urlType": "DRAFT", "urlPattern": "x.test"}).as_object().cloned().unwrap()).await;
+        leave_cloudflare(&CustomHostnames::unconfigured(), &live("x.test")).await;
         let seen = calls.lock().unwrap().clone();
-        assert!(seen.iter().any(|c| c.starts_with("POST")) && seen.iter().any(|c| c.starts_with("DELETE")), "{seen:?}");
+        assert_eq!(seen, ["GET /zone/custom_hostnames?hostname=shop.example.test", "DELETE /zone/custom_hostnames/h1"]);
     }
 }
