@@ -1,6 +1,6 @@
 //! Which files each host should have, and the whole-list comparison.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{bail, Result};
 use serde::Serialize;
@@ -79,10 +79,36 @@ impl Sync {
             return Ok(out);
         }
         let _turn = self.turn.lock().await;
-        let mut now = by_host(self.feed.read(Some(&ask)).await?);
+        // abc.com's file depends on whether www.abc.com is there, so the two are read together,
+        // and abc.com is written again when its www comes or goes.
+        let mut read: BTreeSet<String> = ask.iter().cloned().collect();
+        let mut also = BTreeSet::new();
+        if self.cfg.redirect_address.is_some() {
+            for name in &ask {
+                match name.strip_prefix("www.") {
+                    Some(bare) if !read.contains(bare) => {
+                        also.insert(bare.to_string());
+                    }
+                    Some(_) => {}
+                    None => {
+                        read.insert(format!("www.{name}"));
+                    }
+                }
+            }
+            read.extend(also.iter().cloned());
+        }
+        let read: Vec<String> = read.into_iter().collect();
+        let mut now = by_host(self.feed.read(Some(&read)).await?);
+        let to_www = self.to_www(&now);
         let mut changes = Vec::new();
+        for name in &also {
+            // Only a host that is there: removing one is for a change of its own.
+            if let Some(host) = now.remove(name) {
+                changes.extend(self.plan(name, Some(host), to_www.contains(name)).ok());
+            }
+        }
         for name in ask {
-            match self.plan(&name, now.remove(&name)) {
+            match self.plan(&name, now.remove(&name), to_www.contains(&name)) {
                 Ok(c) => changes.push(c),
                 Err(r) => {
                     out.insert(name, r);
@@ -90,13 +116,34 @@ impl Sync {
             }
         }
         for (name, r) in self.nginx.apply(changes).await {
+            // Nobody asked about these: the next comparison tries again.
+            if also.contains(&name) {
+                if let Err(reason) = r {
+                    tracing::error!(host = name, reason, "its redirect to www is not up to date");
+                }
+                continue;
+            }
             out.insert(name, result(r));
         }
         Ok(out)
     }
 
+    /// The hosts sent on to their www on the redirect address: those whose www is served too, for
+    /// the same client. Another client's www must not change where this one's visitors go.
+    fn to_www(&self, now: &BTreeMap<String, Result<Host, String>>) -> BTreeSet<String> {
+        if self.cfg.redirect_address.is_none() {
+            return BTreeSet::new();
+        }
+        now.values()
+            .filter_map(|h| h.as_ref().ok())
+            .filter(|h| !h.name.starts_with("www.") && !self.cfg.default_hosts.contains(&h.name))
+            .filter(|h| matches!(now.get(&format!("www.{}", h.name)), Some(Ok(www)) if www.client == h.client))
+            .map(|h| h.name.clone())
+            .collect()
+    }
+
     /// The files for a host as security has it; `None`: it is gone.
-    fn plan(&self, name: &str, now: Option<Result<Host, String>>) -> Result<Change, HostResult> {
+    fn plan(&self, name: &str, now: Option<Result<Host, String>>, to_www: bool) -> Result<Change, HostResult> {
         let default = self.cfg.default_hosts.iter().any(|d| d == name);
         let [crt, key, conf] = vhost::file_names(name);
         if let Some(d) = vhost::covered_by(&self.cfg, name) {
@@ -115,7 +162,7 @@ impl Sync {
         if default && host.certificate.is_none() {
             return Err(HostResult::Failed { reason: "a default host is never left without its certificate".into() });
         }
-        let text = vhost::render(&self.cfg, &host);
+        let text = vhost::render(&self.cfg, &host, to_www);
         let (chain, private) = host.certificate.map(|c| (c.chain, c.key)).unzip();
         Ok(Change { name: name.into(), files: vec![(crt, chain), (key, private), (conf, Some(text))] })
     }
@@ -139,8 +186,9 @@ impl Sync {
         let now = self.listed().await?;
         report.hosts = now.len();
         let mut gone = self.gone(&now)?;
+        let to_www = self.to_www(&now);
         for (name, host) in now {
-            match self.plan(&name, Some(host)) {
+            match self.plan(&name, Some(host), to_www.contains(&name)) {
                 Ok(c) => changes.push(c),
                 Err(HostResult::Failed { reason }) => {
                     report.failed.insert(name, reason);
@@ -151,7 +199,7 @@ impl Sync {
         if !force && gone.len() > REMOVE_AT_ONCE.max(report.hosts / 10) {
             report.held = std::mem::take(&mut gone);
         }
-        changes.extend(gone.iter().filter_map(|name| self.plan(name, None).ok()));
+        changes.extend(gone.iter().filter_map(|name| self.plan(name, None, false).ok()));
 
         for (name, r) in self.nginx.apply(changes).await {
             match r {
@@ -193,8 +241,9 @@ impl Sync {
     pub async fn differences(&self) -> Result<Vec<String>> {
         let now = self.listed().await?;
         let mut out: Vec<String> = self.gone(&now)?.into_iter().map(|h| format!("{h}: no longer listed")).collect();
+        let to_www = self.to_www(&now);
         for (name, host) in now {
-            match self.plan(&name, Some(host)) {
+            match self.plan(&name, Some(host), to_www.contains(&name)) {
                 Err(HostResult::Failed { reason }) => out.push(format!("{name}: {reason}")),
                 Err(_) => {}
                 Ok(c) => {
