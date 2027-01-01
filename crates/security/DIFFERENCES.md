@@ -242,7 +242,7 @@ Kept so both implementations answer alike while both run; each is a candidate fi
 | `POST applications/reg/{appCode}/{urlPart}` with a value that does not convert | `ObjectMapper.convertValue`'s `IllegalArgumentException`: 500 with Jackson's text | 500 "Cannot deserialize value" | Jackson's message is not reproduced. |
 | `createAndApply` / `makeTransport` | `TransportService` returns `Mono.empty()` | the same empty 200 | (Listed because the Java service is a stub.) |
 | `clienturls/draft/token` expiry | `security.draftToken.expiryMinutes` (30 by default) | 30 minutes | The setting is not in this unit's configuration. |
-| Cloudflare custom hostnames | configured by `security.cloudflare.apiToken` / `zoneId` / `ownDomains` (absent locally, on dev and on stage) | the same, as `[cloudflare] api_token` / `zone_id` / `own_domains` (the token a secret: `MODLIX__CLOUDFLARE__API_TOKEN`); a LIVE client URL is registered on create and removed on delete. Since 31 Dec 2026 not as Java did: validation is `http` (Java: `txt`), so the domain's CNAME is all the DNS it needs; `custom_origin` names the environment's own host in the shared zone, and a registration with another origin is never removed; `cxzump.ai` is one of our own domains; deleting or purging an app, and purging a client, removes its hosts too | (Listed for the settings' names.) Java's `resyncHost` on update has no caller: `ClientUrlController` has no PUT or PATCH. |
+| Cloudflare custom hostnames | configured by `security.cloudflare.apiToken` / `zoneId` / `ownDomains` (absent locally, on dev and on stage) | the same, as `[cloudflare] api_token` / `zone_id` / `own_domains` (the token a secret: `MODLIX__CLOUDFLARE__API_TOKEN`); a LIVE `www` client URL is registered and followed by `[domains]` (see "Clients' own domains") and removed on delete. Since 31 Dec 2026 not as Java did: validation is `http` (Java: `txt`), so the domain's CNAME is all the DNS it needs; `custom_origin` names the environment's own host in the shared zone, and a registration with another origin is never removed; `cxzump.ai` is one of our own domains; deleting or purging an app, and purging a client, removes its hosts too | (Listed for the settings' names.) Java's `resyncHost` on update has no caller: `ClientUrlController` has no PUT or PATCH. |
 | Changed hosts pushed to the reverse proxies | none: `nginxconf.js` on each reverse proxy read `ssl/internal/certificates` every five minutes | with `[reverse_proxies]` set, a created or deleted client URL, and an issued, renewed, uploaded or deleted certificate, is recorded for each reverse proxy in `security_client_url_proxy` and its host name posted to every `proxy-config`, which reads the host from `GET ssl/internal/hosts` (shared secret `X-Proxy-Key`, no sign-in) | A change is served in seconds, and only its own files are touched. `ssl/internal/hosts` also lists a URL whose certificates are all no longer current, which `ssl/internal/certificates` leaves out. |
 | `DELETE ssl/{id}` | evicts only `certificatesLastUpdatedCache`, so the list kept the deleted certificate | evicts `certificateCache` too | The deleted certificate was still handed to the reverse proxy. |
 | A certificate request without `organizationName` (and a renewal of such a request) | `CSRBuilder.setOrganization(null)`: a NullPointerException, 500 | a CSR without O | acme4j's `requireNonNull` is not a rule anyone wrote; Let's Encrypt ignores the subject's O. |
@@ -747,3 +747,21 @@ client's overrides, which is what a user holds; the profile's own `PROFILE_` nam
 - Invitations sent before this change are not judged again when they are accepted.
 Tests: `admin::users::accounts::live::a_manager_never_gives_a_profile_above_their_own`,
 `admin::users::accounts::tests::rights_are_compared_without_the_profile_name`.
+
+## Clients' own domains (2027-01-01)
+
+Java only recorded a client URL; a person then asked for its certificate step by step. With `[domains] automatic`
+(off by default) security-admin looks after every LIVE client URL on a domain that is not ours (`clients/domains.rs`):
+
+- `POST clienturls` with `abc.com` also adds `www.abc.com` for the same client and app, and the other way round, unless
+  some URL has that host. Only the URL asked for is answered. Adding a URL that is already there for the same client and
+  app answers it instead of failing. Deleting one leaves the other.
+- A `www` host is registered with Cloudflare; a bare domain never is. Every other host that reaches us without a
+  certificate gets one from Let's Encrypt. The routes for asking by hand work as before.
+- New: `GET clienturls/domains?urlIds=` and `POST clienturls/{id}/domain/check`, both `Client_UPDATE` and only for URLs the
+  caller may read. Nobody is asked again for a certificate within 15 minutes of the last try.
+- `ssl/token/{token}` also answers the texts in `security_client_url_token`, and ui-shell serves it at
+  `/.well-known/pki-validation/` and `/.well-known/cf-custom-hostname-challenge/` too.
+
+Off: none of this happens, and a new client URL is not registered with Cloudflare.
+Tests: `admin::clients::domains` (the whole way: `domains::live`, with `SECURITY_AUTH_LIVE=1`).
