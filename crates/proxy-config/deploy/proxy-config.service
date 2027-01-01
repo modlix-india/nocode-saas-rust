@@ -1,0 +1,16 @@
+[Unit]
+Description=Keeps nginx's server blocks in step with security's client URLs
+After=network-online.target nginx.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/proxy-config serve /etc/proxy-config.toml
+Restart=always
+RestartSec=5
+# A change that has started is finished: written, checked and reloaded or taken back.
+TimeoutStopSec=90
+KillMode=mixed
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

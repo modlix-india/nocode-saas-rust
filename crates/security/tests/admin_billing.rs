@@ -690,7 +690,7 @@ fn world() -> World {
     // security-internal's billing store is the same in-memory books: a credit or a plan lands in
     // the rows the admin views read.
     let books = Arc::new(FakeBooks::default());
-    let internal = Internal { auth: h.auth.clone(), db: Db::new(pool), billing: books.clone(), wallet_events: events.clone() };
+    let internal = Internal { auth: h.auth.clone(), db: Db::new(pool), billing: books.clone(), wallet_events: events.clone() , proxy_secret: String::new()};
     World { _h: h, books, outside: FakeOutside::default(), events, internal }
 }
 
