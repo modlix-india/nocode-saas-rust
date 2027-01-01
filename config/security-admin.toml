@@ -72,6 +72,13 @@ directory = "https://acme-v02.api.letsencrypt.org/directory"
 [cloudflare]
 # Custom hostnames for LIVE client URLs: off locally (no api_token, no zone_id), as Java was.
 
+[domains]
+# Clients' own domains looked after without anyone asking: off locally.
+automatic = false
+
+[reverse_proxies]
+# proxy-config on each reverse proxy is told about changed hosts: off locally (no secret, no addresses).
+
 [registry]
 # Registers in the local Lighthouse pair (dashboard http://localhost:8761/).
 register = true
