@@ -16,6 +16,7 @@ members = [
     "crates/notification",
     "crates/lighthouse-client",
     "crates/lighthouse",
+    "crates/proxy-config",
 ]
 
 [workspace.package]
