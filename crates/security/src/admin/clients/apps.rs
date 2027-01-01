@@ -867,11 +867,12 @@ pub async fn delete(s: &AdminState, ca: &ContextAuth, id: u64) -> AuthResult<()>
     Ok(())
 }
 
-/// `AppDAO.deleteEverythingRelated`, in one transaction.
-async fn delete_everything_related(s: &AdminState, app_id: u64, app_code: &str) -> AuthResult<bool> {
+/// `AppDAO.deleteEverythingRelated`, in one transaction; with the URLs that went.
+async fn delete_everything_related(s: &AdminState, app_id: u64, app_code: &str) -> AuthResult<(bool, Vec<Row>)> {
     let mut tx = s.db.pool.begin().await?;
     sqlx::query("DELETE FROM security_app_property WHERE APP_ID = ?").bind(app_id).execute(&mut *tx).await?;
     let url_ids: Vec<u64> = sqlx::query_scalar("SELECT ID FROM security_client_url WHERE APP_CODE = ?").bind(app_code).fetch_all(&mut *tx).await?;
+    let urls = super::urls::patterns_of(&mut tx, &url_ids).await?;
     let permission_ids: Vec<u64> = sqlx::query_scalar("SELECT ID FROM security_permission WHERE APP_ID = ?").bind(app_id).fetch_all(&mut *tx).await?;
     let list = |ids: &[u64]| if ids.is_empty() { "NULL".to_string() } else { ids.iter().map(u64::to_string).collect::<Vec<_>>().join(", ") };
     let in_or_false = |col: &str, ids: &[u64]| if ids.is_empty() { "1 = 0".to_string() } else { format!("{col} IN ({})", list(ids)) };
@@ -886,7 +887,7 @@ async fn delete_everything_related(s: &AdminState, app_id: u64, app_code: &str) 
     sqlx::query("DELETE FROM security_app_access WHERE APP_ID = ?").bind(app_id).execute(&mut *tx).await?;
     let n = sqlx::query("DELETE FROM security_app WHERE ID = ?").bind(app_id).execute(&mut *tx).await?.rows_affected();
     tx.commit().await?;
-    Ok(n == 1)
+    Ok((n == 1, urls))
 }
 
 /// `deleteEverything(id, forceDelete)`.
@@ -912,7 +913,8 @@ pub async fn delete_everything(s: &AdminState, ca: &ContextAuth, id: u64, force:
         return Err(not_found(id));
     }
     let code = entity::str_of(&app, "appCode").unwrap_or("").to_string();
-    let done = delete_everything_related(s, id, &code).await?;
+    let (done, urls) = delete_everything_related(s, id, &code).await?;
+    super::urls::gone(s, &urls).await;
     let svc = &s.caches().service;
     svc.evict_all_everywhere(cache::APP_INHERITANCE).await;
     svc.evict_everywhere(cache::APP_BY_CODE, &code).await;
