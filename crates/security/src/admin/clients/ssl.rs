@@ -364,7 +364,10 @@ pub async fn token(s: &AdminState, token: &str) -> AuthResult<String> {
         .bind(token)
         .fetch_optional(&s.db.pool)
         .await?;
-    Ok(v.unwrap_or_default())
+    match v {
+        Some(v) => Ok(v),
+        None => Ok(super::domains::token(&s.db.pool, token).await?.unwrap_or_default()),
+    }
 }
 
 // ---- uploads ----
@@ -622,10 +625,17 @@ pub async fn create_challenges(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, 
 pub async fn trigger_challenge(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, challenge_id: u64) -> AuthResult<Option<Value>> {
     let challenge = entity::read_by_id(&s.db, &CHALLENGE, challenge_id).await?;
     let request = owned_request(s, ca, entity::u64_of(&challenge, "requestId").unwrap_or(0)).await?;
-    let order = bind_order(s, ssl, &request).await?;
-    set_order_url(s, entity::u64_of(&request, "id").unwrap_or(0), &order.location).await?;
-    let domain = entity::str_of(&challenge, "domain").unwrap_or("");
-    let kind = if entity::str_of(&challenge, "challengeType") == Some(HTTP_01) { HTTP_01 } else { DNS_01 };
+    trigger(s, ssl, &challenge, &request).await?;
+    order_of_url(s, ca, entity::u64_of(&request, "urlId").unwrap_or(0)).await
+}
+
+/// The challenge put to the authority, and its answer stored.
+async fn trigger(s: &AdminState, ssl: &Ssl<'_>, challenge: &Row, request: &Row) -> AuthResult<()> {
+    let challenge_id = entity::u64_of(challenge, "id").unwrap_or(0);
+    let order = bind_order(s, ssl, request).await?;
+    set_order_url(s, entity::u64_of(request, "id").unwrap_or(0), &order.location).await?;
+    let domain = entity::str_of(challenge, "domain").unwrap_or("");
+    let kind = if entity::str_of(challenge, "challengeType") == Some(HTTP_01) { HTTP_01 } else { DNS_01 };
     let found = order
         .authorizations
         .iter()
@@ -635,8 +645,8 @@ pub async fn trigger_challenge(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, 
         return Err(AuthError::literal(StatusCode::INTERNAL_SERVER_ERROR, "SEC.OBJECT_NOT_FOUND", crate::messages::template(OBJECT_NOT_FOUND))
             .with_param("what", "certificate challenge"));
     };
-    let changed = Some(ch.token.as_str()) != entity::str_of(&challenge, "token")
-        || Some(ch.authorization.as_str()) != entity::str_of(&challenge, "authorization");
+    let changed = Some(ch.token.as_str()) != entity::str_of(challenge, "token")
+        || Some(ch.authorization.as_str()) != entity::str_of(challenge, "authorization");
     if changed {
         tracing::warn!(domain, kind, "challenge tokens changed; a published value no longer validates");
         sqlx::query("UPDATE security_ssl_challenge SET TOKEN = ?, AUTHORIZATION = ?, STATUS = 'PENDING', FAILED_REASON = NULL WHERE ID = ?")
@@ -655,9 +665,8 @@ pub async fn trigger_challenge(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, 
         .bind(challenge_id)
         .execute(&s.db.pool)
         .await?;
-    let out = order_of_url(s, ca, entity::u64_of(&request, "urlId").unwrap_or(0)).await?;
     evict_last_updated(s).await;
-    Ok(out)
+    Ok(())
 }
 
 /// `createCertificateInternal(requestId)`: the order finalized with the request's CSR, the
@@ -716,7 +725,7 @@ pub async fn delete_certificate(s: &AdminState, ca: &ContextAuth, id: u64) -> Au
 const ORDER_REUSE_WINDOW_DAYS: i64 = 6;
 
 /// `renewExpiringCertificates(daysBeforeExpiry)`: `SSLCertificateRenewalResult`.
-pub async fn renew(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, days: i64) -> AuthResult<Value> {
+pub async fn renew(s: &AdminState, ssl: &Ssl<'_>, days: i64) -> AuthResult<Value> {
     let now = s.auth.clock.utc();
     let sql = format!(
         "SELECT {} FROM security_ssl_certificate WHERE (CURRENT = 1 AND EXPIRY_DATE <= ? AND AUTO_RENEW_TILL IS NOT NULL AND AUTO_RENEW_TILL > ?)",
@@ -727,7 +736,7 @@ pub async fn renew(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, days: i64) -
     for r in &rows {
         let cert = CERTIFICATE.read_row(r)?;
         let url_id = entity::u64_of(&cert, "urlId").unwrap_or(0);
-        let outcome = match renew_one(s, ca, ssl, url_id).await {
+        let outcome = match renew_one(s, ssl, url_id).await {
             Ok(o) => o,
             Err(e) => {
                 tracing::error!(url_id, error = %e, "certificate renewal failed");
@@ -747,7 +756,7 @@ pub async fn renew(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, days: i64) -
 }
 
 /// `renewSingleCertificate`: `None` when the URL has no request (Java's empty answer).
-async fn renew_one(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, url_id: u64) -> AuthResult<Option<(bool, Option<String>)>> {
+async fn renew_one(s: &AdminState, ssl: &Ssl<'_>, url_id: u64) -> AuthResult<Option<(bool, Option<String>)>> {
     let Some(request) = request_by_url(s, url_id).await? else { return Ok(None) };
     let challenges = challenges_of(s, entity::u64_of(&request, "id").unwrap_or(0)).await?;
     let all_http = !challenges.is_empty() && challenges.iter().all(|c| entity::str_of(c, "challengeType") == Some(HTTP_01));
@@ -767,12 +776,12 @@ async fn renew_one(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, url_id: u64)
         return Err(credentials());
     }
     if all_http {
-        match attempt(s, ca, ssl, &request).await {
+        match attempt(s, ssl, &request).await {
             Ok(o) => Ok(Some(o)),
             Err(e) => {
                 tracing::warn!(url_id, error = %e, "renewal with the existing request failed, trying a new one");
                 let fresh = replace_request(s, ssl, url_id, &request).await?;
-                Ok(Some(attempt(s, ca, ssl, &fresh).await?))
+                Ok(Some(attempt(s, ssl, &fresh).await?))
             }
         }
     } else {
@@ -799,7 +808,7 @@ async fn replace_request(s: &AdminState, ssl: &Ssl<'_>, url_id: u64, old: &Row) 
 
 /// `attemptRenewalWithRequest`: new challenges, the pending ones triggered, the certificate made
 /// once all are valid.
-async fn attempt(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, request: &Row) -> AuthResult<(bool, Option<String>)> {
+async fn attempt(s: &AdminState, ssl: &Ssl<'_>, request: &Row) -> AuthResult<(bool, Option<String>)> {
     let challenges = create_challenges_for(s, ssl, request).await?;
     let valid = |c: &Row| entity::str_of(c, "status").is_some_and(|st| st.eq_ignore_ascii_case("VALID"));
     let request_id = entity::u64_of(request, "id").unwrap_or(0);
@@ -807,7 +816,7 @@ async fn attempt(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, request: &Row)
         challenges
     } else {
         for c in challenges.iter().filter(|c| !valid(c)) {
-            trigger_challenge(s, ca, ssl, entity::u64_of(c, "id").unwrap_or(0)).await?;
+            trigger(s, ssl, c, request).await?;
         }
         challenges_of(s, request_id).await?
     };
@@ -816,6 +825,40 @@ async fn attempt(s: &AdminState, ca: &ContextAuth, ssl: &Ssl<'_>, request: &Row)
         return Ok((true, None));
     }
     Ok((false, Some(format!("urlId={}: challenges not all valid after trigger", entity::u64_of(request, "urlId").unwrap_or(0)))))
+}
+
+/// A certificate for this host alone, asked for by nobody (`domains.rs`). Why not, in words for the
+/// client. Its request stays, as one made by hand does: [`renew`] goes by it.
+pub async fn issue_for(s: &AdminState, ssl: &Ssl<'_>, url_id: u64, host: &str) -> Result<(), String> {
+    const OURS: &str = "something went wrong on our side; we try again.";
+    let failed = |e: AuthError| {
+        tracing::error!(url_id, host, error = %e, debug = ?e, "a client domain's certificate was not made");
+        OURS.to_string()
+    };
+    if !ssl.acme.configured() {
+        return Err("certificates are not switched on here.".into());
+    }
+    let request = match request_by_url(s, url_id).await.map_err(failed)? {
+        Some(r) if entity::str_of(&r, "domains") == Some(host) => r,
+        Some(_) => return Err("a request for other names is open for this address. Finish or delete it.".into()),
+        None => {
+            let client: Option<String> = sqlx::query_scalar("SELECT c.NAME FROM security_client c JOIN security_client_url u ON u.CLIENT_ID = c.ID WHERE u.ID = ?")
+                .bind(url_id)
+                .fetch_optional(&s.db.pool)
+                .await
+                .map_err(|e| failed(e.into()))?;
+            // At most 64 characters in a certificate request.
+            let organization: String = client.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| host.into()).chars().take(64).collect();
+            let record = make_record(ssl, &[host.to_string()], Some(&organization), url_id, Some(12)).map_err(failed)?;
+            let id = entity::insert(&s.db, &REQUEST, &record).await.map_err(failed)?;
+            entity::read_by_id(&s.db, &REQUEST, id).await.map_err(failed)?
+        }
+    };
+    if attempt(s, ssl, &request).await.map_err(failed)?.0 {
+        return Ok(());
+    }
+    let challenges = challenges_of(s, entity::u64_of(&request, "id").unwrap_or(0)).await.map_err(failed)?;
+    Err(challenges.iter().find_map(|c| entity::str_of(c, "failedReason")).map_or_else(|| OURS.into(), |r| format!("Let's Encrypt answered: {}", r.chars().take(300).collect::<String>())))
 }
 
 // ---- routes ----
@@ -941,11 +984,11 @@ web_route!(renew_route, AdminState, "/ssl/internal/renew-certificates", false, |
     if !ca.is_system_client() {
         return Err(err(StatusCode::INTERNAL_SERVER_ERROR, ONLY_SYS_USER_CERTS, &[]));
     }
-    Ok(json_resp(&renew(&s, &ca, &s.hosting.ssl(), days).await?))
+    Ok(json_resp(&renew(&s, &s.hosting.ssl(), days).await?))
 });
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn at(s: &str) -> NaiveDateTime {
@@ -1023,8 +1066,8 @@ mod tests {
 
     /// An authority that never leaves the process. By default every challenge passes when
     /// triggered; the switches make it refuse, rename, or answer otherwise.
-    struct FakeAcme {
-        calls: std::sync::Mutex<Vec<String>>,
+    pub struct FakeAcme {
+        pub calls: std::sync::Mutex<Vec<String>>,
         fail_new_order: bool,
         fail_bind: bool,
         /// The domain a bound order answers for (another one: the challenge is not found).
@@ -1032,13 +1075,13 @@ mod tests {
         /// Appended to the tokens of a bound order (they changed since the challenge was made).
         bind_suffix: &'static str,
         start_status: &'static str,
-        trigger_status: &'static str,
+        pub trigger_status: &'static str,
         finalize_status: &'static str,
         kind: &'static str,
     }
 
     impl FakeAcme {
-        fn new() -> Self {
+        pub fn new() -> Self {
             FakeAcme {
                 calls: Default::default(),
                 fail_new_order: false,
@@ -1121,7 +1164,7 @@ mod tests {
         }
     }
 
-    struct FakeCrypto;
+    pub struct FakeCrypto;
 
     impl CertCrypto for FakeCrypto {
         fn key_and_csr(&self, domains: &[String], _: Option<&str>) -> Option<(String, String)> {
@@ -1194,14 +1237,14 @@ mod tests {
         assert_eq!((page["content"][0]["issuer"].as_str(), page["content"][0]["current"].as_bool()), (Some("cn=fake,o=zz"), Some(true)));
 
         // Renewal of this URL: new challenges, triggered, a new current certificate.
-        assert_eq!(renew_one(&s, &ca, &ssl, url_id).await.unwrap(), Some((true, None)));
+        assert_eq!(renew_one(&s, &ssl, url_id).await.unwrap(), Some((true, None)));
         let page = certificates_page(&s, &ca, Some(url_id), &Pageable::of(0, 10, vec![SortOrder::new("id", true)]), None).await.unwrap();
         assert_eq!(page["totalElements"], 2);
         assert_eq!((page["content"][0]["current"].as_bool(), page["content"][1]["current"].as_bool()), (Some(false), Some(true)));
         // An authority refusing new orders: the request is replaced and the error reported.
         let refusing = FakeAcme { fail_new_order: true, ..FakeAcme::new() };
         let ssl2 = Ssl { acme: &refusing, crypto: &FakeCrypto };
-        let e = renew_one(&s, &ca, &ssl2, url_id).await.unwrap_err();
+        let e = renew_one(&s, &ssl2, url_id).await.unwrap_err();
         assert_eq!(e.message(), "Lets encrypt connection threw the following error :");
         assert!(create_challenges(&s, &ca, &ssl2, request_id).await.is_err());
 
@@ -1234,18 +1277,18 @@ mod tests {
         assert_eq!(create_certificate(&s, &Ssl { acme: &stuck, crypto: &FakeCrypto }, fresh_id).await.unwrap_err().message(), issue("").message());
         // Renewal: challenges that stay invalid; challenges valid from the start.
         let invalid = FakeAcme { trigger_status: "INVALID", ..FakeAcme::new() };
-        let (ok, why) = renew_one(&s, &ca, &Ssl { acme: &invalid, crypto: &FakeCrypto }, url_id).await.unwrap().unwrap();
+        let (ok, why) = renew_one(&s, &Ssl { acme: &invalid, crypto: &FakeCrypto }, url_id).await.unwrap().unwrap();
         assert!(!ok && why.unwrap().contains("challenges not all valid"));
         let ready = FakeAcme { start_status: "VALID", ..FakeAcme::new() };
-        assert_eq!(renew_one(&s, &ca, &Ssl { acme: &ready, crypto: &FakeCrypto }, url_id).await.unwrap(), Some((true, None)));
+        assert_eq!(renew_one(&s, &Ssl { acme: &ready, crypto: &FakeCrypto }, url_id).await.unwrap(), Some((true, None)));
         // DNS challenges made within the reuse window are left alone.
         let dns = FakeAcme { kind: DNS_01, ..FakeAcme::new() };
         let dns_ssl = Ssl { acme: &dns, crypto: &FakeCrypto };
         let current = request_by_url(&s, url_id).await.unwrap().unwrap();
         create_challenges(&s, &ca, &dns_ssl, entity::u64_of(&current, "id").unwrap()).await.unwrap();
-        assert_eq!(renew_one(&s, &ca, &dns_ssl, url_id).await.unwrap(), Some((false, None)));
+        assert_eq!(renew_one(&s, &dns_ssl, url_id).await.unwrap(), Some((false, None)));
         assert!(delete_request(&s, &ca, url_id).await.unwrap());
-        assert_eq!(renew_one(&s, &ca, &dns_ssl, url_id).await.unwrap(), None);
+        assert_eq!(renew_one(&s, &dns_ssl, url_id).await.unwrap(), None);
 
         // An uploaded certificate and key: stored as the current one.
         let n = [0x00, 0xC1, 0x02];

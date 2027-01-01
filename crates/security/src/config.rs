@@ -31,6 +31,8 @@ pub struct AuthConfig {
     /// The `proxy-config` services told about changed hosts (security-admin), and the secret they read
     /// `ssl/internal/hosts` with (security-internal).
     pub reverse_proxies: ReverseProxiesConfig,
+    /// Clients' own domains looked after without anyone asking (security-admin).
+    pub domains: DomainsConfig,
 }
 
 /// Let's Encrypt's production directory (`[letsencrypt] directory`'s default).
@@ -146,6 +148,34 @@ impl std::fmt::Debug for ReverseProxiesConfig {
     }
 }
 
+/// Clients' own domains: the www twin, Cloudflare, and certificates (`clients/domains.rs`).
+///
+/// ```toml
+/// [domains]
+/// # false: nothing is added, registered, looked at or issued on its own.
+/// automatic = false
+/// # What a client's DNS has to say: a www host is a CNAME to this,
+/// cname_target = "cname.modlix.com"
+/// # a bare domain an A record to the first of these (the reverse proxies' redirect IPs),
+/// redirect_addresses = []
+/// # and any other host an A record to the first of these.
+/// direct_addresses = []
+/// ```
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomainsConfig {
+    pub automatic: bool,
+    pub cname_target: String,
+    pub redirect_addresses: Vec<String>,
+    pub direct_addresses: Vec<String>,
+}
+
+impl Default for DomainsConfig {
+    fn default() -> Self {
+        Self { automatic: false, cname_target: "cname.modlix.com".into(), redirect_addresses: Vec::new(), direct_addresses: Vec::new() }
+    }
+}
+
 fn secret(v: &str) -> &'static str {
     if v.trim().is_empty() {
         "<empty>"
@@ -210,6 +240,7 @@ impl Default for AuthConfig {
             letsencrypt: LetsEncryptConfig::default(),
             cloudflare: CloudflareConfig::default(),
             reverse_proxies: ReverseProxiesConfig::default(),
+            domains: DomainsConfig::default(),
         }
     }
 }
