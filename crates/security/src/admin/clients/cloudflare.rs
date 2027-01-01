@@ -1,5 +1,10 @@
 //! `CloudflareCustomHostnameService`: a LIVE client URL's hostname registered (or removed) as a
-//! Cloudflare for SaaS custom hostname, validated by TXT record.
+//! Cloudflare for SaaS custom hostname, validated over HTTP: the visitor's CNAME to us is all the
+//! DNS the domain needs.
+//!
+//! Dev, stage and prod share one zone: dev and stage name their own reverse proxy as
+//! `custom_origin`, prod leaves it empty (the zone's fallback origin), and an environment only
+//! removes a registration that carries its own origin.
 //!
 //! Configured only with an API token and a zone id (`[cloudflare] api_token`, `zone_id`,
 //! `own_domains`: Java's `security.cloudflare.*`); without them (local, dev, stage) nothing is
@@ -12,13 +17,15 @@ use serde_json::{json, Value};
 pub const API_BASE: &str = "https://api.cloudflare.com/client/v4/zones/";
 
 /// `security.cloudflare.ownDomains`' default.
-pub const OWN_DOMAINS: &[&str] = &["modlix.com", "sitezump.ai", "authzump.ai", "adzump.ai", "leadzump.ai", "fincity.com"];
+pub const OWN_DOMAINS: &[&str] = &["modlix.com", "sitezump.ai", "authzump.ai", "adzump.ai", "leadzump.ai", "fincity.com", "cxzump.ai"];
 
 #[derive(Clone)]
 pub struct CustomHostnames {
     api_token: String,
     zone_id: String,
     own_domains: Vec<String>,
+    /// This environment's origin in the shared zone; empty for the zone's fallback origin.
+    custom_origin: String,
     /// The API's base (`API_BASE`; a local fake in tests).
     base: String,
     http: reqwest::Client,
@@ -30,6 +37,7 @@ impl CustomHostnames {
             api_token: api_token.to_string(),
             zone_id: zone_id.to_string(),
             own_domains: own_domains.iter().map(|d| d.to_string()).collect(),
+            custom_origin: String::new(),
             base: base.to_string(),
             http: reqwest::Client::new(),
         }
@@ -43,7 +51,10 @@ impl CustomHostnames {
     /// From the unit's `[cloudflare]` section, against Cloudflare's API.
     pub fn from_config(cfg: &crate::config::CloudflareConfig) -> Self {
         let own: Vec<&str> = cfg.own_domains.iter().map(String::as_str).collect();
-        Self::new(&cfg.api_token, &cfg.zone_id, &own, API_BASE)
+        Self {
+            custom_origin: cfg.custom_origin.trim().to_string(),
+            ..Self::new(&cfg.api_token, &cfg.zone_id, &own, API_BASE)
+        }
     }
 
     /// `isConfigured()`.
@@ -77,7 +88,10 @@ impl CustomHostnames {
         if self.skip(hostname) {
             return false;
         }
-        let body = json!({"hostname": hostname, "ssl": {"method": "txt", "type": "dv", "settings": {"min_tls_version": "1.2"}}});
+        let mut body = json!({"hostname": hostname, "ssl": {"method": "http", "type": "dv", "settings": {"min_tls_version": "1.2"}}});
+        if !self.custom_origin.is_empty() {
+            body["custom_origin_server"] = Value::from(self.custom_origin.as_str());
+        }
         let r = self.http.post(self.url("")).bearer_auth(&self.api_token).json(&body).send().await;
         match read(r).await {
             Some(v) if success(&v) => {
@@ -92,7 +106,8 @@ impl CustomHostnames {
         }
     }
 
-    /// `removeHostname`: its id looked up first; not registered is not an error.
+    /// `removeHostname`: its id looked up first; not registered, or registered by another
+    /// environment, is not an error.
     pub async fn remove_hostname(&self, hostname: &str) -> bool {
         if self.skip(hostname) {
             return false;
@@ -119,6 +134,11 @@ impl CustomHostnames {
             return None;
         }
         let first = v.get("result")?.as_array()?.first()?;
+        let origin = first.get("custom_origin_server").and_then(Value::as_str).unwrap_or("");
+        if !origin.eq_ignore_ascii_case(&self.custom_origin) {
+            tracing::warn!(hostname, origin, "cloudflare custom hostname belongs to another environment: left alone");
+            return None;
+        }
         match first.get("id")? {
             Value::String(s) => Some(s.clone()),
             Value::Null => None,
@@ -230,5 +250,37 @@ mod tests {
         assert!(!down.add_hostname("a.example.com").await);
         assert!(!down.remove_hostname("a.example.com").await);
         assert_eq!(errors(&json!({})), "no detail");
+    }
+
+    /// Dev, stage and prod share the zone: the origin tells their registrations apart.
+    #[tokio::test]
+    async fn an_environment_registers_its_origin_and_removes_only_its_own() {
+        let calls = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = calls.clone();
+        let app = Router::new().fallback(move |req: axum::extract::Request| {
+            let seen = seen.clone();
+            async move {
+                let method = req.method().to_string();
+                let body = axum::body::to_bytes(req.into_body(), 65536).await.unwrap();
+                seen.lock().unwrap().push(format!("{method} {}", String::from_utf8_lossy(&body)));
+                Json(json!({"success": true, "result": [{"id": "h1", "custom_origin_server": "origin-dev.x.io"}]}))
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let prod = CustomHostnames::new("t", "z", OWN_DOMAINS, &base);
+        let dev = CustomHostnames { custom_origin: "origin-dev.x.io".into(), ..prod.clone() };
+
+        assert!(prod.add_hostname("www.example.com").await && dev.add_hostname("www.example.com").await);
+        let bodies: Vec<Value> = calls.lock().unwrap().drain(..).map(|c| serde_json::from_str(c.strip_prefix("POST ").unwrap()).unwrap()).collect();
+        assert_eq!(bodies[0]["ssl"]["method"], "http");
+        assert!(bodies[0].get("custom_origin_server").is_none(), "prod uses the fallback origin");
+        assert_eq!(bodies[1]["custom_origin_server"], "origin-dev.x.io");
+
+        assert!(!prod.remove_hostname("www.example.com").await, "dev's registration is not prod's to remove");
+        assert!(!calls.lock().unwrap().iter().any(|c| c.starts_with("DELETE")));
+        assert!(dev.remove_hostname("www.example.com").await);
+        assert!(calls.lock().unwrap().iter().any(|c| c.starts_with("DELETE")));
     }
 }
