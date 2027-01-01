@@ -558,7 +558,7 @@ fn world_on(db: Db) -> World {
     let books = Arc::new(FakeBilling::default());
     books.b.lock().unwrap().now = h.auth.clock.local();
     let events = Arc::new(RecordingEvents::default());
-    let internal = Internal { auth: h.auth.clone(), db, billing: books.clone(), wallet_events: events.clone() };
+    let internal = Internal { auth: h.auth.clone(), db, billing: books.clone(), wallet_events: events.clone() , proxy_secret: String::new()};
     World { h, books, events, internal }
 }
 
