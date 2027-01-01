@@ -108,6 +108,42 @@ impl Db {
             .collect()
     }
 
+    /// The hosts a reverse proxy serves, with their current certificate (Rust only; `proxy-config`
+    /// reads it). Every client URL is in it: one whose certificates are all no longer current has
+    /// none, where [`Db::certificates`] leaves it out. `only`: host names, lower case.
+    pub async fn proxy_hosts(&self, only: Option<&[String]>) -> AuthResult<Vec<CertificateConfig>> {
+        let mut qb = sqlx::QueryBuilder::<sqlx::MySql>::new(
+            "SELECT t.CRT, t.CRT_KEY, t.CRT_CHAIN, u.APP_CODE, u.URL_PATTERN, c.CODE FROM security_client_url u \
+             LEFT JOIN security_ssl_certificate t ON t.URL_ID = u.ID AND t.CURRENT = 1 \
+             LEFT JOIN security_client c ON c.ID = u.CLIENT_ID",
+        );
+        if let Some(only) = only {
+            // A pattern can carry a scheme and a port: narrowed here, matched exactly below.
+            qb.push(" WHERE 1 = 0");
+            for h in only {
+                qb.push(" OR u.URL_PATTERN LIKE ").push_bind(format!("%{h}%"));
+            }
+        }
+        qb.push(" ORDER BY u.ID, t.ID");
+        let mut out = Vec::new();
+        for r in qb.build().fetch_all(&self.pool).await? {
+            let url = r.try_get::<Option<String>, _>(4)?.map(|p| crate::admin::clients::reverse_proxies::host_name(&p));
+            if only.is_some_and(|only| !url.as_ref().is_some_and(|u| only.contains(u))) {
+                continue;
+            }
+            let crt: Option<String> = r.try_get(0)?;
+            let chain: Option<String> = r.try_get(2)?;
+            out.push(CertificateConfig {
+                url,
+                client_code: r.try_get(5)?,
+                app_code: r.try_get(3)?,
+                private_key: r.try_get(1)?,
+                certificate: full_chain(crt.as_deref(), chain.as_deref()),
+            });
+        }
+        Ok(out)
+    }
+
     /// `SSLCertificateDAO.getLastUpdated`: the newer of the last certificate and the last URL
     /// change, in epoch seconds; empty when neither table has rows.
     pub async fn certificates_last_updated(&self) -> AuthResult<String> {
