@@ -42,7 +42,10 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring"] 
 ring = "0.17"
 kirun.workspace = true
 lapin = "4"
+parking_lot.workspace = true
 percent-encoding.workspace = true
+# Which part of a host was registered: `abc.co.in` is a domain, `shop.abc.com` is under one.
+psl = "2"
 rand.workspace = true
 regex.workspace = true
 reqwest.workspace = true
