@@ -42,6 +42,7 @@ instant-acme = { version = "0.8", default-features = false, features = ["ring"] 
 ring = "0.17"
 kirun.workspace = true
 lapin = "4"
+parking_lot.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
 regex.workspace = true
