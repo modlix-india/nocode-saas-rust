@@ -1,4 +1,8 @@
-//! A host's server block, the same as `nginxconf.js` wrote.
+//! A host's server block, the same as `nginxconf.js` wrote, and its redirect to www.
+//!
+//! nginx looks for a host only among the servers that name the address the visitor came in on, when
+//! any does. So with a redirect address every host names it: either the redirect does, or the host's
+//! own servers.
 
 use crate::config::Config;
 use crate::feed::Host;
@@ -23,7 +27,8 @@ pub fn is_ours(host: &str, conf: &str) -> bool {
         || (conf.contains("proxy_set_header X-clientCode") && conf.lines().any(|l| l.split_whitespace().collect::<Vec<_>>().starts_with(&["server_name", &format!("{host};")])))
 }
 
-pub fn render(cfg: &Config, h: &Host) -> String {
+/// `to_www`: on the redirect address this host only sends visitors on to its www.
+pub fn render(cfg: &Config, h: &Host, to_www: bool) -> String {
     let name = &h.name;
     let gateway = &cfg.gateway;
     let first = cfg.default_hosts.first() == Some(name);
@@ -39,8 +44,45 @@ pub fn render(cfg: &Config, h: &Host) -> String {
         proxy_set_header X-Full-URL $scheme://$host$request_uri;",
         h.app, h.client
     );
-    let http = format!("listen 80{default};\n    listen [::0]:80{default};");
+    // The host's own servers on the redirect address, unless it is redirected there.
+    let also = |port: &str| match cfg.redirect_address {
+        Some(a) if !to_www => format!("\n    listen {a}:{port}{default};"),
+        _ => String::new(),
+    };
+    let http = format!("listen 80{default};\n    listen [::0]:80{default};{}", also("80"));
     let dir = cfg.conf_dir.display();
+    let tls = format!(
+        "ssl_certificate {dir}/{name}.crt;
+    ssl_certificate_key {dir}/{name}.key;
+    ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
+    ssl_ciphers HIGH:!aNULL:!MD5;"
+    );
+    let forward = match cfg.redirect_address {
+        Some(a) if to_www => {
+            // The hour: without an end a browser keeps the redirect for good, also once the www is gone.
+            let https = if h.certificate.is_some() { format!("\n    listen {a}:443 ssl http2;\n    {tls}") } else { String::new() };
+            format!(
+                "
+server {{
+    listen {a}:80;{https}
+    server_name {name};
+
+    location ^~ /.well-known/acme-challenge/ {{
+        proxy_pass http://{gateway};
+        {headers}
+    }}
+
+    location / {{
+        add_header Cache-Control max-age=3600 always;
+        return {} https://www.{name}$request_uri;
+    }}
+}}
+",
+                cfg.https_redirect
+            )
+        }
+        _ => String::new(),
+    };
 
     let (redirect, listen) = if h.certificate.is_some() {
         let redirect = format!(
@@ -63,11 +105,9 @@ server {{
         );
         let https = format!(
             "listen 443 ssl http2{default};
-    listen [::0]:443 ssl http2{default};
-    ssl_certificate {dir}/{name}.crt;
-    ssl_certificate_key {dir}/{name}.key;
-    ssl_protocols TLSv1 TLSv1.1 TLSv1.2 TLSv1.3;
-    ssl_ciphers HIGH:!aNULL:!MD5;"
+    listen [::0]:443 ssl http2{default};{}
+    {tls}",
+            also("443 ssl http2")
         );
         (redirect, https)
     } else {
@@ -96,7 +136,7 @@ server {{
 
     format!(
         r#"{MARKER}
-{redirect}
+{forward}{redirect}
 server {{
     {listen}
 
@@ -186,9 +226,9 @@ mod tests {
     #[test]
     fn with_and_without_a_certificate() {
         let c = cfg();
-        let plain = render(&c, &host("a.com", "x", false));
+        let plain = render(&c, &host("a.com", "x", false), false);
         assert!(plain.contains("listen 80;") && !plain.contains("443") && !plain.contains("return 308"));
-        let tls = render(&c, &host("a.com", "x", true));
+        let tls = render(&c, &host("a.com", "x", true), false);
         assert!(tls.contains("ssl_certificate /etc/nginx/conf.d/a.com.crt;") && tls.contains("return 308 https://$host$request_uri;"));
         assert!(!tls.contains("default_server") && tls.contains("client_max_body_size 40M;") && !tls.contains("/api/files/"));
     }
@@ -196,12 +236,31 @@ mod tests {
     #[test]
     fn what_differs_by_host_and_app() {
         let c = cfg();
-        let first = render(&c, &host("modlix.com", "x", true));
+        let first = render(&c, &host("modlix.com", "x", true), false);
         assert!(first.contains("listen 443 ssl http2 default_server;") && first.contains("server_name modlix.com *.modlix.com;"));
-        let second = render(&c, &host("sitezump.ai", "x", true));
+        let second = render(&c, &host("sitezump.ai", "x", true), false);
         assert!(!second.contains("default_server") && second.contains("*.sitezump.ai") && second.contains("client_max_body_size 2G;"));
-        assert!(render(&c, &host("app.a.com", "cxzump", false)).contains("location ~ /api/files/"));
-        assert!(render(&c, &host("stage.authzump.ai", "x", false)).contains("|/sso|/hassso|"));
+        assert!(render(&c, &host("app.a.com", "cxzump", false), false).contains("location ~ /api/files/"));
+        assert!(render(&c, &host("stage.authzump.ai", "x", false), false).contains("|/sso|/hassso|"));
+    }
+
+    #[test]
+    fn on_the_redirect_address() {
+        let mut c = cfg();
+        let (a, www, first) = (host("a.com", "x", true), host("www.a.com", "x", true), host("modlix.com", "x", true));
+        assert!(!render(&c, &a, false).contains("10.0.0.9"), "without the setting the files are what they were");
+        let direct = render(&c, &a, false);
+        c.redirect_address = Some("10.0.0.9".parse().unwrap());
+        let sent = render(&c, &a, true);
+        assert_eq!(sent.matches("return 308 https://www.a.com$request_uri;").count(), 1);
+        assert!(sent.contains("listen 10.0.0.9:80;\n    listen 10.0.0.9:443 ssl http2;\n    ssl_certificate /etc/nginx/conf.d/a.com.crt;"));
+        assert!(sent.contains("max-age=3600"), "browsers do not keep it for good");
+        assert!(directives(&sent).ends_with(&directives(&direct)), "the direct address is served as before");
+        let plain = render(&c, &host("a.com", "x", false), true);
+        assert!(plain.contains("listen 10.0.0.9:80;") && !plain.contains(":443") && plain.contains("return 308 https://www.a.com"));
+        let served = render(&c, &www, false);
+        assert!(served.contains("listen 10.0.0.9:80;") && served.contains("listen 10.0.0.9:443 ssl http2;") && !served.contains("www.www"));
+        assert!(render(&c, &first, false).contains("listen 10.0.0.9:443 ssl http2 default_server;"));
     }
 
     #[test]
@@ -215,7 +274,7 @@ mod tests {
     #[test]
     fn only_generated_files_are_ours() {
         let c = cfg();
-        assert!(is_ours("a.com", &render(&c, &host("a.com", "x", true))));
+        assert!(is_ours("a.com", &render(&c, &host("a.com", "x", true), false)));
         let old = "\n   server {\n  listen 80 ;\n  server_name a.com;\n  proxy_set_header X-clientCode CL;\n }";
         assert!(is_ours("a.com", old) && !is_ours("b.com", old));
         assert!(!is_ours("a.com", "server { server_name a.com; return 444; }"), "someone's own file");
