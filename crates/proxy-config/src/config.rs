@@ -9,8 +9,11 @@
 //! gateway = "10.0.0.20:8080"
 //! # The first is nginx's default server. Each also serves its subdomains.
 //! default_hosts = ["modlix.com", "sitezump.ai"]
+//! # This machine's private address behind its redirect IP. Left out: no host is redirected to www.
+//! redirect_address = "10.0.0.11"
 //! ```
 
+use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
@@ -23,6 +26,9 @@ pub struct Config {
     pub secret: String,
     pub gateway: String,
     pub default_hosts: Vec<String>,
+    /// Where `abc.com` is sent on to `www.abc.com`. Every other host is served there as on the
+    /// direct address. nginx never binds it: it tells the two apart by the address a visitor used.
+    pub redirect_address: Option<Ipv4Addr>,
     pub conf_dir: PathBuf,
     /// The status http answers with to send a visitor to https.
     pub https_redirect: u16,
@@ -43,6 +49,7 @@ impl Default for Config {
             secret: String::new(),
             gateway: String::new(),
             default_hosts: Vec::new(),
+            redirect_address: None,
             conf_dir: "/etc/nginx/conf.d".into(),
             https_redirect: 308,
             large_upload_apps: words(&["cxzump", "adzumptwo"]),
@@ -73,6 +80,12 @@ impl Config {
         if self.test_command.is_empty() || self.reload_command.is_empty() {
             bail!("test_command and reload_command cannot be empty");
         }
+        // Both on one address would redirect the visitors of every client that did not ask for it.
+        if let Some(a) = self.redirect_address {
+            if a.is_unspecified() || self.listen.rsplit_once(':').is_some_and(|(ip, _)| ip == a.to_string()) {
+                bail!("redirect_address must be the machine's second address, not the one in listen");
+            }
+        }
         if !matches!(self.https_redirect, 301 | 302 | 307 | 308) {
             bail!("https_redirect must be 301, 302, 307 or 308");
         }
@@ -102,6 +115,11 @@ mod tests {
         assert!(parse(&GOOD.replace("listen", "listne")).is_err(), "a misspelt key is refused");
         assert!(parse(&format!("{GOOD}https_redirect = 200\n")).is_err());
         assert!(parse(&format!("{GOOD}test_command = []\n")).is_err());
+        assert!(c.redirect_address.is_none());
+        assert!(parse(&format!("{GOOD}redirect_address = \"10.0.0.11\"\n")).is_ok());
+        for bad in ["127.0.0.1", "0.0.0.0", "10.0.0.11; return 444", ""] {
+            assert!(parse(&format!("{GOOD}redirect_address = \"{bad}\"\n")).is_err(), "{bad}");
+        }
         let broken = parse("secret = \"do-not-show-this-value").err().unwrap().to_string();
         assert!(!broken.contains("do-not-show"), "{broken}");
     }

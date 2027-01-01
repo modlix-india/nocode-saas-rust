@@ -9,6 +9,22 @@ reloads nginx. The whole list is compared at start and every ten minutes. It rep
   more, are held back and logged until someone forces it.
 - Only files made by this service or by `nginxconf.js` are ever deleted. A default host never is.
 
+## The redirect address
+
+A machine can have a second public IP, its redirect IP. A client who cannot point the bare domain at Cloudflare points
+`www` there and the bare domain at the redirect IP. Set `redirect_address` to the machine's private address behind it
+(add it to the interface as a /32, so that outgoing traffic keeps the first address). On that address:
+
+- `abc.com` is sent to `https://www.abc.com`, path and query kept, when `www.abc.com` is a client URL of the same
+  client. It needs its own certificate for visitors who type https.
+- Every other host is served as on the direct address: `www` hosts, default hosts, and a bare domain without a www.
+- Certificate challenges are answered, not redirected.
+
+The direct address is not affected. Without the setting nothing is redirected and the files are as before. Hosts in
+files of someone else's making (`fixed.conf.d`) are not served on the redirect address.
+
+## Settings and routes
+
 Routes and settings are described at the top of `src/server.rs` and `src/config.rs`.
 
 ## Putting it on a reverse proxy

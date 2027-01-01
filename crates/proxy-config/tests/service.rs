@@ -193,3 +193,47 @@ async fn the_routes_need_the_key() {
     *lab.rows.lock().unwrap() = Err(StatusCode::BAD_GATEWAY);
     assert_eq!(call("POST", "/hosts", Some(SECRET), hosts).await.0, StatusCode::BAD_GATEWAY, "so security tries again");
 }
+
+#[tokio::test]
+async fn the_bare_domain_is_sent_to_its_www_while_that_is_served() {
+    let mut lab = Lab::new("www").await;
+    let conf = |lab: &Lab, h: &str| std::fs::read_to_string(lab.dir.join(format!("{h}.conf"))).unwrap();
+    let sent = |lab: &Lab| conf(lab, "a.com").contains("https://www.a.com$request_uri");
+    let www = || vec!["www.a.com".to_string()];
+    let client = |mut r: Value, c: &str| {
+        r["clientCode"] = json!(c);
+        r
+    };
+    let both = || vec![row("main.test", true), row("www.main.test", true), row("a.com", true), row("www.a.com", false), row("app.a.com", true)];
+
+    // Without the setting nothing changes, and turning it on is a change to every host.
+    lab.list(both());
+    lab.sync().everything(false).await.unwrap();
+    assert!(!sent(&lab));
+    lab.cfg.redirect_address = Some("10.0.0.9".parse().unwrap());
+    let s = lab.sync();
+    assert_eq!(s.everything(false).await.unwrap().written, ["a.com", "app.a.com", "main.test", "www.a.com"]);
+    assert!(sent(&lab) && s.differences().await.unwrap().is_empty());
+    for h in ["main.test", "www.a.com", "app.a.com"] {
+        assert!(conf(&lab, h).contains("listen 10.0.0.9:80") && !conf(&lab, h).contains("https://www."), "{h} is served there");
+    }
+
+    // www goes: the bare domain is served itself again, though only www was named.
+    lab.list(vec![row("main.test", true), row("a.com", true)]);
+    let r = s.hosts(&www()).await.unwrap();
+    assert_eq!((r.len(), r["www.a.com"].clone()), (1, HostResult::Removed), "the answer is about what was asked");
+    assert!(!sent(&lab) && conf(&lab, "a.com").contains("listen 10.0.0.9:443"));
+    // And comes back, for another client and then for this one.
+    lab.list(vec![row("main.test", true), row("a.com", true), client(row("www.a.com", true), "OTHER")]);
+    s.hosts(&www()).await.unwrap();
+    assert!(!sent(&lab), "another client's www");
+    lab.list(both());
+    s.hosts(&www()).await.unwrap();
+    assert!(sent(&lab));
+    // A change to the bare domain alone keeps its redirect.
+    assert_eq!(s.hosts(&["a.com".to_string()]).await.unwrap()["a.com"], HostResult::Unchanged);
+    // The bare domain gone, its www named: nothing of it is made or reported.
+    lab.list(vec![row("main.test", true), row("www.b.com", true)]);
+    assert_eq!(s.hosts(&["www.b.com".to_string()]).await.unwrap().len(), 1);
+    assert!(!lab.has("b.com.conf") && lab.has("www.b.com.conf"));
+}
