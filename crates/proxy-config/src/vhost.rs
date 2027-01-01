@@ -10,6 +10,9 @@ use crate::feed::Host;
 /// The first line of every file this service writes.
 pub const MARKER: &str = "# Written by proxy-config. Do not edit: it is overwritten.";
 
+/// Where a certificate authority or Cloudflare asks a host to prove itself: answered over http, never redirected.
+const PROOFS: &str = r"^/\.well-known/(acme-challenge|pki-validation|cf-custom-hostname-challenge)/";
+
 /// The three files a host can have.
 pub fn file_names(host: &str) -> [String; 3] {
     [format!("{host}.crt"), format!("{host}.key"), format!("{host}.conf")]
@@ -67,7 +70,7 @@ server {{
     listen {a}:80;{https}
     server_name {name};
 
-    location ^~ /.well-known/acme-challenge/ {{
+    location ~ {PROOFS} {{
         proxy_pass http://{gateway};
         {headers}
     }}
@@ -91,7 +94,7 @@ server {{
     {http}
     server_name {server_name};
 
-    location ^~ /.well-known/acme-challenge/ {{
+    location ~ {PROOFS} {{
         proxy_pass http://{gateway};
         {headers}
     }}
@@ -189,7 +192,12 @@ server {{
         {headers}
     }}
 
-    location ~ ^(/.well-known/acme-challenge/|/sso{beacon}|/(robots\.txt|sitemap\.xml|llms\.txt|indexnow\.txt)$) {{
+    location ~ {PROOFS} {{
+        proxy_pass http://{gateway};
+        {headers}
+    }}
+
+    location ~ ^(/sso{beacon}|/(robots\.txt|sitemap\.xml|llms\.txt|indexnow\.txt)$) {{
         proxy_pass http://{gateway};
         {headers}
     }}
@@ -241,7 +249,7 @@ mod tests {
         let second = render(&c, &host("sitezump.ai", "x", true), false);
         assert!(!second.contains("default_server") && second.contains("*.sitezump.ai") && second.contains("client_max_body_size 2G;"));
         assert!(render(&c, &host("app.a.com", "cxzump", false), false).contains("location ~ /api/files/"));
-        assert!(render(&c, &host("stage.authzump.ai", "x", false), false).contains("|/sso|/hassso|"));
+        assert!(render(&c, &host("stage.authzump.ai", "x", false), false).contains("^(/sso|/hassso|"));
     }
 
     #[test]
