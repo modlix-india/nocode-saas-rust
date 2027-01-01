@@ -532,7 +532,9 @@ async fn manifest_api_docs_js_and_acme() {
     let dm = missing.obj()["debugMessage"].java_to_string();
     assert!(dm.starts_with("404 Not Found from GET http://127.0.0.1:") && dm.ends_with("/js/dist/missing.js"), "{dm}");
 
-    assert_eq!(s.call(get_req("/.well-known/acme-challenge/known")).await.text(), "proof");
+    for path in ["acme-challenge", "pki-validation", "cf-custom-hostname-challenge"] {
+        assert_eq!(s.call(get_req(&format!("/.well-known/{path}/known"))).await.text(), "proof", "{path}");
+    }
     let unknown = s.call(get_req("/.well-known/acme-challenge/other")).await;
     assert_eq!(unknown.status, StatusCode::OK);
     assert!(unknown.body.is_empty() && unknown.header("content-type").is_none());
