@@ -1,0 +1,25 @@
+[package]
+name = "proxy-config"
+description = "Runs beside nginx on each reverse proxy: security tells it which hosts changed, it writes their server blocks and certificates and reloads nginx."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# On purpose without `platform`: this runs on the reverse proxy's own machine, not in a container
+# beside the units, so it must build without OpenSSL, MySQL or a registry.
+[dependencies]
+anyhow.workspace = true
+axum.workspace = true
+chrono.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }
