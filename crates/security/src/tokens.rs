@@ -302,7 +302,7 @@ impl Auth {
             return Err(mismatch());
         }
         self.check_user_status(&found.user).await?;
-        let opts = MintOptions { remember_me: ott.remember_me, cookie: ott.auth_mode.as_deref() == Some("COOKIE"), sso_token: false };
+        let opts = MintOptions { remember_me: ott.remember_me, cookie: ott.auth_mode.as_deref() == Some("COOKIE"), sso_token: false, minutes: None };
         self.log_and_make_token(opts, req, effective.as_deref(), &found, caller_id).await
     }
 

@@ -1,0 +1,13 @@
+[package]
+name = "agentdef"
+description = "What an app says about one of its agents: read by agents-exec, checked by core's editor when it is saved."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true

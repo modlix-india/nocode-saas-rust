@@ -11,6 +11,7 @@ use sqlx::{QueryBuilder, Row};
 use crate::errors::AuthResult;
 use crate::model::{App, Client, ClientHierarchy, OneTimeTokenRow, OtpPolicy, PassType, Policy, TokenRow, UrlPattern, User};
 use crate::store::{
+    NewStandingSignIn, StandingSignInRow,
     IdentifierType, NamedRow, NewOneTimeToken, NewOtp, NewToken, OtpRow, PermissionRow, RoleRecord, StateRow, Store,
     UserQuery,
 };
@@ -749,6 +750,51 @@ impl Store for MySqlStore {
             origin_app_code: r.try_get("ORIGIN_APP_CODE")?,
             target_app_code: r.try_get("TARGET_APP_CODE")?,
         }))
+    }
+
+    async fn insert_standing_sign_in(&self, n: &NewStandingSignIn) -> AuthResult<u64> {
+        let done = sqlx::query(
+            "INSERT INTO security_standing_sign_in (USER_ID, APP_CODE, URL_CLIENT_CODE, HOST, SECRET_HASH, PURPOSE) VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(n.user_id)
+        .bind(&n.app_code)
+        .bind(&n.url_client_code)
+        .bind(&n.host)
+        .bind(&n.secret_hash)
+        .bind(&n.purpose)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.last_insert_id())
+    }
+
+    async fn count_standing_sign_ins(&self, user_id: u64) -> AuthResult<i64> {
+        let row = sqlx::query("SELECT COUNT(*) FROM security_standing_sign_in WHERE USER_ID = ?").bind(user_id).fetch_one(&self.pool).await?;
+        Ok(row.try_get(0)?)
+    }
+
+    async fn standing_sign_in(&self, id: u64) -> AuthResult<Option<StandingSignInRow>> {
+        let row = sqlx::query("SELECT USER_ID, APP_CODE, URL_CLIENT_CODE, HOST, SECRET_HASH FROM security_standing_sign_in WHERE ID = ?")
+            .bind(id)
+            .fetch_optional(&self.pool)
+            .await?;
+        let Some(r) = row else { return Ok(None) };
+        Ok(Some(StandingSignInRow {
+            user_id: r.try_get("USER_ID")?,
+            app_code: r.try_get("APP_CODE")?,
+            url_client_code: r.try_get("URL_CLIENT_CODE")?,
+            host: r.try_get("HOST")?,
+            secret_hash: r.try_get("SECRET_HASH")?,
+        }))
+    }
+
+    async fn touch_standing_sign_in(&self, id: u64) -> AuthResult<()> {
+        sqlx::query("UPDATE security_standing_sign_in SET LAST_USED_AT = CURRENT_TIMESTAMP WHERE ID = ?").bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    async fn delete_standing_sign_in(&self, id: u64) -> AuthResult<()> {
+        sqlx::query("DELETE FROM security_standing_sign_in WHERE ID = ?").bind(id).execute(&self.pool).await?;
+        Ok(())
     }
 
     async fn insert_sox_log(&self, object_id: u64, action: &str, object: &str, description: &str) -> AuthResult<()> {

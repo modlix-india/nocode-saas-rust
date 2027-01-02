@@ -45,6 +45,27 @@ pub fn token() -> Option<String> {
     clean(std::env::var(ENV).ok())
 }
 
+/// Equal without leaking where they differ through timing. Two blanks are never equal.
+pub fn same(want: &str, got: &str) -> bool {
+    let (a, b) = (want.as_bytes(), got.as_bytes());
+    !a.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Headers only the public edge adds.
+const EDGE_HEADERS: &[&str] = &["cf-connecting-ip", "cf-ray"];
+
+/// Whether a call to a route that is for units alone carries the token `want`. Without one configured only
+/// `allow_without` (a developer's own machine) lets a call in, and never one from the public edge.
+pub fn admits(h: &http::HeaderMap, want: Option<&str>, allow_without: bool) -> bool {
+    let want = want.map(str::trim).unwrap_or("");
+    if same(want, h.get(HEADER).and_then(|v| v.to_str().ok()).unwrap_or("")) {
+        return true;
+    }
+    let edge = EDGE_HEADERS.iter().any(|n| h.contains_key(*n))
+        || h.get("x-modlix-edge").and_then(|v| v.to_str().ok()).is_some_and(|v| v.trim().eq_ignore_ascii_case("public"));
+    want.is_empty() && allow_without && !edge
+}
+
 /// Whether `path` is an internal route: it has an `/internal` segment.
 pub fn is_internal(path: &str) -> bool {
     path.split('/').any(|s| s == "internal")
@@ -74,6 +95,26 @@ mod tests {
 
     fn request(url: &str) -> reqwest::Request {
         reqwest::Client::new().get(url).build().unwrap()
+    }
+
+    #[test]
+    fn only_the_same_non_blank_secret_passes() {
+        assert!(same("abc", "abc"));
+        assert!(!same("abc", "abd"));
+        assert!(!same("abc", "ab"));
+        assert!(!same("", ""));
+    }
+
+    #[test]
+    fn only_our_own_units_are_admitted() {
+        let headers = |h: &[(&'static str, &'static str)]| h.iter().map(|(k, v)| (http::HeaderName::from_static(k), http::HeaderValue::from_static(v))).collect::<http::HeaderMap>();
+        assert!(!admits(&headers(&[]), None, false), "no token configured is not an open door");
+        assert!(admits(&headers(&[]), None, true));
+        assert!(!admits(&headers(&[("cf-ray", "x")]), None, true));
+        assert!(!admits(&headers(&[("x-modlix-edge", "public")]), None, true));
+        assert!(!admits(&headers(&[]), Some("t"), true));
+        assert!(!admits(&headers(&[(HEADER, "u")]), Some("t"), true));
+        assert!(admits(&headers(&[(HEADER, "t")]), Some("t"), false));
     }
 
     #[test]

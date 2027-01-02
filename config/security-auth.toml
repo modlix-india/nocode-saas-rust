@@ -45,3 +45,7 @@ routing_keys = "events1,events2,events3"
 register = true
 register_as = "SECURITY-AUTH"
 zones = ["http://localhost:8761/eureka/", "http://localhost:8762/eureka/"]
+
+[internal]
+# Local has no service token; anywhere else the standing sign-in routes need one (MODLIX__INTERNAL__SERVICE_TOKEN).
+allow_without_token = true
