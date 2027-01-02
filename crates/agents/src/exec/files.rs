@@ -115,6 +115,8 @@ pub struct Files {
 }
 
 fn failed<E: std::error::Error>(what: &str, e: E) -> AnswerError {
+    #[cfg(test)]
+    eprintln!("files bucket, {what}: {}", DisplayErrorContext(&e));
     tracing::error!(error = %DisplayErrorContext(&e), what, "files bucket");
     AnswerError::status("The files could not be reached. Try again in a moment.", 502)
 }
