@@ -1,0 +1,23 @@
+# The command line programs an agent may list. Each is built into the image (image/Dockerfile) at this version.
+# `key`: the variable the program reads its key from. It gets a stand-in; the gatekeeper puts the real sign-in on the
+# request. Programs that sign each request themselves (aws, oci) do not work this way and are left out.
+# `reads`: requests other than GET that only read.
+
+[[cli]]
+name = "gh"
+about = "GitHub's own program: repositories, issues, pull requests, releases."
+version = "2.63.2"
+host = "api.github.com"
+key = "GH_TOKEN"
+settings = ["GH_REPO"]
+reads = ["POST /graphql query"]
+
+[[cli]]
+name = "jq"
+about = "Picks and reshapes JSON."
+version = "1.7"
+
+[[cli]]
+name = "curl"
+about = "Opens the sites this agent may use."
+version = "8"

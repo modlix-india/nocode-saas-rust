@@ -28,6 +28,20 @@ pub struct AuthConfig {
     pub letsencrypt: LetsEncryptConfig,
     /// Cloudflare for SaaS custom hostnames for LIVE client URLs (security-admin).
     pub cloudflare: CloudflareConfig,
+    /// The `proxy-config` services told about changed hosts (security-admin), and the secret they read
+    /// `ssl/internal/hosts` with (security-internal).
+    pub reverse_proxies: ReverseProxiesConfig,
+    pub internal: InternalSection,
+    /// Clients' own domains looked after without anyone asking (security-admin).
+    pub domains: DomainsConfig,
+}
+
+/// `[internal]`, beside its `service_token` ([`platform::service_token`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InternalSection {
+    /// The standing sign-in routes take calls without the token when none is configured. Local only.
+    pub allow_without_token: bool,
 }
 
 /// Let's Encrypt's production directory (`[letsencrypt] directory`'s default).
@@ -79,7 +93,10 @@ impl std::fmt::Debug for LetsEncryptConfig {
 /// # security.cloudflare.zoneId.
 /// zone_id = ""
 /// # security.cloudflare.ownDomains: hosts at or under these are never registered.
-/// own_domains = ["modlix.com", "sitezump.ai", "authzump.ai", "adzump.ai", "leadzump.ai", "fincity.com"]
+/// own_domains = ["modlix.com", "sitezump.ai", "authzump.ai", "adzump.ai", "leadzump.ai", "fincity.com", "cxzump.ai"]
+/// # This environment's proxied host in the zone, sent as custom_origin_server (dev and stage).
+/// # Empty: the zone's fallback origin (prod).
+/// custom_origin = ""
 /// ```
 ///
 /// An empty token or zone leaves it off, as Java was on local, dev and stage.
@@ -89,6 +106,7 @@ pub struct CloudflareConfig {
     pub api_token: String,
     pub zone_id: String,
     pub own_domains: Vec<String>,
+    pub custom_origin: String,
 }
 
 impl Default for CloudflareConfig {
@@ -97,6 +115,7 @@ impl Default for CloudflareConfig {
             api_token: String::new(),
             zone_id: String::new(),
             own_domains: crate::admin::clients::cloudflare::OWN_DOMAINS.iter().map(|d| d.to_string()).collect(),
+            custom_origin: String::new(),
         }
     }
 }
@@ -108,7 +127,61 @@ impl std::fmt::Debug for CloudflareConfig {
             .field("api_token", &secret(&self.api_token))
             .field("zone_id", &self.zone_id)
             .field("own_domains", &self.own_domains)
+            .field("custom_origin", &self.custom_origin)
             .finish()
+    }
+}
+
+/// The reverse proxies' `proxy-config` services.
+///
+/// ```toml
+/// [reverse_proxies]
+/// # The same value as `secret` in each /etc/proxy-config.toml. A secret: MODLIX__REVERSE_PROXIES__SECRET.
+/// # Empty: nobody is told, and `ssl/internal/hosts` answers 401 to everyone.
+/// secret = ""
+///
+/// # security-admin only: a name for each, and its private address.
+/// [reverse_proxies.urls]
+/// ashburn = "http://10.0.0.10:8120"
+/// ```
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ReverseProxiesConfig {
+    pub secret: String,
+    pub urls: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for ReverseProxiesConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReverseProxiesConfig").field("secret", &secret(&self.secret)).field("urls", &self.urls).finish()
+    }
+}
+
+/// Clients' own domains: the www twin, Cloudflare, and certificates (`clients/domains.rs`).
+///
+/// ```toml
+/// [domains]
+/// # false: nothing is added, registered, looked at or issued on its own.
+/// automatic = false
+/// # What a client's DNS has to say: a www host is a CNAME to this,
+/// cname_target = "cname.modlix.com"
+/// # a bare domain an A record to the first of these (the reverse proxies' redirect IPs),
+/// redirect_addresses = []
+/// # and any other host an A record to the first of these.
+/// direct_addresses = []
+/// ```
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DomainsConfig {
+    pub automatic: bool,
+    pub cname_target: String,
+    pub redirect_addresses: Vec<String>,
+    pub direct_addresses: Vec<String>,
+}
+
+impl Default for DomainsConfig {
+    fn default() -> Self {
+        Self { automatic: false, cname_target: "cname.modlix.com".into(), redirect_addresses: Vec::new(), direct_addresses: Vec::new() }
     }
 }
 
@@ -159,6 +232,7 @@ impl Default for WalletConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
+            internal: InternalSection::default(),
             server: ServerConfig { port: 8101, ..Default::default() },
             telemetry: TelemetryConfig::default(),
             registry: RegistryConfig::default(),
@@ -175,6 +249,8 @@ impl Default for AuthConfig {
             messages: MessagesConfig::default(),
             letsencrypt: LetsEncryptConfig::default(),
             cloudflare: CloudflareConfig::default(),
+            reverse_proxies: ReverseProxiesConfig::default(),
+            domains: DomainsConfig::default(),
         }
     }
 }
@@ -284,15 +360,16 @@ mod tests {
         assert_eq!(s.subdomain_endings(), vec![".local.modlix.com", ".local.sitezump.ai"]);
         assert_eq!((c.letsencrypt.directory.as_str(), c.letsencrypt.credentials.as_str()), (LETS_ENCRYPT_DIRECTORY, ""));
         assert!(c.cloudflare.api_token.is_empty() && c.cloudflare.zone_id.is_empty());
-        assert_eq!(c.cloudflare.own_domains.len(), 6);
+        assert_eq!(c.cloudflare.own_domains.len(), 7);
     }
 
     #[test]
     fn secrets_never_print() {
         let le = LetsEncryptConfig { credentials: "{\"id\":\"zz-secret\"}".into(), ..Default::default() };
         let cf = CloudflareConfig { api_token: "zz-token".into(), zone_id: "z".into(), ..Default::default() };
-        let shown = format!("{:?}", AuthConfig { letsencrypt: le, cloudflare: cf, ..Default::default() });
-        assert!(!shown.contains("zz-secret") && !shown.contains("zz-token"), "{shown}");
+        let rp = ReverseProxiesConfig { secret: "zz-proxy".into(), ..Default::default() };
+        let shown = format!("{:?}", AuthConfig { letsencrypt: le, cloudflare: cf, reverse_proxies: rp, ..Default::default() });
+        assert!(!shown.contains("zz-secret") && !shown.contains("zz-token") && !shown.contains("zz-proxy"), "{shown}");
         assert!(shown.contains("credentials: \"<set>\"") && shown.contains("api_token: \"<set>\""));
         assert!(format!("{:?}", LetsEncryptConfig::default()).contains("<empty>"));
     }

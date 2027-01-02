@@ -275,3 +275,25 @@ async fn identity_in_a_business_family() {
     assert!(!db.identity_exists_in_client_family(None, Some(&email), None).await.unwrap(), "no business");
     assert!(!db.identity_exists_in_client_family(Some(client), Some(" "), Some("NONE")).await.unwrap(), "no identity to look for");
 }
+
+/// Standing sign-ins: every column reads back as written (the hash's collation once made it unreadable).
+#[tokio::test]
+async fn standing_sign_in_lifecycle() {
+    let Some(s) = store().await else { return };
+    let n = security::store::NewStandingSignIn {
+        user_id: 142,
+        app_code: "appbuilder".into(),
+        url_client_code: "SYSTEM".into(),
+        host: "apps.local.modlix.com".into(),
+        secret_hash: "ab".repeat(32),
+        purpose: "live test".into(),
+    };
+    let before = s.count_standing_sign_ins(142).await.unwrap();
+    let id = s.insert_standing_sign_in(&n).await.unwrap();
+    assert_eq!(s.count_standing_sign_ins(142).await.unwrap(), before + 1);
+    let row = s.standing_sign_in(id).await.unwrap().unwrap();
+    assert_eq!((row.user_id, row.app_code, row.url_client_code, row.host, row.secret_hash), (142, n.app_code, n.url_client_code, n.host, n.secret_hash));
+    s.touch_standing_sign_in(id).await.unwrap();
+    s.delete_standing_sign_in(id).await.unwrap();
+    assert!(s.standing_sign_in(id).await.unwrap().is_none());
+}
