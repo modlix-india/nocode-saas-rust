@@ -1,0 +1,45 @@
+[package]
+name = "agents"
+description = "Agents that write Python: agents-exec (what a script may do, as the person signed in) and agents-box (the sealed containers the scripts run in)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "agents-exec"
+path = "src/bin/agents-exec.rs"
+
+[[bin]]
+name = "agents-box"
+path = "src/bin/agents-box.rs"
+
+[dependencies]
+agentdef.workspace = true
+platform.workspace = true
+
+anyhow.workspace = true
+aws-sdk-s3.workspace = true
+axum.workspace = true
+base64 = "0.22"
+bytes.workspace = true
+dashmap.workspace = true
+futures.workspace = true
+hex.workspace = true
+http.workspace = true
+metrics.workspace = true
+parking_lot.workspace = true
+percent-encoding.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["preserve_order"] }
+sha2.workspace = true
+tokio.workspace = true
+toml.workspace = true
+tracing.workspace = true
+url = "2"
+
+[dev-dependencies]
+tower = { workspace = true, features = ["util"] }

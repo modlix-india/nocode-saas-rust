@@ -40,6 +40,7 @@ pub fn is_auth_route(path: &str) -> bool {
             | "/internal/makeOneTimeToken"
             | "/internal/securityContextAuthentication"
             | "/internal/tokens/cleanup"
+            | "/internal/standingSignIns"
             | "/makeOneTimeToken"
             | "/refreshToken"
             | "/revoke"
@@ -47,6 +48,7 @@ pub fn is_auth_route(path: &str) -> bool {
             | "/user/access"
             | "/verifyToken"
     ) || p.starts_with("/authenticateWithOneTimeToken/")
+        || p.starts_with("/internal/standingSignIns/")
 }
 
 /// The service-to-service paths security-internal serves: an `internal` segment, outside

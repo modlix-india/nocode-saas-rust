@@ -57,6 +57,11 @@ internal_upstream = "http://localhost:8112"
 upstreams = ["http://localhost:8114"]
 health_path = "/readyz"
 
+[pools.agents-exec]
+# Agents that write Python: called by nocode-ai only (/internal routes).
+upstreams = ["http://localhost:8115"]
+health_path = "/readyz"
+
 [pools.ai]
 upstreams = ["http://localhost:5001"]
 health_path = "/health"
@@ -247,6 +252,11 @@ id = "security-auth"
 prefix = "/api/security/internal/tokens/cleanup"
 pool = "security-auth"
 
+[[routes]]
+id = "security-auth"
+prefix = "/api/security/internal/standingSignIns"
+pool = "security-auth"
+
 # security-internal: every route the units' classifier sends there (platform::security).
 [[routes]]
 id = "security-internal"
@@ -379,6 +389,11 @@ pool = "multi-rs"
 id = "notification"
 prefix = "/api/notification"
 pool = "notification"
+
+[[routes]]
+id = "agents-exec"
+prefix = "/api/agents"
+pool = "agents-exec"
 
 [[routes]]
 id = "ai"

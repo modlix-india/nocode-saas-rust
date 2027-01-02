@@ -121,6 +121,7 @@ The gated live tests read the secrets from their environment: `eval "$(tools/loc
 Rust units listen on 81xx ports (files-serve 8103, files-manage 8104, ui-engine 8102, ui-shell
 8106, ui-editor 8107, core-exec 8105, core-scheduler 8108, core-events 8109, core-editor 8111,
 security-auth 8101, security-internal 8112, security-admin 8113, notification 8114, multi 8110,
+agents-exec 8115, agents-box 8116,
 gateway 8080 from config/gateway-rust-allrust.toml).
 
 ## Style

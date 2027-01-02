@@ -1,0 +1,37 @@
+# agents-exec on the local stack: runs an agent's scripts for the person chatting, and decides what a
+# script may do. Called by nocode-ai through the gateway on /api/agents/internal/**.
+# MODLIX__BOX__TOKEN (the secret it shares with agents-box) comes from the environment.
+
+[server]
+port = 8115
+
+[telemetry]
+log_format = "pretty"
+log_level = "info"
+environment = "local"
+
+[registry]
+register = true
+register_as = "AGENTS-EXEC"
+zones = ["http://localhost:8761/eureka/", "http://localhost:8762/eureka/"]
+
+[security]
+upstream = "http://localhost:8113"
+auth_upstream = "http://localhost:8101"
+internal_upstream = "http://localhost:8112"
+
+[internal]
+# LOCAL only: no service token is set on this stack. Everywhere else a call without it is refused.
+allow_without_token = true
+
+[core]
+upstream = "http://localhost:8105"
+
+[box]
+url = "http://localhost:8116"
+
+# The people's files (src/exec/files.rs). On this stack a MinIO of its own, not the OCI bucket; its throwaway key comes from
+# the environment: docker run -d --name agents-files -p 127.0.0.1:9100:9000 -v agents-files:/data ... (crates/agents/README.md)
+[files]
+endpoint = "http://localhost:9100"
+bucket = "local-agents"

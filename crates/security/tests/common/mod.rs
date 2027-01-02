@@ -20,6 +20,7 @@ use security::model::{App, Client, ClientHierarchy, OneTimeTokenRow, PassType, P
 use security::request::RequestInfo;
 use security::service::{Auth, Settings};
 use security::store::{
+    NewStandingSignIn, StandingSignInRow,
     IdentifierType, NamedRow, NewOneTimeToken, NewOtp, NewToken, OtpRow, PermissionRow, RoleRecord, StateRow, Store,
     UserQuery,
 };
@@ -88,6 +89,7 @@ pub struct Data {
     pub policies: Vec<(PassType, u64, u64, Policy)>,
     pub tokens: Vec<FakeToken>,
     pub otts: Vec<FakeOtt>,
+    pub standing: Vec<(u64, NewStandingSignIn)>,
     pub otps: Vec<FakeOtp>,
     pub sox: Vec<(u64, String, String)>,
     pub states: Vec<StateRow>,
@@ -598,6 +600,37 @@ impl Store for FakeStore {
             origin_app_code: o.row.origin_app_code.clone(),
             target_app_code: o.row.target_app_code.clone(),
         }))
+    }
+
+    async fn insert_standing_sign_in(&self, n: &NewStandingSignIn) -> AuthResult<u64> {
+        let mut d = self.enter("insert_standing_sign_in")?;
+        let id = next(&mut d);
+        d.standing.push((id, n.clone()));
+        Ok(id)
+    }
+
+    async fn count_standing_sign_ins(&self, user_id: u64) -> AuthResult<i64> {
+        Ok(self.enter("count_standing_sign_ins")?.standing.iter().filter(|(_, s)| s.user_id == user_id).count() as i64)
+    }
+
+    async fn standing_sign_in(&self, id: u64) -> AuthResult<Option<StandingSignInRow>> {
+        let d = self.enter("standing_sign_in")?;
+        Ok(d.standing.iter().find(|(i, _)| *i == id).map(|(_, s)| StandingSignInRow {
+            user_id: s.user_id,
+            app_code: s.app_code.clone(),
+            url_client_code: s.url_client_code.clone(),
+            host: s.host.clone(),
+            secret_hash: s.secret_hash.clone(),
+        }))
+    }
+
+    async fn touch_standing_sign_in(&self, _id: u64) -> AuthResult<()> {
+        self.enter("touch_standing_sign_in").map(|_| ())
+    }
+
+    async fn delete_standing_sign_in(&self, id: u64) -> AuthResult<()> {
+        self.enter("delete_standing_sign_in")?.standing.retain(|(i, _)| *i != id);
+        Ok(())
     }
 
     async fn insert_sox_log(&self, object_id: u64, action: &str, _object: &str, description: &str) -> AuthResult<()> {
