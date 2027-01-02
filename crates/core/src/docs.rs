@@ -129,6 +129,36 @@ pub const CONFIGURATION: Pojo = Pojo {
     parts: &[OVERRIDABLE_BASE, &[Field::new("type", K::Str, C::Copy), Field::new("value", K::Object, C::Copy)]],
 };
 
+/// `Agent` (Rust only, `crates/agentdef`): an agent of the app that writes Python. Lists are kept
+/// as they are given; a company's copy changes the wording only ([`crate::editor::agent`]).
+pub const AGENT: Pojo = Pojo {
+    name: "Agent",
+    parts: &[
+        OVERRIDABLE_BASE,
+        &[
+            Field::new("greeting", K::Str, C::Copy),
+            Field::new("starters", K::Object, C::Copy),
+            Field::new("instructions", K::Str, C::Copy),
+            Field::new("authority", K::Str, C::Copy),
+            Field::new("levels", K::Object, C::Copy),
+            Field::new("tools", K::Object, C::Copy),
+            Field::new("functions", K::Object, C::Copy),
+            Field::new("storages", K::Object, C::Copy),
+            Field::new("connections", K::Object, C::Copy),
+            Field::new("sites", K::Object, C::Copy),
+            Field::new("openInternet", K::BoxBool, C::Copy),
+            Field::new("clis", K::Object, C::Copy),
+            Field::new("search", K::BoxBool, C::Copy),
+            Field::new("files", K::BoxBool, C::Copy),
+            Field::new("memory", K::BoxBool, C::Copy),
+            Field::new("schedules", K::BoxBool, C::Copy),
+            Field::new("masked", K::Object, C::Copy),
+            Field::new("skills", K::Object, C::Copy),
+            Field::new("questions", K::Object, C::Copy),
+        ],
+    ],
+};
+
 /// `Template`.
 pub const TEMPLATE: Pojo = Pojo {
     name: "Template",
@@ -171,6 +201,7 @@ pub struct EventDefinitionDoc;
 pub struct EventActionDoc;
 pub struct AutomationDoc;
 pub struct ConfigurationDoc;
+pub struct AgentDoc;
 
 /// `Configuration`'s collection.
 pub const CONFIGURATION_COLLECTION: &str = "configuration";
@@ -297,6 +328,38 @@ impl DocType for ConfigurationDoc {
         }
         let value = extract_value(this.get("value"), base.get("value")).unwrap_or(JValue::Null);
         this.insert("value".into(), value);
+        Some(this)
+    }
+}
+
+impl DocType for AgentDoc {
+    fn object_name(&self) -> &'static str {
+        "Agent"
+    }
+    fn collection(&self) -> &'static str {
+        "agent"
+    }
+    fn pojo(&self) -> &'static Pojo {
+        &AGENT
+    }
+    /// A company's copy gives its own wording; everything the agent may do is the app's, whatever
+    /// the copy holds.
+    fn apply_override(&self, mut this: JMap, base: &JMap) -> Option<JMap> {
+        for f in agentdef::definition::FIELDS {
+            if agentdef::definition::WORDING.contains(f) {
+                fallback(&mut this, base, f);
+            } else {
+                this.insert(f.to_string(), base.get(*f).cloned().unwrap_or(JValue::Null));
+            }
+        }
+        Some(this)
+    }
+    fn extract_difference(&self, mut this: JMap, base: &JMap) -> Option<JMap> {
+        for f in agentdef::definition::FIELDS {
+            if this.get(*f) == base.get(*f) {
+                this.insert(f.to_string(), JValue::Null);
+            }
+        }
         Some(this)
     }
 }

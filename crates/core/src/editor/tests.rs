@@ -1379,11 +1379,11 @@ async fn every_draftable_core_kind_is_published_and_the_lists_are_javas() {
     let names = |l: Vec<Arc<dyn overridable::write::AnyService>>| l.iter().map(|s| s.object_name().to_string()).collect::<Vec<_>>();
     assert_eq!(
         names(e.st.publish_services()),
-        vec!["Configuration", "Storage", "Connection", "Template", "Notification", "EventDefinition", "EventAction", "Action", "Workflow", "Function", "Schema", "Filler", "Automation"]
+        vec!["Configuration", "Storage", "Connection", "Template", "Notification", "EventDefinition", "EventAction", "Action", "Workflow", "Function", "Schema", "Filler", "Automation", "Agent"]
     );
     assert_eq!(
         names(e.st.deletion_services()),
-        vec!["Action", "Template", "Storage", "Function", "Schema", "EventAction", "EventDefinition", "Filler", "Connection", "Transport", "Workflow", "Automation", "Configuration"]
+        vec!["Action", "Template", "Storage", "Function", "Schema", "EventAction", "EventDefinition", "Filler", "Connection", "Transport", "Workflow", "Automation", "Configuration", "Agent"]
     );
 }
 
@@ -1393,7 +1393,7 @@ async fn every_draftable_core_kind_is_published_and_the_lists_are_javas() {
 async fn transport_versions_and_the_app_wipe() {
     let e = env();
     let types = e.call("GET", "/api/core/transports/transportTypes", "").await;
-    assert_eq!(types.json(), JValue::Array(["Schema", "Configuration", "Storage", "Function", "Template", "EventDefinition", "EventAction", "Automation", "Filler"].iter().map(|t| s(t)).collect()));
+    assert_eq!(types.json(), JValue::Array(["Schema", "Configuration", "Storage", "Function", "Template", "EventDefinition", "EventAction", "Automation", "Agent", "Filler"].iter().map(|t| s(t)).collect()));
     let f = e.call("POST", "/api/core/functions", r#"{"appCode":"testapp","clientCode":"SYSTEM","definition":{"namespace":"Ns","name":"f"}}"#).await;
     let v = e.call("POST", &format!("/api/core/versions/{}/query", f.id()), "{}").await;
     assert_eq!(v.obj()["content"].clone().as_object().is_none(), true);
@@ -1423,7 +1423,7 @@ async fn the_index_lists_every_type_in_order() {
     let idx = e.call("GET", "/api/core/index?appCode=testapp", "").await.obj();
     assert_eq!(
         idx.keys().cloned().collect::<Vec<_>>(),
-        vec!["appCode", "clientCode", "storages", "schemas", "functions", "templates", "connections", "eventDefinitions", "eventActions", "notifications", "workflows", "actions", "automations", "configurations"]
+        vec!["appCode", "clientCode", "storages", "schemas", "functions", "templates", "connections", "eventDefinitions", "eventActions", "notifications", "workflows", "actions", "automations", "configurations", "agents"]
     );
     assert_eq!(idx["clientCode"], s(SYSTEM));
     let row = match &idx["functions"] {
@@ -2311,4 +2311,141 @@ async fn a_configuration_save_evicts_the_apps_resolved_rules() {
     e.warm(&name).await;
     assert_eq!(e.call("DELETE", &format!("/api/core/configurations/{}", c.id()), "").await.text(), "true");
     assert!(!e.is_warm(&name).await, "a delete evicts");
+}
+
+// ── Agents (Rust only) ──────────────────────────────────────────────
+
+fn agent_body(client: &str, more: &str) -> String {
+    format!(
+        r#"{{"name":"helper","appCode":"testapp","clientCode":"{client}","title":"Helper","instructions":"Help.","levels":["CLIENT"],"authority":"Authorities.X",
+            "functions":[{{"name":"Ns.read","reads":true}},{{"name":"Ns.write","title":"Write it"}}]{more}}}"#
+    )
+}
+
+#[tokio::test]
+async fn an_agent_is_checked_drafted_published_and_listed() {
+    let e = env();
+    let made = e.call("POST", "/api/core/agents", &agent_body(SYSTEM, r#","files":true,"memory":true"#)).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    assert_eq!(made.obj().get("memory"), Some(&JValue::Bool(true)));
+
+    // What could not be enforced as it reads is refused, on create and on update.
+    for (more, says) in [
+        (r#","connections":[{"name":"GOOGLE"}]"#, "title"),
+        (r#","sites":[{"host":"10.0.0.5"}]"#, "write a site"),
+        (r#","storages":[{"name":"a","colour":"red"}]"#, "unknown field"),
+        (r#","memory":true"#, "turn files on"),
+    ] {
+        let r = e.call("POST", "/api/core/agents", &agent_body(SYSTEM, more).replace("helper", "other")).await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{more}: {}", r.text());
+        assert!(r.message().contains(says), "{more}: {}", r.message());
+    }
+    let mut bad = made.obj();
+    bad.insert("levels".into(), JValue::Array(vec![]));
+    let r = e.call("PUT", &format!("/api/core/agents/{}", made.id()), &to_body(&bad)).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "{}", r.text());
+
+    // A draft may be half done; it cannot be published like that.
+    let d = e.call("PUT", &format!("/api/core/agents/{}?draft=true", made.id()), &to_body(&bad)).await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.text());
+    let p = e.call("POST", &format!("/api/core/agents/{}/publish", made.id()), "").await;
+    assert_eq!(p.status, StatusCode::BAD_REQUEST, "{}", p.text());
+    assert!(p.message().contains("levels"), "{}", p.message());
+
+    let mut draft = made.obj();
+    draft.insert("instructions".into(), s("Help more."));
+    let d = e.call("PUT", &format!("/api/core/agents/{}?draft=true", made.id()), &to_body(&draft)).await;
+    assert_eq!(d.status, StatusCode::OK, "{}", d.text());
+    assert_eq!(e.call("GET", &format!("/api/core/agents/{}", made.id()), "").await.obj().get("instructions"), Some(&s("Help.")));
+    let p = e.call("POST", &format!("/api/core/agents/{}/publish", made.id()), "").await;
+    assert_eq!(p.status, StatusCode::OK, "{}", p.text());
+    assert_eq!(p.obj().get("instructions"), Some(&s("Help more.")));
+    let v = e.call("POST", &format!("/api/core/versions/{}/query", made.id()), "{}").await;
+    assert!(v.text().contains("\"objectType\" : \"AGENT\""), "{}", v.text());
+    assert!(e.call("GET", "/api/core/index?appCode=testapp", "").await.text().contains("helper"));
+    let moved = e.call("POST", "/api/core/transports/internal/makeTransport", r#"{"appCode":"testapp","clientCode":"SYSTEM","fileType":"JSON"}"#).await;
+    assert!(moved.text().contains("\"objectType\" : \"Agent\""), "{}", moved.text());
+    assert_eq!(e.call("DELETE", &format!("/api/core/agents/{}", made.id()), "").await.text(), "true");
+}
+
+#[tokio::test]
+async fn writing_an_agent_needs_the_application_authorities() {
+    let e = env();
+    for (list, status) in [(&["Agent_CREATE", "Application_UPDATE"][..], StatusCode::FORBIDDEN), (&["Application_CREATE", "Application_READ"][..], StatusCode::OK)] {
+        let a = auths(list);
+        let r = e.send("POST", "/api/core/agents", Some(SYSTEM), &[("x-test-auth", a.as_str())], &agent_body(SYSTEM, "")).await;
+        assert_eq!(r.status, status, "{list:?}: {}", r.text());
+    }
+}
+
+#[tokio::test]
+async fn a_company_changes_an_agents_wording_and_nothing_it_may_do() {
+    let e = env();
+    e.dir.set(|a| {
+        a.chains.insert("ACME".into(), vec![SYSTEM.into(), "ACME".into()]);
+        a.write_by.insert((APP.into(), "ACME".into()), false);
+    });
+    let made = e.call("POST", "/api/core/agents", &agent_body(SYSTEM, "")).await;
+    assert_eq!(made.status, StatusCode::OK, "{}", made.text());
+    let mut copy = made.obj();
+    for f in ["id", "version", "createdAt", "createdBy", "updatedAt", "updatedBy"] {
+        copy.shift_remove(f);
+    }
+    copy.insert("clientCode".into(), s("ACME"));
+    copy.insert("baseClientCode".into(), s(SYSTEM));
+    copy.insert("greeting".into(), s("Welcome to ACME"));
+    let update = auths(&["Application_UPDATE", "Application_READ"]);
+    let h = [("x-test-auth", update.as_str())];
+
+    for (field, value) in [
+        ("functions", r#"[{"name":"Ns.salaries","reads":true}]"#),
+        ("openInternet", "true"),
+        ("authority", r#""Authorities.Logged_IN""#),
+        ("levels", r#"["CUSTOMER"]"#),
+    ] {
+        let mut more = copy.clone();
+        more.insert(field.into(), parse(value.as_bytes()).unwrap());
+        let no = e.send("POST", "/api/core/agents", Some("ACME"), &h, &to_body(&more)).await;
+        assert_eq!(no.status, StatusCode::BAD_REQUEST, "{field}: {}", no.text());
+        assert!(no.message().contains(field), "{field}: {}", no.message());
+    }
+    let own = agent_body("ACME", "").replace("helper", "mine");
+    let no = e.send("POST", "/api/core/agents", Some("ACME"), &h, &own).await;
+    assert_eq!(no.status, StatusCode::FORBIDDEN, "an agent of its own: {}", no.text());
+
+    let o = e.send("POST", "/api/core/agents", Some("ACME"), &h, &to_body(&copy)).await;
+    assert_eq!(o.status, StatusCode::OK, "{}", o.text());
+    assert_eq!(o.obj().get("greeting"), Some(&s("Welcome to ACME")));
+    assert_eq!(o.obj().get("instructions"), Some(&s("Help.")));
+    assert_eq!(o.obj().get("functions"), made.obj().get("functions"));
+    // A later change to what the app's agent may do reaches the company's copy.
+    let mut next = made.obj();
+    next.insert("functions".into(), parse(br#"[{"name":"Ns.read","reads":true}]"#).unwrap());
+    assert_eq!(e.call("PUT", &format!("/api/core/agents/{}", made.id()), &to_body(&next)).await.status, StatusCode::OK);
+    let now = e.send("GET", &format!("/api/core/agents/{}", o.id()), Some("ACME"), &h, "").await;
+    assert_eq!(now.obj().get("functions"), next.get("functions"), "{}", now.text());
+    assert_eq!(now.obj().get("greeting"), Some(&s("Welcome to ACME")));
+}
+
+#[tokio::test]
+async fn the_check_says_what_is_wrong_and_what_to_judge() {
+    let e = env();
+    let f = |name: &str, auth: &str, step: &str| {
+        format!(
+            r#"{{"appCode":"testapp","clientCode":"SYSTEM","executeAuth":"{auth}","definition":{{"namespace":"Ns","name":"{name}",
+               "steps":{{"s":{{"statementName":"s","namespace":"{}","name":"{}"}}}}}}}}"#,
+            step.rsplit_once('.').unwrap().0,
+            step.rsplit_once('.').unwrap().1
+        )
+    };
+    for body in [f("read", "Authorities.X", "Ns.inner"), f("inner", "Authorities.X", "CoreServices.Storage.Update"), f("write", "", "CoreServices.Storage.Create")] {
+        let r = e.call("POST", "/api/core/functions", &body).await;
+        assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    }
+    let r = e.call("POST", "/api/core/agents/check", &agent_body(SYSTEM, r#","storages":[{"name":"nowhere"}]"#)).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.text());
+    let text = r.text();
+    assert!(text.contains("There is no storage nowhere"), "{text}");
+    assert!(text.contains("Ns.read is marked as only reading, but it runs CoreServices.Storage.Update, through Ns.inner"), "{text}");
+    assert!(text.contains("unless the function itself checks who asks: Ns.write."), "{text}");
 }

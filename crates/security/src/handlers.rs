@@ -11,6 +11,7 @@
 //! | `GET verifyToken`, `authenticateWithOneTimeToken/{token}` | yes |
 //! | `GET internal/securityContextAuthentication`, `POST internal/tokens/cleanup` | yes |
 //! | `GET revoke`, `refreshToken`, `securityContextAuthentication` | no |
+//! | `internal/standingSignIns/**` (Rust only, `standing.rs`) | needs the service token |
 //! | `POST makeOneTimeToken`, `internal/makeOneTimeToken`, `user/access` | no |
 
 use std::collections::HashMap;
@@ -22,7 +23,7 @@ use axum::extract::{ConnectInfo, Path, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::Router;
 use platform::http::with_route;
 use serde::de::DeserializeOwned;
@@ -56,6 +57,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/security/securityContextAuthentication", get(context_external))
         .route("/api/security/user/access", post(user_access))
         .route("/api/security/internal/tokens/cleanup", post(cleanup_tokens))
+        .route("/api/security/internal/standingSignIns", post(make_standing_sign_in))
+        .route("/api/security/internal/standingSignIns/{id}", delete(drop_standing_sign_in))
+        .route("/api/security/internal/standingSignIns/{id}/signIn", post(use_standing_sign_in))
         .method_not_allowed_fallback(crate::web::method_not_allowed)
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
@@ -287,6 +291,45 @@ async fn authenticate_with_one_time_token(State(auth): State<AppState>, Path(tok
         let (info, _) = split(req).await?;
         let ca = caller(&auth, &info, false).await?;
         Ok(minted(auth.redeem_one_time_token(&token, &info, ca.user.id()).await?, true))
+    }
+    .await)
+}
+
+/// For the platform's own units alone, which show the service token.
+fn only_units(auth: &Auth, info: &RequestInfo) -> AuthResult<()> {
+    if platform::service_token::admits(&info.headers, platform::service_token::token().as_deref(), auth.settings.allow_without_service_token) {
+        return Ok(());
+    }
+    Err(AuthError::literal(StatusCode::FORBIDDEN, "SEC.UNITS_ONLY", "This route is for the platform's own services"))
+}
+
+async fn make_standing_sign_in(State(auth): State<AppState>, req: Request) -> Response {
+    respond("/api/security/internal/standingSignIns", async {
+        let (info, bytes) = split(req).await?;
+        only_units(&auth, &info)?;
+        let ca = caller(&auth, &info, true).await?;
+        Ok(json(&auth.make_standing_sign_in(&body(&bytes)?, &info, &ca).await?))
+    }
+    .await)
+}
+
+async fn use_standing_sign_in(State(auth): State<AppState>, Path(id): Path<u64>, req: Request) -> Response {
+    respond("/api/security/internal/standingSignIns/{id}/signIn", async {
+        let (info, bytes) = split(req).await?;
+        only_units(&auth, &info)?;
+        let b: crate::standing::Secret = body(&bytes)?;
+        Ok(minted(auth.use_standing_sign_in(id, &b.secret, &info).await?, false))
+    }
+    .await)
+}
+
+async fn drop_standing_sign_in(State(auth): State<AppState>, Path(id): Path<u64>, req: Request) -> Response {
+    respond("/api/security/internal/standingSignIns/{id}", async {
+        let (info, bytes) = split(req).await?;
+        only_units(&auth, &info)?;
+        let b: crate::standing::Secret = body(&bytes)?;
+        auth.drop_standing_sign_in(id, &b.secret).await?;
+        Ok(empty(StatusCode::NO_CONTENT))
     }
     .await)
 }
