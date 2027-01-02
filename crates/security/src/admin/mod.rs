@@ -104,6 +104,7 @@ pub async fn run() -> Result<()> {
     cache.spawn_eviction_listener();
     clients::reverse_proxies::spawn(&state);
     clients::domains::spawn(&state);
+    clients::certificate_ends::spawn(&state);
 
     let health = Health::new(telemetry.metrics.clone());
     health.check("mysql", move || {

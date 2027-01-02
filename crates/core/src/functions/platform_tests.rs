@@ -458,7 +458,7 @@ async fn a_definition_owned_by_another_app_is_refused_during_a_platform_action()
 /// service retired with the switch (2026-10-18).
 fn worker_calls(job: &str) -> Vec<&'static str> {
     match job {
-        "SSL_RENEWAL" => vec!["security /api/security/ssl/internal/renew-certificates?daysBeforeExpiry=3"],
+        "SSL_RENEWAL" => vec!["security /api/security/ssl/internal/renew-certificates?daysBeforeExpiry=4"],
         "TOKEN_CLEANUP" => vec!["security /api/security/internal/tokens/cleanup?unusedDays=90"],
         "SECURITY_METERING" => vec!["security /api/security/internal/billing/meter/security"],
         "CORE_METERING" => vec!["core /api/core/internal/billing/meter"],
@@ -915,9 +915,11 @@ fn the_seed_carries_the_workers_jobs_with_the_same_instants() {
         assert_eq!(job["workerJobData"], data, "{name}");
         // A metering row's job type picked the service; the function takes it as an argument.
         // BILLING_RECONCILE names the services it reconciles (the worker's four less entity-processor).
+        // SSL_RENEWAL starts a day earlier than the worker did: Grafana alerts at 3 days left.
         let data = match jtype.strip_suffix("_METERING") {
             Some(service) => json!({"service": service.to_lowercase().replace('_', "-")}),
             None if *jtype == "BILLING_RECONCILE" => json!({"services": ["security", "core", "files"]}),
+            None if *jtype == "SSL_RENEWAL" => json!({"daysBeforeExpiry": 4}),
             None => data,
         };
         assert_eq!(job["arguments"], data, "{name}");
