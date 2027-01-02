@@ -1086,3 +1086,20 @@ kirun-java).
   kirun-rust tells a missing value (Java `null`) from a JSON `null` where kirun-java does and
   fails with kirun-java's NullPointerException text and status (crmai `getUserRoles`: `t2`;
   kyc `getFilteredKycsByUserId` over GET: `value`).
+
+## Agents: a new document kind (2027-01-01, Rust only)
+
+Java has nothing like it. `Agent` (`crates/agentdef`, `crate::editor::agent`) says what one AI
+agent of an app is and may use: its wording, who may talk to it, and the functions, storages,
+connections, sites, programs and skills its scripts reach. `agents-exec` enforces it.
+
+- Collection `agent`; routes, drafts, versions, publish, transport and index as every core kind
+  (`/api/core/agents`). Who may write is who may change the app (`Application_*` and write access),
+  as for a configuration: there are no `Agent_*` authorities.
+- A definition that could not be enforced as it reads is refused on save.
+- A company's copy changes `title`, `greeting`, `starters` and `instructions` only. Everything else
+  is taken from the app's agent at every read.
+- `POST /api/core/agents/check` answers `{errors, warnings}` for a body not yet saved: names that do
+  not exist, items without an authority, a function marked as reading that runs something else.
+- `GET /api/core/internal/agents/{name}` (core-exec, guarded as every internal route) answers the
+  definition the caller's company resolves, for `agents-exec`. 404 `CORE.NO_AGENT`.
