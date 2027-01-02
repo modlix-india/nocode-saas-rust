@@ -25,8 +25,10 @@ It replaced the platform's Java services (Spring Boot, Project Reactor) in produ
 | `files` | `files-serve`, `files-manage` | Reads, uploads, folders, zips, transforms, access paths, retention and billing for files. |
 | `notification` | `notification` | In-app notifications over SSE, email and in-app sends from the queue, user preferences. |
 | `multi` | `multi` | Operations across services: object index and search, transport export and import, delete. |
+| `agents` | `agents-exec`, `agents-box` | Agents that write Python: the gatekeeper between a script and the platform, and the sealed containers the scripts run in (on a machine of their own). |
 | `platform` | | What every service shares: config, telemetry, health, errors, security client, cache eviction, upstream resolution, MySQL pool. |
 | `overridable` | | The inheritance engine: each client inherits its parent's definitions and stores only its own differences (drafts, versions, publish). |
+| `agentdef` | | What an Agent object may hold, and its checks. |
 | `appdata` | | App data storage with MongoDB and MySQL backends behind one trait, including DDL, a migration journal and drift reports. |
 | `connections` | | Outbound integrations: REST (basic, OAuth2, token functions) behind a private-target guard, email, AI chat, RabbitMQ publishers. |
 | `lighthouse-client` | | Registration and registry watch for every service. |

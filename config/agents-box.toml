@@ -1,0 +1,18 @@
+# agents-box on the local stack: the sealed containers scripts run in. On a real environment it has a
+# machine of its own, and is given its configuration there, never by Lighthouse: that machine must
+# hold no secret of ours but the one it shares with agents-exec (MODLIX__BOX__TOKEN).
+#   docker build -t modlix-agent-python:local crates/agents/image
+
+[server]
+port = 8116
+
+[telemetry]
+log_format = "pretty"
+log_level = "info"
+environment = "local"
+
+[box]
+image = "modlix-agent-python:local"
+# LOCAL only: Docker Desktop has no gVisor.
+runtime = "runc"
+allow_weak_runtime = true

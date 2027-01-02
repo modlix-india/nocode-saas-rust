@@ -1,4 +1,4 @@
-# The Rust units for stage: on a push to oci-stage (or by hand), build the images of the units it changed (of 15 units, Lighthouse and pdf-render), push
+# The Rust units for stage: on a push to oci-stage (or by hand), build the images of the units it changed (of 16 units, Lighthouse and pdf-render), push
 # ocir.../idfmutpuhiky/stage-<unit>:<sha> and :latest, then deploy them to the stage host with
 # keepup-rust.sh. The work is in rust-build-deploy.yml.
 
@@ -43,6 +43,8 @@ jobs:
       ssh_key: /home/ubuntu/keys/dev-internal.key
       deploy: true
       units: ${{ inputs.units || '' }}
+      # Agents that write Python: until this environment has its sandbox box, its secrets and its unit file in oci-config-rust.
+      without: agents-exec
     secrets:
       ocir_user: ${{ secrets.OCI_NON_PROD_DOCKER_USER_NAME }}
       ocir_token: ${{ secrets.OCI_NON_PROD_CLI_AUTH_TOKEN }}
