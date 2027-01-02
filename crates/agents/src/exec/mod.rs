@@ -5,6 +5,7 @@
 //! sign-in. That sign-in stays here: the script's requests come back on the connection to
 //! agents-box and are decided and made by [`gate`].
 
+pub mod build;
 pub mod cards;
 pub mod files;
 pub mod gate;
@@ -44,7 +45,7 @@ use crate::clis;
 use crate::protocol::{Answer, AnswerError, Fetch, Fetched, FromScript, RunRequest, Setup, BOX_TOKEN_HEADER};
 use files::{Files, FilesSection, Folder};
 use gate::Gate;
-use platform_calls::{Person, PlatformCalls, DRAFT};
+use platform_calls::{Builder, Person, PlatformCalls, DRAFT};
 
 pub const NAME: &str = "agents-exec";
 
@@ -57,6 +58,7 @@ pub struct Config {
     pub security: SecurityConfig,
     pub internal: InternalSection,
     pub core: CoreSection,
+    pub builder: BuilderSection,
     #[serde(rename = "box")]
     pub sandbox: BoxClient,
     pub files: FilesSection,
@@ -72,6 +74,7 @@ impl Default for Config {
             security: SecurityConfig::default(),
             internal: InternalSection::default(),
             core: CoreSection::default(),
+            builder: BuilderSection::default(),
             sandbox: BoxClient::default(),
             files: FilesSection::default(),
             limits: Limits::default(),
@@ -103,6 +106,23 @@ impl Default for CoreSection {
     }
 }
 
+/// The units an agent that builds apps reaches (`build.rs`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BuilderSection {
+    pub ui: UpstreamConfig,
+    pub core: UpstreamConfig,
+    pub security: UpstreamConfig,
+    pub files: UpstreamConfig,
+}
+
+impl Default for BuilderSection {
+    fn default() -> Self {
+        let at = |app: &str| UpstreamConfig::One(format!("lighthouse:{app}"));
+        Self { ui: at("UI-EDITOR"), core: at("CORE-EDITOR"), security: at("SECURITY-ADMIN"), files: at("FILES-MANAGE") }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BoxClient {
@@ -130,6 +150,15 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self { scripts: 30, calls: 500, rows: 50_000, files: 2000, changes_per_card: 100, card_seconds: 300 }
+    }
+}
+
+impl Limits {
+    /// Making a website is many small steps (build, look, correct) where a question is a few: an agent that builds
+    /// gets three times the scripts and requests.
+    fn of(&self, agent: &Agent) -> Self {
+        let more = if agent.builds.is_empty() { 1 } else { 3 };
+        Self { scripts: self.scripts * more, calls: self.calls * more, ..self.clone() }
     }
 }
 
@@ -256,9 +285,11 @@ pub type AppState = Arc<Inner>;
 
 pub fn state(cfg: Config, registry: Option<&Registry>) -> Result<AppState> {
     let core = Upstream::from_config(&cfg.core.upstream, registry)?;
+    let at = |u: &UpstreamConfig| Upstream::from_config(u, registry);
+    let builder = Builder { ui: at(&cfg.builder.ui)?, core: at(&cfg.builder.core)?, security: at(&cfg.builder.security)?, files: at(&cfg.builder.files)? };
     Ok(Arc::new(Inner {
         security: SecurityClient::from_config(&cfg.security, registry)?,
-        calls: PlatformCalls::new(core, Duration::from_secs(cfg.core.timeout_seconds.max(1)))?,
+        calls: PlatformCalls::new(core, builder, Duration::from_secs(cfg.core.timeout_seconds.max(1)))?,
         sandbox: BoxCalls { http: reqwest::Client::builder().connect_timeout(Duration::from_secs(5)).build()?, cfg: cfg.sandbox.clone() },
         files: Files::new(&cfg.files),
         live: DashMap::new(),
@@ -432,10 +463,11 @@ async fn run_script(
 async fn start(st: AppState, h: &HeaderMap, app: &str, name: &str, session: &str, script: Script) -> Result<Response, AppError> {
     let chat = st.chat(h, app, name, session).await?;
     let live = st.live(&chat.key);
-    if !live.script(&script.answer, &st.cfg.limits) {
+    let limits = st.cfg.limits.of(&chat.agent);
+    if !live.script(&script.answer, &limits) {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
-            &format!("This answer already ran {} scripts. Answer with what you have.", st.cfg.limits.scripts),
+            &format!("This answer already ran {} scripts. Answer with what you have.", limits.scripts),
         ));
     }
     live.see(script.named.iter().map(String::as_str));
@@ -463,10 +495,11 @@ async fn carry(st: AppState, chat: Chat, live: Arc<Live>, mut resp: reqwest::Res
         person: chat.person,
         calls: st.calls.clone(),
         live: live.clone(),
-        limits: st.cfg.limits.clone(),
+        limits: st.cfg.limits.of(&chat.agent),
         sandbox: st.sandbox.clone(),
         files: st.files.clone(),
         folder: chat.folder.clone(),
+        built: Mutex::default(),
         out: tx.clone(),
     });
     let mut lines = Splitter::default();

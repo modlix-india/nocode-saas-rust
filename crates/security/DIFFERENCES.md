@@ -775,6 +775,14 @@ wildcard, an uploaded one, or one without a request (the job passes over it with
 does not reach us, a `www` behind our Cloudflare, and a certificate that ended more than 30 days ago. Grafana alerts on it.
 Tests: `admin::clients::certificate_ends` (the selection: `live`, with `SECURITY_AUTH_LIVE=1`).
 
+## Host names kept for the platform (2027-01-02)
+
+Java let anyone register any free host name, also one of ours such as `cdn.modlix.com`. `[domains] restricted` lists the names
+each environment keeps (`*.x` is everything under x; empty by default). Adding a client URL, signing up with a subdomain and
+creating an app whose `<code><ending>` is on the list answer 409 `SEC.HOST_RESTRICTED`, however the name is typed. SYSTEM may
+use one for itself, not for a client. What exists is left alone.
+Tests: `config::tests::restricted_host_names`, `admin::clients::urls::restricted` (with `SECURITY_AUTH_LIVE=1`).
+
 ## Standing sign-ins (2027-01-01)
 
 Java had no way to act for a person who is away. An agent a person scheduled needs one, so that it has their rights and no

@@ -42,6 +42,10 @@ pub struct Agent {
     pub memory: bool,
     /// A person may have it do something at set times while they are away. It then runs as them.
     pub schedules: bool,
+    /// Kinds of app it may build, of [`BUILDS`]: it then reads and drafts their pages, looks and functions with the
+    /// platform's own APIs, as the person (`crates/agents` `exec/build.rs`). Saves are always drafts; creating, deleting
+    /// and publishing ask first.
+    pub builds: Vec<String>,
     /// Fields it only ever sees the last 4 characters of, whatever a function or storage answers: `pan`, `accountNumber`.
     pub masked: Vec<String>,
     pub skills: Vec<Skill>,
@@ -246,6 +250,9 @@ pub struct StorageUse {
 /// stored connections; `System` and friends are steps, not functions of the app.
 const PLATFORM_NAMESPACES: &[&str] = &["CoreServices", "System", "UIEngine"];
 
+/// The kinds of app an agent can be let build: an app's `appType`.
+pub const BUILDS: &[&str] = &["SITE", "APP"];
+
 pub fn plain(name: &str) -> bool {
     !name.is_empty() && name.len() <= 128 && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
@@ -337,6 +344,9 @@ impl Agent {
                 bail!("{}: {k} is not one of its settings", c.name);
             }
         }
+        if let Some(b) = self.builds.iter().find(|b| !BUILDS.contains(&b.as_str())) {
+            bail!("builds holds {b:?}: it is {}", BUILDS.join(" or "));
+        }
         if let Some(m) = self.masked.iter().find(|m| m.is_empty() || !m.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')) {
             bail!("masked holds {m:?}: give the names of fields, such as pan");
         }
@@ -359,7 +369,7 @@ impl Agent {
 /// The object's fields that are an agent's, besides its app and name.
 pub const FIELDS: &[&str] = &[
     "title", "greeting", "starters", "instructions", "authority", "levels", "tools", "functions", "storages", "connections", "sites", "openInternet",
-    "clis", "search", "files", "memory", "schedules", "masked", "skills", "questions",
+    "clis", "search", "files", "memory", "schedules", "builds", "masked", "skills", "questions",
 ];
 
 /// The fields a company's copy may change: what the agent says, never what it may do.
@@ -420,6 +430,7 @@ mod tests {
             ("[[clis]]\nname = 'gh'\nconnection = 'GITHUB'", "not listed"),
             ("[[clis]]\nname = 'gh'\nenv = { LD_PRELOAD = 'x' }", "not one of its settings"),
             ("memory = true", "turn files on"),
+            ("builds = ['WEBSITE']", "SITE or APP"),
             ("[[skills]]\nname = 'a'\nabout = 'b'\nscripts = { '../x.py' = '' }", "not a script name"),
             (
                 "[[functions]]\nname = 'Crm.a'\ntitle = 'A'\nrecord = [{ arg = 'id', call = 'Crm.b', with = 'id' }]",

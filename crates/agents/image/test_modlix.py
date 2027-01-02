@@ -27,6 +27,15 @@ class Queries(unittest.TestCase):
     def test_query_of_passes_through(self):
         self.assertEqual(self.query(**modlix.query_of({"a": 1}, sort="c"))["sort"], [{"property": "c", "direction": "ASC"}])
 
+    def test_a_tool_may_take_a_name_of_its_own(self):
+        sent = []
+        real, modlix._send = modlix._send, lambda op, body: sent.append((op, body))
+        try:
+            modlix.tool("update_page", name="home", browser_title="Rao Clinic")
+        finally:
+            modlix._send = real
+        self.assertEqual(sent, [("tool", {"name": "update_page", "args": {"name": "home", "browser_title": "Rao Clinic"}})])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -761,6 +761,9 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthRe
     }
     let code = entity::str_of(&entity, "appCode").unwrap_or("").to_string();
     check_subdomain_free(s, &code).await?;
+    for ending in &s.dir().subdomain_endings {
+        super::urls::check_not_restricted(s, ca, &format!("{code}{ending}"), entity::u64_of(&entity, "clientId")).await?;
+    }
     // A site counts against the owner's SiteZump plan: past a capped plan's websites (Free: one),
     // it is refused here, whichever way it was asked for (blank, template through multi, an agent).
     if entity::str_of(&entity, "appType") == Some("SITE") {
