@@ -20,6 +20,47 @@ dependencies = [
 ]
 
 [[package]]
+name = "agentdef"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "toml",
+]
+
+[[package]]
+name = "agents"
+version = "0.1.0"
+dependencies = [
+ "agentdef",
+ "anyhow",
+ "aws-sdk-s3",
+ "axum",
+ "base64 0.22.1",
+ "bytes",
+ "dashmap",
+ "futures",
+ "hex",
+ "http 1.5.0",
+ "metrics",
+ "parking_lot",
+ "percent-encoding",
+ "platform",
+ "rand 0.8.8",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "toml",
+ "tower",
+ "tracing",
+ "url",
+]
+
+[[package]]
 name = "ahash"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1138,6 +1179,7 @@ checksum = "9885fa71e26b8ab7855e2ec7cae6e9b380edff76cd052e07c683a0319d51b3a2"
 name = "core"
 version = "0.1.0"
 dependencies = [
+ "agentdef",
  "anyhow",
  "appdata",
  "async-trait",
@@ -4917,6 +4959,7 @@ dependencies = [
  "instant-acme",
  "kirun",
  "lapin",
+ "metrics",
  "parking_lot",
  "percent-encoding",
  "platform",

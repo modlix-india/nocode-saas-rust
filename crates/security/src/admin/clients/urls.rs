@@ -20,7 +20,7 @@ use serde_json::{json, Value};
 use super::cloudflare::CustomHostnames;
 use crate::web::page_of;
 use super::common::{bare, blank, cache, err, no_content, object_body, pre_authorize, Kind};
-use super::common::{FORBIDDEN_WRITE_APPLICATION_ACCESS, MANDATORY_APP_CODE, OBJECT_NOT_FOUND, URL_IS_APP_SUBDOMAIN};
+use super::common::{FORBIDDEN_WRITE_APPLICATION_ACCESS, HOST_RESTRICTED, MANDATORY_APP_CODE, OBJECT_NOT_FOUND, URL_IS_APP_SUBDOMAIN};
 use super::entity::{self, col, extra, Col, Entity, Row, CREATED_AT, CREATED_BY, ID, UPDATED_AT, UPDATED_BY};
 use crate::admin::AdminState;
 use crate::condition::{ColType, Table};
@@ -219,6 +219,21 @@ async fn check_not_an_app_subdomain(s: &AdminState, pattern: Option<&str>) -> Au
     Ok(())
 }
 
+/// A host name of ours (`[domains] restricted`, each environment has its own list) is not given
+/// out, however it is typed. SYSTEM may use one for itself, not for a client.
+pub async fn check_not_restricted(s: &AdminState, ca: &ContextAuth, host: &str, client_id: Option<u64>) -> AuthResult<()> {
+    let host = super::reverse_proxies::host_name(host);
+    let host = host.split(['/', '?', '#']).next().unwrap_or("").trim_end_matches('.');
+    let ace = super::csr::to_ace(host).unwrap_or_else(|_| host.to_string());
+    if !s.hosting.domains.cfg.is_restricted(&ace) {
+        return Ok(());
+    }
+    if ca.is_system_client() && client_id.is_some() && client_id == super::dao::system_client_id(&s.db.pool).await? {
+        return Ok(());
+    }
+    Err(err(StatusCode::CONFLICT, HOST_RESTRICTED, &[&ace]))
+}
+
 /// The caller may act on a URL of `client_id`: SYSTEM, its own client, or one it manages.
 async fn may_access(s: &AdminState, ca: &ContextAuth, client_id: Option<u64>) -> AuthResult<bool> {
     if ca.is_system_client() || client_id == Some(ca.user.client_id()) {
@@ -275,6 +290,7 @@ pub async fn create(s: &AdminState, ca: &ContextAuth, mut entity: Row) -> AuthRe
         entity.insert("clientId".into(), Value::from(ca.user.client_id()));
     }
     let target = entity::u64_of(&entity, "clientId").unwrap_or(0);
+    check_not_restricted(s, ca, entity::str_of(&entity, "urlPattern").unwrap_or(""), Some(target)).await?;
     if !client_may_use_app(s, target, entity::str_of(&entity, "appCode")).await? {
         return Err(err(StatusCode::FORBIDDEN, super::common::FORBIDDEN_CREATE, &["Client URL"]));
     }
@@ -305,6 +321,7 @@ pub async fn create_for_registration(s: &AdminState, ca: &ContextAuth, mut entit
         entity.insert("urlPattern".into(), Value::from(trim_back_slash(&p)?));
     }
     check_not_an_app_subdomain(s, entity::str_of(&entity, "urlPattern")).await?;
+    check_not_restricted(s, ca, entity::str_of(&entity, "urlPattern").unwrap_or(""), None).await?;
     entity.insert("createdBy".into(), Value::from(ca.user.id()));
     let id = entity::insert(&s.db, &CLIENT_URL, &entity).await?;
     let created = entity::read_by_id(&s.db, &CLIENT_URL, id).await?;
@@ -720,5 +737,52 @@ mod tests {
         leave_cloudflare(&CustomHostnames::unconfigured(), &live("x.test")).await;
         let seen = calls.lock().unwrap().clone();
         assert_eq!(seen, ["GET /zone/custom_hostnames?hostname=shop.example.test", "DELETE /zone/custom_hostnames/h1"]);
+    }
+}
+
+#[cfg(test)]
+mod restricted {
+    use std::sync::Arc;
+
+    use super::super::hosting::Hosting;
+    use super::super::testlive::{id_of, owner, remove_app, remove_leftovers, row, scratch_app, scratch_code, state, system};
+    use super::*;
+    use crate::admin::Admin;
+    use crate::config::DomainsConfig;
+
+    #[tokio::test]
+    async fn a_host_name_of_ours_is_not_given_out() {
+        let Some(base) = state().await else { return };
+        let cfg = DomainsConfig { restricted: ["zzkept.local.modlix.com", "zzkept.example.com", "*.zzgeo.example.com"].map(String::from).to_vec(), ..Default::default() };
+        let hosting = Arc::new(Hosting { domains: super::super::domains::Domains::new(&cfg, base.hosting.domains.lookout.clone()), ..Default::default() });
+        let s: AdminState = Arc::new(Admin { internal: base.internal.clone(), events: base.events.clone(), files: base.files.clone(), hosting });
+        let (sys, fin) = (system(&s).await, owner(&s).await);
+        remove_leftovers(&s, "zzrustkept").await;
+        let app = scratch_app(&s, &fin, json!({"appName": "ZZ Kept", "appCode": scratch_code("zzrustkept"), "appUsageType": "B2C"})).await;
+        let code = entity::str_of(&app, "appCode").unwrap().to_string();
+        let of = |pattern: &str, client: u64| row(json!({"clientId": client, "appCode": code, "urlPattern": pattern, "urlType": "LIVE"}));
+        let fin_id = fin.user.client_id();
+        let refused = |r: AuthResult<Option<Row>>| {
+            let e = r.unwrap_err();
+            assert_eq!(e.status(), StatusCode::CONFLICT, "{}", e.message());
+            assert!(e.message().ends_with("is kept for the platform. Please choose another name."), "{}", e.message());
+        };
+        for p in ["zzkept.example.com", "https://ZZkept.example.com/", "http://zzkept.example.com:8080", "zzkept.example.com/shop", "zzkept.example.com.", "a.zzgeo.example.com", "zzkept.local.modlix.com"] {
+            refused(create(&s, &fin, of(p, fin_id)).await);
+        }
+        refused(create(&s, &sys, of("zzkept.example.com", fin_id)).await);
+        refused(create_for_registration(&s, &sys, of("zzkept.example.com", fin_id)).await.map(Some));
+        // An app of that code would answer on it.
+        let e = super::super::apps::create(&s, &fin, row(json!({"appName": "ZZ Kept", "appCode": "zzkept"}))).await.unwrap_err();
+        assert_eq!((e.status(), e.message().starts_with("The address zzkept.local.modlix.com is kept")), (StatusCode::CONFLICT, true), "{}", e.message());
+
+        // SYSTEM for itself, on an app it reads; and a name that is nobody's, for anyone.
+        let mut ours = of("zzkept.example.com", 1);
+        ours.insert("appCode".into(), Value::from("appbuilder"));
+        let mine = create(&s, &sys, ours).await.unwrap().unwrap();
+        delete(&s, &sys, id_of(&mine)).await.unwrap();
+        let other = create(&s, &fin, of("zzkept-not.example.com", fin_id)).await.unwrap().unwrap();
+        delete(&s, &fin, id_of(&other)).await.unwrap();
+        remove_app(&s, &sys, id_of(&app)).await;
     }
 }

@@ -805,6 +805,15 @@ java = "url_is_app_subdomain"
 when = "Adding a client address equal to an app's platform hostname."
 audience = "signed-in"
 
+[SEC.HOST_RESTRICTED]
+status = 409
+params = ["host"]
+text = "[The address {host} is kept for the platform.|This address is kept for the platform.]"
+action = "Choose another name."
+java = "host_restricted"
+when = "Adding a client address, signing up with a subdomain or creating an app on a host name listed in [domains] restricted."
+audience = "anyone"
+
 [SEC.APP_SUBDOMAIN_TAKEN]
 status = 409
 params = ["host", "app"]

@@ -31,8 +31,17 @@ pub struct AuthConfig {
     /// The `proxy-config` services told about changed hosts (security-admin), and the secret they read
     /// `ssl/internal/hosts` with (security-internal).
     pub reverse_proxies: ReverseProxiesConfig,
+    pub internal: InternalSection,
     /// Clients' own domains looked after without anyone asking (security-admin).
     pub domains: DomainsConfig,
+}
+
+/// `[internal]`, beside its `service_token` ([`platform::service_token`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InternalSection {
+    /// The standing sign-in routes take calls without the token when none is configured. Local only.
+    pub allow_without_token: bool,
 }
 
 /// Let's Encrypt's production directory (`[letsencrypt] directory`'s default).
@@ -160,6 +169,8 @@ impl std::fmt::Debug for ReverseProxiesConfig {
 /// redirect_addresses = []
 /// # and any other host an A record to the first of these.
 /// direct_addresses = []
+/// # Host names that are ours: nobody else may use one for a site. `*.x` is everything under x.
+/// restricted = ["cname.modlix.com", "*.geo.modlix.com"]
 /// ```
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -168,11 +179,23 @@ pub struct DomainsConfig {
     pub cname_target: String,
     pub redirect_addresses: Vec<String>,
     pub direct_addresses: Vec<String>,
+    pub restricted: Vec<String>,
+}
+
+impl DomainsConfig {
+    /// Whether this host name is one of `restricted`.
+    pub fn is_restricted(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_lowercase();
+        self.restricted.iter().map(|r| r.trim().to_lowercase()).any(|r| match r.strip_prefix("*.") {
+            Some(above) => !above.is_empty() && host.strip_suffix(above).is_some_and(|h| h.ends_with('.')),
+            None => !r.is_empty() && host == r,
+        })
+    }
 }
 
 impl Default for DomainsConfig {
     fn default() -> Self {
-        Self { automatic: false, cname_target: "cname.modlix.com".into(), redirect_addresses: Vec::new(), direct_addresses: Vec::new() }
+        Self { automatic: false, cname_target: "cname.modlix.com".into(), redirect_addresses: Vec::new(), direct_addresses: Vec::new(), restricted: Vec::new() }
     }
 }
 
@@ -223,6 +246,7 @@ impl Default for WalletConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
+            internal: InternalSection::default(),
             server: ServerConfig { port: 8101, ..Default::default() },
             telemetry: TelemetryConfig::default(),
             registry: RegistryConfig::default(),
@@ -334,6 +358,18 @@ pub struct SmsConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricted_host_names() {
+        let c = DomainsConfig { restricted: ["cname.modlix.com", " *.Geo.modlix.com ", "", "*."].map(String::from).to_vec(), ..Default::default() };
+        for h in ["cname.modlix.com", "CNAME.modlix.com.", "web.geo.modlix.com", "a.b.geo.modlix.com"] {
+            assert!(c.is_restricted(h), "{h}");
+        }
+        for h in ["", ".", "geo.modlix.com", "mycname.modlix.com", "x.cname.modlix.com", "mygeo.modlix.com", "cname.modlix.com.example.com"] {
+            assert!(!c.is_restricted(h), "{h}");
+        }
+        assert!(!DomainsConfig::default().is_restricted("cname.modlix.com"), "nothing is, until an environment lists it");
+    }
 
     #[test]
     fn defaults_match_the_java_properties() {

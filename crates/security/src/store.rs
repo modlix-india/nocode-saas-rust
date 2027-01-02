@@ -96,6 +96,26 @@ pub struct NewOneTimeToken {
     pub target_app_code: Option<String>,
 }
 
+/// A `security_standing_sign_in` to write.
+#[derive(Debug, Clone)]
+pub struct NewStandingSignIn {
+    pub user_id: u64,
+    pub app_code: String,
+    pub url_client_code: String,
+    pub host: String,
+    pub secret_hash: String,
+    pub purpose: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct StandingSignInRow {
+    pub user_id: u64,
+    pub app_code: String,
+    pub url_client_code: String,
+    pub host: String,
+    pub secret_hash: String,
+}
+
 /// A `security_otp` row.
 #[derive(Debug, Clone)]
 pub struct OtpRow {
@@ -188,6 +208,13 @@ pub trait Store: Send + Sync {
     // One-time tokens
     async fn insert_one_time_token(&self, t: &NewOneTimeToken) -> AuthResult<()>;
     async fn redeem_one_time_token(&self, token: &str, max_age_minutes: i64) -> AuthResult<Option<OneTimeTokenRow>>;
+
+    // Standing sign-ins (Rust only)
+    async fn insert_standing_sign_in(&self, n: &NewStandingSignIn) -> AuthResult<u64>;
+    async fn count_standing_sign_ins(&self, user_id: u64) -> AuthResult<i64>;
+    async fn standing_sign_in(&self, id: u64) -> AuthResult<Option<StandingSignInRow>>;
+    async fn touch_standing_sign_in(&self, id: u64) -> AuthResult<()>;
+    async fn delete_standing_sign_in(&self, id: u64) -> AuthResult<()>;
 
     // Audit
     async fn insert_sox_log(&self, object_id: u64, action: &str, object: &str, description: &str) -> AuthResult<()>;

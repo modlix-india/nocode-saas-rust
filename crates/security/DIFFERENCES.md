@@ -765,3 +765,32 @@ Java only recorded a client URL; a person then asked for its certificate step by
 
 Off: none of this happens, and a new client URL is not registered with Cloudflare.
 Tests: `admin::clients::domains` (the whole way: `domains::live`, with `SECURITY_AUTH_LIVE=1`).
+
+## When certificates end is a metric (2027-01-02)
+
+Java had nothing that told of a renewal that kept failing. Every five minutes security-admin reads when the current
+certificate of each LIVE client URL ends (`clients/certificate_ends.rs`) and serves it on `/metrics` as
+`tls_certificate_expiry_timestamp_seconds{host, renewal}`: `automatic` when the nightly job renews it, `by_hand` for a
+wildcard, an uploaded one, or one without a request (the job passes over it without an error). Not reported: a domain that
+does not reach us, a `www` behind our Cloudflare, and a certificate that ended more than 30 days ago. Grafana alerts on it.
+Tests: `admin::clients::certificate_ends` (the selection: `live`, with `SECURITY_AUTH_LIVE=1`).
+
+## Host names kept for the platform (2027-01-02)
+
+Java let anyone register any free host name, also one of ours such as `cdn.modlix.com`. `[domains] restricted` lists the names
+each environment keeps (`*.x` is everything under x; empty by default). Adding a client URL, signing up with a subdomain and
+creating an app whose `<code><ending>` is on the list answer 409 `SEC.HOST_RESTRICTED`, however the name is typed. SYSTEM may
+use one for itself, not for a client. What exists is left alone.
+Tests: `config::tests::restricted_host_names`, `admin::clients::urls::restricted` (with `SECURITY_AUTH_LIVE=1`).
+
+## Standing sign-ins (2027-01-01)
+
+Java had no way to act for a person who is away. An agent a person scheduled needs one, so that it has their rights and no
+more. `security_standing_sign_in` (V97) holds a person's permission for one app at one host, with the hash of a secret the AI
+service keeps. `internal/standingSignIns` makes one (as the person), trades it for a sign-in of 30 minutes, and drops it
+(`standing.rs`).
+- All three are for our own units: without the service token they answer 403 `SEC.UNITS_ONLY`, also when a unit has no token
+  configured (`[internal] allow_without_token` opens them on a developer's machine, never to a call from the public edge).
+- It is refused for a person who is not active, whose client is not, or who has no profile in the app any more.
+- Every use is a `LOGIN` line in the SOX log, as any sign-in.
+Tests: `standing_sign_in_tests` in `tests/authentication_controller.rs`.

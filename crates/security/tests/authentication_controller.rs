@@ -441,3 +441,98 @@ mod limits {
         assert_eq!(s, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }
+
+/// `standing.rs`: the sign-in of an agent its person scheduled.
+mod standing_sign_in_tests {
+    use super::*;
+
+    const MAKE: &str = "/api/security/internal/standingSignIns";
+
+    fn harness() -> Harness {
+        harness_with(seed(), clock(), security::service::Settings { allow_without_service_token: true, ..settings() })
+    }
+
+    async fn made(h: &Harness) -> (u64, String) {
+        let t = token(h).await;
+        let (s, _, v) = call(h, request(Method::POST, MAKE, &hdrs(&with(&t)), Some(r#"{"purpose":"Every Monday"}"#))).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        (v["id"].as_u64().unwrap(), v["secret"].as_str().unwrap().to_string())
+    }
+
+    /// As the AI service asks later: nobody signed in, and a host and app that do not matter.
+    async fn sign_in(h: &Harness, id: u64, secret: &str) -> (StatusCode, Value) {
+        let elsewhere = [("X-Forwarded-Host", "evil.example.com"), ("appCode", "crm"), ("clientCode", "BUS")];
+        let (s, _, v) = call(h, request(Method::POST, &format!("{MAKE}/{id}/signIn"), &elsewhere, Some(&format!(r#"{{"secret":"{secret}"}}"#)))).await;
+        (s, v)
+    }
+
+    #[tokio::test]
+    async fn it_signs_the_person_in_where_they_were_for_half_an_hour() {
+        let h = harness();
+        let (id, secret) = made(&h).await;
+        assert!(h.store.with(|d| d.standing[0].1.secret_hash != secret), "only the hash is kept");
+        let (s, v) = sign_in(&h, id, &secret).await;
+        assert_eq!(s, StatusCode::OK, "{v}");
+        assert_eq!((&v["user"]["id"], &v["verifiedAppCode"]), (&Value::from(142), &Value::from("appbuilder")));
+        assert_eq!(v["accessTokenExpiryAt"].as_i64().unwrap() - clock().instant().timestamp(), security::standing::MINUTES * 60);
+        // The token works at the person's own host, and only there.
+        let t = v["accessToken"].as_str().unwrap();
+        let context = "/api/security/internal/securityContextAuthentication";
+        let (s, _, v) = call(&h, request(Method::GET, context, &hdrs(&with(t)), None)).await;
+        let signed_in = |v: &Value| v["isAuthenticated"].as_bool().or(v["authenticated"].as_bool());
+        assert_eq!((s, signed_in(&v)), (StatusCode::OK, Some(true)));
+        let bearer = format!("Bearer {t}");
+        let (_, _, v) = call(&h, request(Method::GET, context, &[("X-Forwarded-Host", "evil.example.com"), ("clientCode", "SYSTEM"), ("authorization", &bearer)], None)).await;
+        assert_eq!(signed_in(&v), Some(false), "nobody anywhere else");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_secret_a_dropped_one_and_an_unknown_one_are_refused_alike() {
+        let h = harness();
+        let (id, secret) = made(&h).await;
+        assert_eq!(sign_in(&h, id, "x").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(sign_in(&h, id, "").await.0, StatusCode::FORBIDDEN);
+        assert_eq!(sign_in(&h, id + 1, &secret).await.0, StatusCode::FORBIDDEN);
+        let drop = |body: String| request(Method::DELETE, &format!("{MAKE}/{id}"), &[], Some(&body));
+        assert_eq!(call(&h, drop(r#"{"secret":"x"}"#.into())).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&h, drop(format!(r#"{{"secret":"{secret}"}}"#))).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(sign_in(&h, id, &secret).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(h.store.with(|d| d.tokens.len()), 1, "only the person's own sign-in was ever made");
+    }
+
+    #[tokio::test]
+    async fn it_ends_with_the_persons_account_and_with_their_place_in_the_app() {
+        for status in ["INACTIVE", "DELETED", "PASSWORD_EXPIRED"] {
+            let h = harness();
+            let (id, secret) = made(&h).await;
+            h.store.with(|d| d.users.iter_mut().find(|u| u.id == 142).unwrap().status_code = status.into());
+            assert_eq!(sign_in(&h, id, &secret).await.0, StatusCode::FORBIDDEN, "{status}");
+        }
+        let h = harness();
+        let (id, secret) = made(&h).await;
+        h.store.with(|d| d.profile_users.retain(|(_, u)| *u != 142));
+        assert_eq!(sign_in(&h, id, &secret).await.0, StatusCode::FORBIDDEN, "no profile in the app any more");
+    }
+
+    #[tokio::test]
+    async fn only_our_own_units_reach_it_and_one_is_made_only_as_somebody() {
+        let closed = super::harness();
+        let t = token(&closed).await;
+        for (method, path) in [(Method::POST, MAKE.to_string()), (Method::POST, format!("{MAKE}/1/signIn")), (Method::DELETE, format!("{MAKE}/1"))] {
+            let (s, _, v) = call(&closed, request(method, &path, &hdrs(&with(&t)), Some(r#"{"purpose":"x","secret":"x"}"#))).await;
+            assert_eq!((s, v["code"].as_str()), (StatusCode::FORBIDDEN, Some("SEC.UNITS_ONLY")), "{path}");
+        }
+        let h = harness();
+        let (s, _, _) = call(&h, request(Method::POST, MAKE, &SYS, Some(r#"{"purpose":"x"}"#))).await;
+        assert_eq!(s, StatusCode::UNAUTHORIZED);
+        let t = token(&h).await;
+        let (s, _, _) = call(&h, request(Method::POST, MAKE, &hdrs(&with(&t)), Some(r#"{"purpose":" "}"#))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+        h.store.with(|d| {
+            let one = security::store::NewStandingSignIn { user_id: 142, app_code: "crm".into(), url_client_code: "BUS".into(), host: "h".into(), secret_hash: "x".into(), purpose: "p".into() };
+            d.standing = (0..50).map(|i| (i, one.clone())).collect();
+        });
+        let (s, _, _) = call(&h, request(Method::POST, MAKE, &hdrs(&with(&t)), Some(r#"{"purpose":"one more"}"#))).await;
+        assert_eq!(s, StatusCode::BAD_REQUEST);
+    }
+}
