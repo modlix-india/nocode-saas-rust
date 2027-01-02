@@ -19,6 +19,7 @@ name = "security-admin"
 path = "src/bin/security-admin.rs"
 
 [dependencies]
+metrics.workspace = true
 platform.workspace = true
 connections = { path = "../connections" }
 
