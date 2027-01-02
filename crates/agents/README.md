@@ -13,7 +13,7 @@ nocode-ai (chat loop) <-> agents-exec (gatekeeper, 8115) ==> agents-box (sandbox
 | Gatekeeper | `src/exec` | the person's sign-in, the keys (through `crates/connections`), the files' store, the limits |
 | Box | `src/sandbox` | docker and gVisor; no key, no sign-in, no address of ours |
 | The image | `image/` | Python, `modlix`, the approved programs (`crates/agentdef/src/clis.toml`) |
-| The machine | `machine/` | how a sandbox machine is set up: `install.sh` once, `add-box.sh` for each environment's box |
+| The machine | oci-config-rust `sandbox/` | how a sandbox machine is set up and keeps its disk free; `machine/build.sh` here builds the program for it |
 | Chat loop, trial, schedules | `nocode-ai/app/agents/configured/` | |
 
 `agents-exec` opens the connection, so the sandbox machine needs no way into our network. A chat's container stays while the

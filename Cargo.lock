@@ -4959,6 +4959,7 @@ dependencies = [
  "instant-acme",
  "kirun",
  "lapin",
+ "metrics",
  "parking_lot",
  "percent-encoding",
  "platform",

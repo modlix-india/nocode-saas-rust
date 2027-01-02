@@ -766,6 +766,15 @@ Java only recorded a client URL; a person then asked for its certificate step by
 Off: none of this happens, and a new client URL is not registered with Cloudflare.
 Tests: `admin::clients::domains` (the whole way: `domains::live`, with `SECURITY_AUTH_LIVE=1`).
 
+## When certificates end is a metric (2027-01-02)
+
+Java had nothing that told of a renewal that kept failing. Every five minutes security-admin reads when the current
+certificate of each LIVE client URL ends (`clients/certificate_ends.rs`) and serves it on `/metrics` as
+`tls_certificate_expiry_timestamp_seconds{host, renewal}`: `automatic` when the nightly job renews it, `by_hand` for a
+wildcard, an uploaded one, or one without a request (the job passes over it without an error). Not reported: a domain that
+does not reach us, a `www` behind our Cloudflare, and a certificate that ended more than 30 days ago. Grafana alerts on it.
+Tests: `admin::clients::certificate_ends` (the selection: `live`, with `SECURITY_AUTH_LIVE=1`).
+
 ## Standing sign-ins (2027-01-01)
 
 Java had no way to act for a person who is away. An agent a person scheduled needs one, so that it has their rights and no

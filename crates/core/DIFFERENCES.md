@@ -818,8 +818,9 @@ parity tools do not cover them and the unit tests run every job against fake ser
   | `CleanupTransports(service, retentionDays=90, limit=200)`: ui or core | `/api/ui/transports/internal/cleanupOlderThan`, `/api/core/transports/internal/cleanupOlderThan` |
   | `CleanupEventRuns(retentionDays=90, successRetentionDays=7, staleAfterHours=6, limit=50000)` | core `/api/core/eventRuns/internal/cleanupOlderThan` |
 
-  The defaults are the worker's code defaults; the seeded job data (SSL `daysBeforeExpiry=3`, the
-  rest equal to the defaults) is passed by the platform app's job functions (P5). `service` has
+  The defaults are the worker's code defaults; the seeded job data (SSL `daysBeforeExpiry=4`, where
+  the worker had 3, so that a renewal is tried before Grafana alerts at 3 days left; the rest equal to
+  the defaults) is passed by the platform app's job functions (P5). `service` has
   no default (the worker refused to guess) and is trimmed and lower-cased.
 - **P2 the guard.** Each runs only when `context::event_action()` is set (only core-events sets
   it, around one EventAction's tasks), that action is app `platform` and client `SYSTEM`
