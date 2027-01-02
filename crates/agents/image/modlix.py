@@ -83,6 +83,45 @@ def _one(op, name, body):
     return answer
 
 
+def api(method, path, body=None, query=None, full=False):
+    """A request to the platform's own APIs, for an agent that builds: `api("GET", "/api/ui/pages", query={"appCode": "site"})`.
+
+    Saves are always drafts. Creating, deleting and publishing ask the person first. `full=True` gives
+    {"data", "draftVersion"}. `help("api")` lists what is allowed.
+    """
+    method = method.upper()
+    answer = _one("build", f"{method} {path}", {"platform": True, "method": method, "path": path, "query": query or {}, "body": body})
+    return answer if full or isinstance(answer, Change) else answer.get("data")
+
+
+def draft(path):
+    """An object as it now stands, unpublished changes included, and its draft's version: `page, version = draft("/api/ui/pages/<id>")`."""
+    got = api("GET", path, full=True)
+    return got["data"], got["draftVersion"]
+
+
+def save_draft(path, doc, version, message=None):
+    """Saves the whole object as a draft. `version` is the one `draft` gave, so nobody else's change is undone."""
+    return api("PUT", path, doc, {"draftVersion": version or 0, "message": message})
+
+
+def upload(path, app, folder="", name=None):
+    """Makes a picture, font or video of yours public for a website or app. Gives back its address. A name already taken is refused."""
+    import base64
+
+    full = path if str(path).startswith("/") else f"/files/{path}"
+    with open(full, "rb") as f:
+        data = base64.b64encode(f.read()).decode()
+    where = "/".join(p for p in ("/api/files/static", app, folder.strip("/")) if p)
+    body = {"platform": True, "method": "POST", "path": where, "query": {"name": name or os.path.basename(full)}, "file": data}
+    return _send("build", body)["data"]["url"]
+
+
+def tool(name, /, **args):
+    """One of your own tools, from a script: gives back what it said, as text. One that asks the person cannot be called here."""
+    return _send("tool", {"name": name, "args": args})
+
+
 class connection:
     """Another company's API through one of the app's stored connections: `connection("META_API").get("/me/adaccounts")`.
 

@@ -15,6 +15,8 @@ name = "helper"
 levels = ["CLIENT"]
 search = true
 authority = "Authorities.CRM.ROLE_Deal_READ"
+builds = ["SITE"]
+tools = ["website"]
 
 masked = ["taxId"]
 
@@ -62,6 +64,8 @@ struct Seen {
     keys: Mutex<Vec<String>>,
     /// Web requests the sandbox machine was asked to make.
     fetched: Mutex<Vec<Fetch>>,
+    /// What the builder's units were asked: method, path with query, body.
+    built: Mutex<Vec<(String, String, String)>>,
     /// Each read of the agent: of its draft or not.
     agent_reads: Mutex<Vec<bool>>,
 }
@@ -81,7 +85,7 @@ async fn who(h: HeaderMap) -> Json<Value> {
         return Json(json!({ "authenticated": false }));
     }
     Json(json!({"authenticated": true, "clientCode": p[1], "clientLevelType": p[2],
-                "user": {"id": p[0].parse::<u64>().unwrap(), "stringAuthorities": [format!("Authorities.CRM.{}", p[3])]}}))
+                "user": {"id": p[0].parse::<u64>().unwrap(), "clientId": 28, "stringAuthorities": [format!("Authorities.CRM.{}", p[3])]}}))
 }
 
 /// The agent as core keeps it, with the fields every object has.
@@ -134,6 +138,26 @@ async fn core(State(seen): State<Arc<Seen>>, req: Request) -> Response {
     .into_response()
 }
 
+/// The units behind the builder screens: the website `site`, and the app `crm`, which is not one.
+async fn builder(State(seen): State<Arc<Seen>>, req: Request) -> Response {
+    let (parts, body) = req.into_parts();
+    let body = String::from_utf8_lossy(&axum::body::to_bytes(body, 1 << 20).await.unwrap()).into_owned();
+    assert!(parts.headers.get("authorization").is_some());
+    seen.built.lock().push((parts.method.to_string(), parts.uri.to_string(), body));
+    let app = |t: &str| json!({"appCode": "x", "appType": t});
+    let mut r = Json(match parts.uri.path() {
+        "/api/security/applications/appCode/site" => app("SITE"),
+        "/api/security/applications/appCode/crm" => app("APP"),
+        "/api/security/applications" => json!({"content": [app("SITE"), app("APP")]}),
+        "/api/ui/pages/p1" => json!({"id": "p1", "appCode": "site", "name": "home"}),
+        "/api/ui/pages/p2" => json!({"id": "p2", "appCode": "crm", "name": "deals"}),
+        _ => json!({"done": true}),
+    })
+    .into_response();
+    r.headers_mut().insert("x-draft-version", "4".parse().unwrap());
+    r
+}
+
 async fn box_fetch(State(seen): State<Arc<Seen>>, Json(f): Json<Fetch>) -> Json<Fetched> {
     let to = |u: &str| vec![("location".to_string(), u.to_string())];
     let (status, headers) = match f.url.as_str() {
@@ -183,6 +207,7 @@ async fn world(limits: Limits) -> World {
     let seen = Arc::new(Seen::default());
     let security = serve(Router::new().route("/api/security/internal/securityContextAuthentication", get(who))).await;
     let core_at = serve(Router::new().fallback(core).with_state(seen.clone())).await;
+    let builder_at = serve(Router::new().fallback(builder).with_state(seen.clone())).await;
     let box_at = serve(
         Router::new()
             .route("/box/sessions/{key}/run", post(box_run))
@@ -194,6 +219,10 @@ async fn world(limits: Limits) -> World {
     let cfg = Config {
         security: SecurityConfig { upstream: UpstreamConfig::One(security), ..Default::default() },
         core: CoreSection { upstream: UpstreamConfig::One(core_at), timeout_seconds: 5 },
+        builder: {
+            let at = || UpstreamConfig::One(builder_at.clone());
+            BuilderSection { ui: at(), core: at(), security: at(), files: at() }
+        },
         sandbox: BoxClient { url: box_at, token: SECRET.into() },
         internal: InternalSection { service_token: Some("unit-token".into()), allow_without_token: false },
         limits,
@@ -220,13 +249,14 @@ impl World {
     async fn run(&self, asks: Value, yes: bool) -> (Vec<Answer>, Vec<Value>, Value) {
         let mut resp = self.post(ASHA, "run", json!({"script": asks.to_string(), "answer": "a1"})).send().await.unwrap();
         assert_eq!(resp.status(), 200);
-        let (mut answers, mut cards, mut end) = (vec![], vec![], Value::Null);
+        let (mut answers, mut cards, mut saved, mut end) = (vec![], vec![], vec![], Value::Null);
         let mut s = Splitter::default();
         while let Some(c) = resp.chunk().await.unwrap() {
             s.push(&c);
             while let Some(l) = s.next_line() {
                 let v: Value = serde_json::from_slice(&l).unwrap();
                 match v["t"].as_str().unwrap() {
+                    "saved" => saved.push(v),
                     "out" => answers.push(serde_json::from_str(v["text"].as_str().unwrap()).unwrap()),
                     "card" => {
                         let r = self.post(ASHA, "reply", json!({"id": v["id"], "value": yes})).send().await.unwrap();
@@ -240,6 +270,10 @@ impl World {
                         };
                         self.post(ASHA, "reply", json!({"id": v["id"], "value": value})).send().await.unwrap();
                     }
+                    "tool" => {
+                        let value = if v["name"] == "site_check" { json!({"ok": true, "value": v["args"]}) } else { json!({"ok": false, "error": "No such tool"}) };
+                        self.post(ASHA, "reply", json!({"id": v["id"], "value": value})).send().await.unwrap();
+                    }
                     // Beside its card, as the person sees it.
                     "settled" => cards.iter_mut().find(|c| c["id"] == v["id"]).unwrap()["settled"] = json!([v["changes"], v["failed"]]),
                     "end" => end = v,
@@ -247,6 +281,7 @@ impl World {
                 }
             }
         }
+        end["saved"] = json!(saved);
         (answers, cards, end)
     }
 
@@ -277,6 +312,75 @@ async fn a_read_runs_as_the_person_without_a_card() {
     assert_eq!(h.get("x-forwarded-host").unwrap(), "crm.example.com");
     assert_eq!(h.get("appCode").unwrap(), "crm");
     assert!(h.get("x-draft").is_none());
+}
+
+fn build(method: &str, path: &str, query: Value, body: Value) -> Value {
+    json!({"op": "build", "body": {"platform": true, "method": method, "path": path, "query": query, "body": body}})
+}
+
+#[tokio::test]
+async fn a_website_is_read_and_drafted_without_a_card() {
+    let w = world(Limits::default()).await;
+    let asks = json!([
+        build("GET", "/api/ui/pages/p1", json!({}), Value::Null),
+        build("PUT", "/api/ui/pages/p1", json!({"draftVersion": 4}), json!({"appCode": "site", "name": "home"})),
+        build("GET", "/api/security/applications", json!({}), Value::Null),
+    ]);
+    let (a, cards, end) = w.run(asks, false).await;
+    assert!(a.iter().all(|a| a.ok), "{a:?}");
+    assert!(cards.is_empty());
+    assert_eq!(a[0].value["draftVersion"], 4);
+    let saved = end["saved"].as_array().unwrap();
+    assert_eq!(saved.len(), 1, "only the save is told to the chat");
+    assert_eq!((&saved[0]["app"], &saved[0]["name"], &saved[0]["draft"]), (&json!("site"), &json!("home"), &json!(true)));
+    assert_eq!(a[2].value["data"]["content"].as_array().unwrap().len(), 1, "the app that is no website is not listed");
+    let built = w.seen.built.lock();
+    assert!(built.iter().any(|b| b.1 == "/api/security/applications?appType=SITE&clientId=28"), "the list is of their own company");
+    let put: Vec<_> = built.iter().filter(|b| b.0 == "PUT").collect();
+    assert_eq!(put.len(), 1);
+    assert_eq!(put[0].1, "/api/ui/pages/p1?draft=true&draftVersion=4");
+}
+
+#[tokio::test]
+async fn another_kind_of_app_is_out_of_reach() {
+    let w = world(Limits::default()).await;
+    let asks = json!([
+        build("PUT", "/api/ui/pages/p2", json!({"draftVersion": 4}), json!({})),
+        build("GET", "/api/ui/pages/p2", json!({}), Value::Null),
+        build("GET", "/api/ui/pages", json!({"appCode": "crm"}), Value::Null),
+        build("PUT", "/api/ui/pages/p1", json!({"draftVersion": 4}), json!({"appCode": "crm"})),
+        build("DELETE", "/api/ui/pages/p2", json!({}), Value::Null),
+    ]);
+    let (a, cards, _) = w.run(asks, true).await;
+    assert!(a.iter().all(|a| !a.ok), "{a:?}");
+    assert!(said(&a[0]).contains("crm is not one of the apps") && said(&a[3]).contains("cannot be moved"));
+    assert!(cards.is_empty());
+    let built = w.seen.built.lock();
+    assert!(built.iter().all(|b| b.0 == "GET" && !b.1.contains("appCode=")), "{built:?}");
+}
+
+#[tokio::test]
+async fn deleting_and_publishing_wait_for_a_yes() {
+    let asks = json!([build("DELETE", "/api/ui/pages/p1", json!({}), Value::Null), build("POST", "/api/ui/publish/app/site", json!({}), Value::Null)]);
+    for yes in [false, true] {
+        let w = world(Limits::default()).await;
+        let (a, cards, _) = w.run(asks.clone(), yes).await;
+        assert_eq!(a.iter().filter(|a| a.ok).count(), if yes { 2 } else { 0 });
+        assert_eq!(cards[0]["changes"][0]["title"], "Delete the page, for every visitor");
+        assert_eq!(cards[0]["changes"][0]["about"], "home");
+        assert_eq!(cards.len(), 2);
+        let changed = w.seen.built.lock().iter().filter(|b| b.0 != "GET").count();
+        assert_eq!(changed, if yes { 2 } else { 0 });
+    }
+}
+
+#[tokio::test]
+async fn a_tool_of_the_chat_loop_answers_a_script() {
+    let w = world(Limits::default()).await;
+    let tool = |n: &str| json!({"op": "tool", "body": {"name": n, "args": {"app_code": "site"}}});
+    let (a, _, _) = w.run(json!([tool("site_check"), tool("rm")]), true).await;
+    assert_eq!(a[0].value, json!({"app_code": "site"}));
+    assert_eq!(said(&a[1]), "No such tool");
 }
 
 #[tokio::test]
@@ -568,7 +672,8 @@ async fn two_people_never_share_a_container() {
 
 #[tokio::test]
 async fn an_answer_has_limits_and_the_next_one_starts_afresh() {
-    let w = world(Limits { scripts: 2, calls: 3, rows: 150, ..Default::default() }).await;
+    // This agent builds websites: three times the scripts and requests, and no more rows.
+    let w = world(Limits { scripts: 1, calls: 1, rows: 150, ..Default::default() }).await;
     let q = json!({"op": "query", "body": {"storage": "tasks", "query": {"size": 100}}});
     let (a, _, end) = w.run(json!([q, q, q, q]), true).await;
     assert!(a[0].ok);
@@ -576,8 +681,18 @@ async fn an_answer_has_limits_and_the_next_one_starts_afresh() {
     assert!(said(&a[3]).contains("requests"));
     assert_eq!(end["used"]["scripts"], 1);
     w.run(json!([]), true).await;
-    let third = w.post(ASHA, "run", json!({"script": "[]", "answer": "a1"})).send().await.unwrap();
-    assert_eq!(third.status(), 429);
+    w.run(json!([]), true).await;
+    let fourth = w.post(ASHA, "run", json!({"script": "[]", "answer": "a1"})).send().await.unwrap();
+    assert_eq!(fourth.status(), 429);
     let next = w.post(ASHA, "run", json!({"script": "[]", "answer": "a2"})).send().await.unwrap();
     assert_eq!(next.status(), 200);
+}
+
+#[test]
+fn only_an_agent_that_builds_gets_the_larger_limits() {
+    let mut agent = Agent::default();
+    assert_eq!(Limits::default().of(&agent).scripts, 30);
+    agent.builds = vec!["SITE".into()];
+    let more = Limits::default().of(&agent);
+    assert_eq!((more.scripts, more.calls, more.rows), (90, 1500, 50_000));
 }

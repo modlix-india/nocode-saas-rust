@@ -17,6 +17,7 @@ use tokio::sync::mpsc;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 
+use super::build::{self, About, Build};
 use super::cards;
 use super::files::{Files, Folder};
 use super::outside::{self, Api, Site, Web};
@@ -35,6 +36,8 @@ pub struct Gate {
     pub sandbox: BoxCalls,
     pub files: Option<Files>,
     pub folder: Folder,
+    /// The apps and objects this script's builds were about, so each is looked up once.
+    pub built: parking_lot::Mutex<HashMap<String, (String, Option<String>)>>,
     /// To the chat loop: cards, searches and steps.
     pub out: mpsc::Sender<Bytes>,
 }
@@ -52,6 +55,8 @@ enum Wanted<'a> {
     Function(Change<'a>),
     Api(Api<'a>),
     Site(Site),
+    /// A request to the platform's own APIs, with its app and the object's name.
+    Build(Box<Build>, String, Option<String>),
     /// A file for the whole team, or one taken back: the words for the card, then what to do.
     Share { path: String, name: String, key: String },
     Unshare { name: String, key: String },
@@ -63,6 +68,7 @@ impl Wanted<'_> {
             Self::Function(c) => c.function.reads,
             Self::Api(a) => a.reads,
             Self::Site(s) => s.reads,
+            Self::Build(b, ..) => b.reads(),
             Self::Share { .. } | Self::Unshare { .. } => false,
         }
     }
@@ -72,6 +78,7 @@ impl Wanted<'_> {
             Self::Function(c) => c.function.title.clone(),
             Self::Api(a) => a.of.title.clone(),
             Self::Site(s) => s.host.clone(),
+            Self::Build(b, app, name) => b.card(app, name.as_deref())["title"].as_str().unwrap_or("Change the app").to_string(),
             Self::Share { .. } => "Share a file with the team".into(),
             Self::Unshare { .. } => "Stop sharing a file".into(),
         }
@@ -121,6 +128,9 @@ const QUERY_KEYS: &[&str] = &["condition", "sort", "page", "size", "eager", "eag
 /// The largest page of a storage read.
 const MAX_PAGE: i64 = 2000;
 
+/// How long a tool of the chat loop may take: copying a page or making a picture takes minutes.
+const TOOL_TIME: Duration = Duration::from_secs(600);
+
 impl Gate {
     pub async fn decide(&self, op: &str, mut body: Value) -> Decided {
         // Bringing files in and out is the runner's work, not the script's, and has limits of its own.
@@ -131,7 +141,8 @@ impl Gate {
             return Err(AnswerError::new(format!("This answer already made {} requests. Answer with what you have.", self.limits.calls)));
         }
         match op {
-            "call" | "api" => self.one(&mut body).await,
+            "call" | "api" | "build" => self.one(&mut body).await,
+            "tool" => self.tool(&mut body).await,
             "batch" => self.batch(&mut body).await,
             "query" => self.query(&mut body).await,
             "web" => self.web(body).await,
@@ -148,6 +159,12 @@ impl Gate {
     async fn wanted<'a>(&'a self, body: &mut Value) -> Result<Wanted<'a>, AnswerError> {
         if body.get("connection").is_some() {
             return Api::read(&self.agent, body).map(Wanted::Api);
+        }
+        if body.get("platform").is_some() {
+            let mut b = Build::read(&self.agent, body)?;
+            b.of_company(self.person.client_id, &self.agent.builds);
+            let (app, name) = self.built_in(&b).await?;
+            return Ok(Wanted::Build(Box::new(b), app, name));
         }
         let change = self.change(body)?;
         self.understood(&change).await?;
@@ -282,8 +299,75 @@ impl Gate {
                 Ok(value)
             }
             Wanted::Site(s) => self.open(&s.host, &s.fetch).await.map(|f| json!(f)),
+            Wanted::Build(b, app, name) => {
+                let (mut data, draft_version) = self.calls.build(&self.person, b).await?;
+                if b.about == About::Apps {
+                    build::only_kinds(&mut data, &self.agent.builds);
+                }
+                tracing::info!(app, method = b.method, path = b.path, user = self.person.user_id, "built");
+                self.saved(b, app, name.as_deref(), &data).await;
+                mask(&mut data, &self.agent.masked);
+                Ok(json!({ "data": data, "draftVersion": draft_version }))
+            }
             Wanted::Share { path, key, .. } => self.store()?.share(&self.folder, path, key).await.map(|()| Value::Null),
             Wanted::Unshare { key, .. } => self.store()?.unshare(key).await.map(|()| Value::Null),
+        }
+    }
+
+    /// Tells the chat which definition changed, so the page shown beside it is the new one.
+    async fn saved(&self, b: &Build, app: &str, name: Option<&str>, data: &Value) {
+        if b.method == "GET" || b.service == build::Service::Files {
+            return;
+        }
+        let id = data.get("id").and_then(Value::as_str).unwrap_or("");
+        let name = name.or_else(|| data.get("name").and_then(Value::as_str)).unwrap_or("");
+        let draft = b.act == build::Act::Draft;
+        let _ = self.out.send(line(&json!({ "t": "saved", "path": b.path, "method": b.method, "id": id, "name": name, "app": app, "draft": draft }))).await;
+    }
+
+    /// The app a build is about, and its object's name. Refused when the app is not of a kind this agent builds.
+    async fn built_in(&self, b: &Build) -> Result<(String, Option<String>), AnswerError> {
+        let (app, name) = match &b.about {
+            About::Apps => return Ok((String::new(), None)),
+            About::App(a) => (a.clone(), b.body.get("name").and_then(Value::as_str).map(str::to_string)),
+            About::Object { collection, id } => {
+                let key = format!("{collection}/{id}");
+                let known = self.built.lock().get(&key).cloned();
+                match known {
+                    Some(k) => k,
+                    None => {
+                        let found = self.calls.built_object(&self.person, b.service, &key).await?;
+                        self.built.lock().insert(key, found.clone());
+                        found
+                    }
+                }
+            }
+        };
+        if let Some(other) = b.body.get("appCode").and_then(Value::as_str).filter(|a| *a != app) {
+            return Err(AnswerError::status(format!("This object is {app}'s, and cannot be moved to {other}."), 400));
+        }
+        let key = format!("app {app}");
+        if !self.built.lock().contains_key(&key) {
+            let kind = self.calls.app_type(&self.person, &app).await?;
+            if !self.agent.builds.contains(&kind) {
+                return Err(AnswerError::status(format!("{app} is not one of the apps this agent may work on ({}).", self.agent.builds.join(", ")), 403));
+            }
+            self.built.lock().insert(key, (kind, None));
+        }
+        Ok((app, name))
+    }
+
+    /// One of the chat loop's own tools, run from a script. The loop decides which may be.
+    async fn tool(&self, body: &mut Value) -> Decided {
+        if self.agent.tools.is_empty() {
+            return Err(AnswerError::status("This agent has no tools besides Python.", 403));
+        }
+        let asked = json!({ "name": body["name"].take(), "args": body["args"].take() });
+        match self.ask_loop("tool", asked, TOOL_TIME).await {
+            Some(mut v) if v.get("ok").and_then(Value::as_bool) == Some(true) => Ok(v["value"].take()),
+            Some(v) => Err(AnswerError::new(v["error"].as_str().unwrap_or("The tool failed").chars().take(4000).collect::<String>())),
+            None if self.out.is_closed() => Err(AnswerError::new("Stopped")),
+            None => Err(AnswerError::status("The tool did not answer in time. Look at what it did before trying again.", 504)),
         }
     }
 
@@ -453,6 +537,7 @@ impl Gate {
                 Wanted::Function(c) => self.function_card(c, &mut looked).await,
                 Wanted::Api(a) => a.card(),
                 Wanted::Site(s) => s.card(),
+                Wanted::Build(b, app, name) => b.card(app, name.as_deref()),
                 Wanted::Share { path, name, .. } => json!({ "title": w.title(), "about": name, "details": [
                     { "label": "File", "value": path }, { "label": "Who will see it", "value": "Everyone in your company who uses this app's assistant" }] }),
                 Wanted::Unshare { name, .. } => json!({ "title": w.title(), "about": name, "details": [] }),
@@ -557,16 +642,23 @@ impl Gate {
                 "storages": self.agent.storages,
                 "connections": self.agent.connections,
                 "sites": self.agent.sites,
+                "builds": self.agent.builds,
                 "skills": self.agent.skills.iter().map(|s| json!({"name": s.name, "about": s.about})).collect::<Vec<_>>(),
             }));
         };
+        if name == "api" && !self.agent.builds.is_empty() {
+            return Ok(build::routes(&self.agent));
+        }
         if let Some(s) = self.agent.storage(name) {
             return Ok(json!(s));
         }
         if let Some(c) = self.agent.connection(name) {
             return Ok(json!(c));
         }
-        let f = self.agent.function(name).ok_or_else(|| AnswerError::status(format!("This agent may not use {name:?}."), 403))?;
+        let f = self.agent.function(name).ok_or_else(|| {
+            let tools = if self.agent.tools.is_empty() { "" } else { " What your own tools take is in your list of tools." };
+            AnswerError::status(format!("There is no {name:?} here.{tools}"), 403)
+        })?;
         let mut out = json!({ "name": f.name, "changes": !f.reads, "about": f.about });
         let signature = self.calls.signature(&self.person, name).await?;
         if let (Some(o), Value::Object(s)) = (out.as_object_mut(), signature) {
