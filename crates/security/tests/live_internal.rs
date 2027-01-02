@@ -575,6 +575,11 @@ async fn url_billing_cache_and_certificate_routes() {
     let mut bare = sys.to_vec();
     bare.push(("If-None-Match", etag.trim_matches('"').to_string()));
     assert_eq!(l.call("GET", "/ssl/internal/certificates", &bare, None).await.0, StatusCode::NOT_MODIFIED);
+    // The reverse proxies' list takes their secret and no sign-in; this unit has none set, so nobody gets it.
+    for headers in [sys.to_vec(), vec![("X-Proxy-Key", String::new())], vec![("X-Proxy-Key", "x".to_string())], vec![]] {
+        let (status, body, _) = l.call("GET", "/ssl/internal/hosts", &headers, None).await;
+        assert_eq!((status, body.as_str()), (StatusCode::UNAUTHORIZED, ""));
+    }
     // A wrong method.
     assert_eq!(l.call("POST", "/clients/internal/getClientByCode", &[], Some(json!({}))).await.0, StatusCode::METHOD_NOT_ALLOWED);
 }
