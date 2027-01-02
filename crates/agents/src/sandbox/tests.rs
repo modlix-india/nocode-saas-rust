@@ -175,13 +175,18 @@ async fn a_greedy_script_hurts_only_itself() {
 async fn waiting_for_an_answer_is_not_work_and_stop_ends_it() {
     let b = sandbox(cfg());
     let resp = b.start("import modlix\nprint(modlix.call('A.b'))").await;
-    let answering = async {
-        tokio::time::sleep(Duration::from_secs(6)).await;
-        let a = Answer { id: "1".into(), ok: true, value: json!("late"), error: None };
-        assert_eq!(answer(State(b.st.clone()), Path(b.key.clone()), Json(a)).await.status(), 204);
-    };
-    let (all, _) = tokio::join!(axum::body::to_bytes(resp.into_body(), 1 << 20), answering);
-    let all = String::from_utf8(all.unwrap().to_vec()).unwrap();
+    // Answered only once it was asked, however slow the machine is, and then later than a script may work.
+    let mut body = resp.into_body().into_data_stream();
+    let (mut all, mut asked) = (String::new(), false);
+    while let Some(chunk) = futures::StreamExt::next(&mut body).await {
+        all.push_str(std::str::from_utf8(&chunk.unwrap()).unwrap());
+        if !asked && all.contains("\"A.b\"") {
+            asked = true;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let a = Answer { id: "1".into(), ok: true, value: json!("late"), error: None };
+            assert_eq!(answer(State(b.st.clone()), Path(b.key.clone()), Json(a)).await.status(), 204);
+        }
+    }
     assert!(all.contains("late") && all.contains("\"ok\":true"), "{all}");
 
     let resp = b.start("import time\ntime.sleep(100)").await;

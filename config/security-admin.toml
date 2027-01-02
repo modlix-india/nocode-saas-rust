@@ -75,6 +75,8 @@ directory = "https://acme-v02.api.letsencrypt.org/directory"
 [domains]
 # Clients' own domains looked after without anyone asking: off locally.
 automatic = false
+# Host names that are ours: nobody else may use one. Each environment has its own list.
+restricted = ["local.modlix.com", "local.sitezump.ai", "cdn-local.modlix.com", "cname.modlix.com", "origin.modlix.com", "*.geo.modlix.com"]
 
 [reverse_proxies]
 # proxy-config on each reverse proxy is told about changed hosts: off locally (no secret, no addresses).
