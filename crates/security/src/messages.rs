@@ -101,6 +101,7 @@ pub fn template(key: &str) -> &'static str {
         "subdomain_already_exists" => r#"Subdomain already exists"#,
         "url_is_app_subdomain" => r#"$ is the platform hostname of the application $ and is already served on it. Pick another hostname."#,
         "app_subdomain_taken" => r#"The hostname $ is already registered to another client, so an application with the code $ could not be reached on it. Pick another application code."#,
+        "host_restricted" => r#"The address $ is kept for the platform. Please choose another name."#,
         "app_dependency_same_app_code" => r#"Application dependency cannot be same as the application code or empty"#,
         "active_inactive_error" => r#"selected $ doesn't have access to change status code"#,
         "hierarchy_error" => r#"Logged in user doesn't have access to change the password"#,
