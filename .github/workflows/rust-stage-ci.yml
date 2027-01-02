@@ -43,8 +43,6 @@ jobs:
       ssh_key: /home/ubuntu/keys/dev-internal.key
       deploy: true
       units: ${{ inputs.units || '' }}
-      # Agents that write Python: until this environment has its sandbox box, its secrets and its unit file in oci-config-rust.
-      without: agents-exec
     secrets:
       ocir_user: ${{ secrets.OCI_NON_PROD_DOCKER_USER_NAME }}
       ocir_token: ${{ secrets.OCI_NON_PROD_CLI_AUTH_TOKEN }}
