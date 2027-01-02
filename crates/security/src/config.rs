@@ -31,8 +31,17 @@ pub struct AuthConfig {
     /// The `proxy-config` services told about changed hosts (security-admin), and the secret they read
     /// `ssl/internal/hosts` with (security-internal).
     pub reverse_proxies: ReverseProxiesConfig,
+    pub internal: InternalSection,
     /// Clients' own domains looked after without anyone asking (security-admin).
     pub domains: DomainsConfig,
+}
+
+/// `[internal]`, beside its `service_token` ([`platform::service_token`]).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InternalSection {
+    /// The standing sign-in routes take calls without the token when none is configured. Local only.
+    pub allow_without_token: bool,
 }
 
 /// Let's Encrypt's production directory (`[letsencrypt] directory`'s default).
@@ -223,6 +232,7 @@ impl Default for WalletConfig {
 impl Default for AuthConfig {
     fn default() -> Self {
         Self {
+            internal: InternalSection::default(),
             server: ServerConfig { port: 8101, ..Default::default() },
             telemetry: TelemetryConfig::default(),
             registry: RegistryConfig::default(),

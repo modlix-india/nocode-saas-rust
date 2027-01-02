@@ -45,7 +45,7 @@ units = [
   "files-serve", "files-manage",
   "core-exec", "core-editor", "core-events", "core-scheduler",
   "ui-engine", "ui-shell", "ui-editor",
-  "multi", "notification",
+  "multi", "notification", "agents-exec",
 ]
 apps = ["ai", "ssr"]
 files = { "gateway-rust" = "gateway-rust-allrust.toml" }

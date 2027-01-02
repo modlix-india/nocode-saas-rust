@@ -765,3 +765,15 @@ Java only recorded a client URL; a person then asked for its certificate step by
 
 Off: none of this happens, and a new client URL is not registered with Cloudflare.
 Tests: `admin::clients::domains` (the whole way: `domains::live`, with `SECURITY_AUTH_LIVE=1`).
+
+## Standing sign-ins (2027-01-01)
+
+Java had no way to act for a person who is away. An agent a person scheduled needs one, so that it has their rights and no
+more. `security_standing_sign_in` (V97) holds a person's permission for one app at one host, with the hash of a secret the AI
+service keeps. `internal/standingSignIns` makes one (as the person), trades it for a sign-in of 30 minutes, and drops it
+(`standing.rs`).
+- All three are for our own units: without the service token they answer 403 `SEC.UNITS_ONLY`, also when a unit has no token
+  configured (`[internal] allow_without_token` opens them on a developer's machine, never to a call from the public edge).
+- It is refused for a person who is not active, whose client is not, or who has no profile in the app any more.
+- Every use is a `LOGIN` line in the SOX log, as any sign-in.
+Tests: `standing_sign_in_tests` in `tests/authentication_controller.rs`.

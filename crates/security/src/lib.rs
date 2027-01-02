@@ -35,6 +35,7 @@ pub mod otp;
 pub mod request;
 pub mod service;
 pub mod signin;
+pub mod standing;
 pub mod spring;
 pub mod store;
 pub mod timezone;
@@ -80,6 +81,7 @@ pub fn build(cfg: &AuthConfig, pool: sqlx::MySqlPool, cache: CacheService) -> Ar
             refresh_minutes: cfg.jwt.refresh_minutes,
             app_code_suffix: cfg.security.app_code_suffix.clone(),
             one_time_token_max_age_minutes: cfg.security.one_time_token_max_age_minutes,
+            allow_without_service_token: cfg.internal.allow_without_token,
         },
         clock: Clock::system(),
         events,
