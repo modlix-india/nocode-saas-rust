@@ -180,6 +180,8 @@ async fn purge(s: &AdminState, ca: &ContextAuth, kind: Kind, key: &str, dry_run:
     // The purged users' signed-in contexts, evicted one by one after the commit (evicting the
     // whole token cache on every purge would make every signed-in user re-authenticate).
     let tokens = token_strings(&mut tx, &users).await?;
+    let url_ids: Vec<u64> = found.get("security_client_url").map(|m| m.keys().copied().collect()).unwrap_or_default();
+    let urls = super::urls::patterns_of(&mut tx, &url_ids).await?;
     delete_found(&mut tx, &found).await?;
     tx.commit().await?;
 
@@ -190,6 +192,7 @@ async fn purge(s: &AdminState, ca: &ContextAuth, kind: Kind, key: &str, dry_run:
     };
     sox(&s.db, Some(id), what.0, action::DELETE, what.1, by);
     evict(s, kind, id, &code, &profiles, &tokens).await;
+    super::urls::gone(s, &urls).await;
     tracing::info!(kind = kind.label(), id, code, rows = counts.values().sum::<usize>(), "purged");
     Ok(report(kind, id, &code, false, &counts))
 }
