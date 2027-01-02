@@ -16,6 +16,9 @@ members = [
     "crates/notification",
     "crates/lighthouse-client",
     "crates/lighthouse",
+    "crates/proxy-config",
+    "crates/agentdef",
+    "crates/agents",
 ]
 
 [workspace.package]
@@ -26,6 +29,7 @@ rust-version = "1.85"
 
 [workspace.dependencies]
 platform = { path = "crates/platform" }
+agentdef = { path = "crates/agentdef" }
 lighthouse-client = { path = "crates/lighthouse-client" }
 
 anyhow = "1"

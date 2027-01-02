@@ -310,7 +310,7 @@ fi
 # to keep as much as the server's. Keep these lists in step with each service's
 # getServieMap(). Folders not listed here are applied last, sorted.
 TYPE_ORDER_ui="Application Page Style Theme Function Schema Filler URIPath"
-TYPE_ORDER_core="Schema Configuration Storage Function Template EventDefinition EventAction Filler"
+TYPE_ORDER_core="Schema Configuration Storage Function Template EventDefinition EventAction Automation Agent Filler"
 
 FAILED_LIST=""
 

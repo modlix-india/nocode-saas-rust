@@ -27,6 +27,7 @@ name = "core-editor"
 path = "src/bin/core-editor.rs"
 
 [dependencies]
+agentdef.workspace = true
 platform = { workspace = true, features = ["mongo"] }
 overridable = { path = "../overridable" }
 appdata = { path = "../appdata" }

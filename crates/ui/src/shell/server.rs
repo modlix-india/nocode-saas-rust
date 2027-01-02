@@ -232,6 +232,9 @@ pub fn router(state: ShellState) -> Router {
         .route("/api/manifest/manifest.json", with_rest(get(manifest), &g))
         .route("/apiDocs", with_rest(get(api_docs), &g))
         .route("/.well-known/acme-challenge/{token}", with_rest(get(acme), &g))
+        // The same answers for Cloudflare and its certificate authorities (security's `domains.rs`).
+        .route("/.well-known/pki-validation/{token}", with_rest(get(acme), &g))
+        .route("/.well-known/cf-custom-hostname-challenge/{token}", with_rest(get(acme), &g))
         .route("/hassso", with_rest(get(hassso), &g))
         // Rust only: the discovery files (`discovery`).
         .route("/robots.txt", with_rest(get(discovery::robots), &g))
