@@ -11,11 +11,13 @@ pub mod activities;
 pub mod app_reg;
 pub mod app_routes;
 pub mod apps;
+pub mod reverse_proxies;
 pub mod client_admin;
 pub mod cloudflare;
 pub mod common;
 pub mod csr;
 pub mod dao;
+pub mod domains;
 pub mod entity;
 pub mod guard;
 pub mod hosting;
@@ -44,6 +46,7 @@ pub fn router() -> Router<AdminState> {
         .merge(app_reg::router())
         .merge(integrations::router())
         .merge(ssl::router())
+        .merge(domains::router())
         .merge(registration::router())
         .merge(register::router())
         .merge(purge::router())
