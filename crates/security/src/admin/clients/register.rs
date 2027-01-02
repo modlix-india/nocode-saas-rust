@@ -593,7 +593,7 @@ pub async fn valid_client_code(s: &AdminState, name: &str) -> AuthResult<String>
 
 /// `checkSubDomainAvailability(subDomain, suffix, isBusinessClient)`: the full host a business
 /// client asks for, `""` when it asks for none.
-async fn check_subdomain(s: &AdminState, r: &RegRequest) -> AuthResult<String> {
+async fn check_subdomain(s: &AdminState, ca: &ContextAuth, r: &RegRequest) -> AuthResult<String> {
     let Some(sub) = non_blank(&r.sub_domain).filter(|_| r.business_client) else { return Ok(String::new()) };
     let endings = &s.dir().subdomain_endings;
     let suffix = match non_blank(&r.sub_domain_suffix) {
@@ -602,6 +602,7 @@ async fn check_subdomain(s: &AdminState, r: &RegRequest) -> AuthResult<String> {
         Some(x) => return Err(err(StatusCode::FORBIDDEN, SUBDOMAIN_SUFFIX_FORBIDDEN, &[x])),
     };
     let full = format!("{sub}{}{suffix}", if suffix.starts_with('.') { "" } else { "." });
+    super::urls::check_not_restricted(s, ca, &full, None).await?;
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM security_client_url WHERE URL_PATTERN = ? LIMIT 1").bind(&full).fetch_one(&s.db.pool).await?;
     let free = n == 0 && s.dir().app_by_code(sub).await?.is_none();
     if !free {
@@ -658,7 +659,7 @@ async fn pre_register_check(s: &AdminState, ca: &ContextAuth, r: &mut RegRequest
     check_usage_type(app.app_usage_type.as_deref(), level, r.business_client)?;
     // Read and not used, as in Java.
     app_prop(s, ca, lif, Some(app.id), None, URL_SUFFIX).await?;
-    Ok(Some(check_subdomain(s, r).await?))
+    Ok(Some(check_subdomain(s, ca, r).await?))
 }
 
 /// `verifyClient`: no OTP needed when the app does not verify or the caller may create clients.

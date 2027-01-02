@@ -25,6 +25,12 @@ chat is active, and closes after 30 quiet minutes or when the chat is deleted.
 - A function not marked `reads` shows a card first. What a card says comes from the definition and the real arguments, never from
   the script (`cards.rs`).
 - `masked` fields: whatever a function or storage answers, the script gets the last 4 characters, and it may not select, group or sort by them.
+- `builds` (`SITE`, `APP`): the agent may also read and draft the definitions of those kinds of app (`build.rs`, `modlix.api`). Only
+  the routes listed there, only apps of the person's own company, and as that person. Every save is a draft, whatever the script
+  says; creating, deleting, throwing a draft away and publishing ask on a card. Uploads are pictures, fonts and videos, never over
+  a file that exists.
+  An agent that builds gets three times the scripts and requests per answer (`Limits::of`): a website is many small steps.
+- A script may call the chat loop's own tools (`modlix.tool`), except the ones that ask on a card.
 - Sites: only listed ones, through the gatekeeper's proxy; private addresses never (`outside.rs`).
 - Files: `/files/session`, `/files/user`, `/files/team`, each person's own, in a private bucket (`files.rs`). The machine never sees
   the bucket.

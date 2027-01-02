@@ -152,6 +152,7 @@ pub const AGENT: Pojo = Pojo {
             Field::new("files", K::BoxBool, C::Copy),
             Field::new("memory", K::BoxBool, C::Copy),
             Field::new("schedules", K::BoxBool, C::Copy),
+            Field::new("builds", K::Object, C::Copy),
             Field::new("masked", K::Object, C::Copy),
             Field::new("skills", K::Object, C::Copy),
             Field::new("questions", K::Object, C::Copy),

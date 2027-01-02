@@ -9,6 +9,7 @@ use platform::security::{CallerContext, ContextAuthentication};
 use platform::upstream::Upstream;
 use serde_json::{json, Map, Value};
 
+use super::build::{Build, Service};
 use crate::protocol::AnswerError;
 
 pub const DRAFT: &str = "x-draft";
@@ -18,13 +19,14 @@ pub struct Person {
     caller: CallerContext,
     pub user_id: u64,
     pub client_code: String,
+    pub client_id: u64,
     /// The app's draft surface, as the gateway marks a request to a draft address.
     draft: bool,
 }
 
 impl Person {
     pub fn new(caller: CallerContext, auth: &ContextAuthentication, draft: bool) -> Self {
-        Self { user_id: auth.user.id, client_code: auth.client_code().to_string(), caller, draft }
+        Self { user_id: auth.user.id, client_code: auth.client_code().to_string(), client_id: auth.user.client_id, caller, draft }
     }
 
     fn sign(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
@@ -42,11 +44,35 @@ impl Person {
 pub struct PlatformCalls {
     http: reqwest::Client,
     core: Upstream,
+    builder: Builder,
     inputs: Arc<DashMap<String, KnownInputs>>,
+}
+
+/// The units behind the builder screens.
+#[derive(Clone)]
+pub struct Builder {
+    pub ui: Upstream,
+    pub core: Upstream,
+    pub security: Upstream,
+    pub files: Upstream,
+}
+
+impl Builder {
+    fn of(&self, s: Service) -> &Upstream {
+        match s {
+            Service::Ui => &self.ui,
+            Service::Core => &self.core,
+            Service::Security => &self.security,
+            Service::Files => &self.files,
+        }
+    }
 }
 
 /// A function's argument names, and when they were read.
 type KnownInputs = (Instant, Arc<Vec<String>>);
+
+/// A server that is gone is given up on soon, and the next one asked (`Upstream::send`): the system's own wait is over a minute.
+const CONNECT: Duration = Duration::from_secs(3);
 
 /// How long a function's argument names are kept.
 const INPUTS_KEPT: Duration = Duration::from_secs(300);
@@ -57,8 +83,48 @@ fn unreachable_core(e: anyhow::Error) -> AnswerError {
 }
 
 impl PlatformCalls {
-    pub fn new(core: Upstream, timeout: Duration) -> Result<Self> {
-        Ok(Self { http: reqwest::Client::builder().timeout(timeout).build()?, core, inputs: Arc::default() })
+    pub fn new(core: Upstream, builder: Builder, timeout: Duration) -> Result<Self> {
+        Ok(Self { http: reqwest::Client::builder().timeout(timeout).connect_timeout(CONNECT).build()?, core, builder, inputs: Arc::default() })
+    }
+
+    /// A checked request to the platform's own APIs: its answer, and the version of the draft it is about.
+    pub async fn build(&self, person: &Person, b: &Build) -> Result<(Value, Option<i64>), AnswerError> {
+        let method = reqwest::Method::from_bytes(b.method.as_bytes()).map_err(|_| AnswerError::new("Not a method"))?;
+        let form = b.file.as_ref().map(|f| f.form());
+        let resp = self
+            .builder
+            .of(b.service)
+            .send(&b.path, |base| {
+                let rb = person.sign(self.http.request(method.clone(), format!("{base}{}", b.path)).query(&b.query));
+                match (&form, &b.body) {
+                    (Some((kind, body)), _) => rb.header("content-type", kind).body(body.clone()),
+                    (None, Value::Null) if b.method == "GET" || b.method == "DELETE" => rb,
+                    (None, body) => rb.json(body),
+                }
+            })
+            .await
+            .map_err(unreachable_core)?;
+        let version = resp.headers().get("x-draft-version").and_then(|v| v.to_str().ok()?.parse().ok());
+        Ok((self.json(resp).await?, version))
+    }
+
+    async fn built_read(&self, person: &Person, s: Service, path: &str, draft: bool) -> Result<Value, AnswerError> {
+        let query: &[(&str, &str)] = if draft { &[("draft", "true")] } else { &[] };
+        let resp = self.builder.of(s).send(path, |base| person.sign(self.http.get(format!("{base}{path}")).query(query))).await.map_err(unreachable_core)?;
+        self.json(resp).await
+    }
+
+    /// The app an object is kept under, and its name.
+    pub async fn built_object(&self, person: &Person, s: Service, path: &str) -> Result<(String, Option<String>), AnswerError> {
+        let found = self.built_read(person, s, path, true).await?;
+        let text = |k: &str| found.get(k).and_then(Value::as_str).map(str::to_string);
+        text("appCode").map(|a| (a, text("name"))).ok_or_else(|| AnswerError::status("There is no such object, or this person may not see it.", 404))
+    }
+
+    /// The `appType` of an app this person may see; blank when it has none.
+    pub async fn app_type(&self, person: &Person, app: &str) -> Result<String, AnswerError> {
+        let found = self.built_read(person, Service::Security, &format!("/api/security/applications/appCode/{app}"), false).await?;
+        Ok(found.get("appType").and_then(Value::as_str).unwrap_or("").to_string())
     }
 
     async fn json(&self, resp: reqwest::Response) -> Result<Value, AnswerError> {
