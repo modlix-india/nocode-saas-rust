@@ -8,11 +8,15 @@
 //!   authority answer 500 `lets_encrypt_credentials` before changing anything.
 //! - `[cloudflare] api_token` or `zone_id` empty: an unconfigured [`CustomHostnames`] that
 //!   calls nothing.
+//! - `[domains] automatic` off: client domains are not looked after (`domains.rs`).
+//! - `[reverse_proxies]` without a secret or an address: nobody is told about a changed host.
 
 use std::sync::Arc;
 
 use super::acme::LetsEncrypt;
+use super::reverse_proxies::ReverseProxies;
 use super::cloudflare::CustomHostnames;
+use super::domains::{Domains, Network};
 use super::csr::RsaCsr;
 use super::ssl::{Acme, CertCrypto, Ssl, Unavailable};
 use crate::config::AuthConfig;
@@ -21,12 +25,20 @@ pub struct Hosting {
     pub acme: Arc<dyn Acme>,
     pub crypto: Arc<dyn CertCrypto>,
     pub cloudflare: CustomHostnames,
+    pub proxies: ReverseProxies,
+    pub domains: Domains,
 }
 
 /// No authority, no Cloudflare: what a unit without either section runs with.
 impl Default for Hosting {
     fn default() -> Self {
-        Self { acme: Arc::new(Unavailable), crypto: Arc::new(RsaCsr), cloudflare: CustomHostnames::unconfigured() }
+        Self {
+            acme: Arc::new(Unavailable),
+            crypto: Arc::new(RsaCsr),
+            cloudflare: CustomHostnames::unconfigured(),
+            proxies: ReverseProxies::from_config(&Default::default()),
+            domains: Domains::new(&Default::default(), Arc::new(Network)),
+        }
     }
 }
 
@@ -48,7 +60,13 @@ impl Hosting {
         if !cloudflare.is_configured() {
             tracing::info!("no [cloudflare] api_token and zone_id: LIVE client URLs are not registered as custom hostnames");
         }
-        Ok(Self { acme, crypto: Arc::new(RsaCsr), cloudflare })
+        Ok(Self {
+            acme,
+            crypto: Arc::new(RsaCsr),
+            cloudflare,
+            proxies: ReverseProxies::from_config(&cfg.reverse_proxies),
+            domains: Domains::new(&cfg.domains, Arc::new(Network)),
+        })
     }
 
     /// What the SSL routes run with.

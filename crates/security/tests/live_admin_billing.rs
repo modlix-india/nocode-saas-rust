@@ -373,7 +373,7 @@ impl BillingStore for TxStore {
 
 /// security-internal over the rolled-back store.
 fn tx_internal(l: &Live, store: &Arc<TxStore>) -> Internal {
-    Internal { auth: l.internal.auth.clone(), db: l.internal.db.clone(), billing: store.clone(), wallet_events: l.internal.wallet_events.clone() }
+    Internal { auth: l.internal.auth.clone(), db: l.internal.db.clone(), billing: store.clone(), wallet_events: l.internal.wallet_events.clone() , proxy_secret: String::new()}
 }
 
 #[derive(Default)]
