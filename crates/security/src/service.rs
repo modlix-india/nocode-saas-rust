@@ -23,6 +23,9 @@ pub struct Settings {
     pub app_code_suffix: String,
     /// `security.oneTimeToken.maxAgeMinutes`.
     pub one_time_token_max_age_minutes: i64,
+    /// `[internal] allow_without_token`: the standing sign-in routes take calls without the service token when none is
+    /// configured. A developer's own machine only.
+    pub allow_without_service_token: bool,
 }
 
 impl Default for Settings {
@@ -34,6 +37,7 @@ impl Default for Settings {
             refresh_minutes: 10,
             app_code_suffix: String::new(),
             one_time_token_max_age_minutes: 5,
+            allow_without_service_token: false,
         }
     }
 }

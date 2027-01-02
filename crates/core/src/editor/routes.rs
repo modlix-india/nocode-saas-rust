@@ -52,6 +52,8 @@ pub struct CoreEditor {
     pub automations: OverridableService<CoreKind>,
     /// Rust only (LZT-2828): [`crate::configuration`].
     pub configurations: OverridableService<CoreKind>,
+    /// Rust only: `crates/agentdef`.
+    pub agents: OverridableService<CoreKind>,
     pub fillers: OverridableService<Filler>,
     pub transports: Arc<TransportService>,
     pub storage: Arc<StorageOps>,
@@ -92,6 +94,7 @@ impl CoreEditor {
             Self::any(&self.schemas),
             Arc::new(self.fillers.clone()),
             Self::any(&self.automations),
+            Self::any(&self.agents),
         ]
     }
 
@@ -112,13 +115,14 @@ impl CoreEditor {
             Self::any(&self.workflows),
             Self::any(&self.automations),
             Self::any(&self.configurations),
+            Self::any(&self.agents),
         ]
     }
 
     /// core's `TransportService`, in import order: schema, storage, function, template,
     /// eventDefinition, eventAction, filler (no connection, notification, action or workflow).
     /// Configurations (Rust only) go in before the storages that name their privacy rules;
-    /// automations (Rust only) follow the events and functions they name.
+    /// automations and agents (Rust only) follow the events and functions they name.
     #[allow(clippy::too_many_arguments)]
     pub fn transport_services(
         schemas: &OverridableService<CoreKind>,
@@ -129,6 +133,7 @@ impl CoreEditor {
         event_definitions: &OverridableService<CoreKind>,
         event_actions: &OverridableService<CoreKind>,
         automations: &OverridableService<CoreKind>,
+        agents: &OverridableService<CoreKind>,
         fillers: &OverridableService<Filler>,
     ) -> Vec<Arc<dyn AnyService>> {
         vec![
@@ -140,12 +145,13 @@ impl CoreEditor {
             Self::any(event_definitions),
             Self::any(event_actions),
             Self::any(automations),
+            Self::any(agents),
             Arc::new(fillers.clone()),
         ]
     }
 
     /// `CoreIndexService`'s sources, in order.
-    fn index_sources(&self) -> [(&'static str, &OverridableService<CoreKind>); 12] {
+    fn index_sources(&self) -> [(&'static str, &OverridableService<CoreKind>); 13] {
         [
             ("storages", &self.storages),
             ("schemas", &self.schemas),
@@ -159,6 +165,7 @@ impl CoreEditor {
             ("actions", &self.actions),
             ("automations", &self.automations),
             ("configurations", &self.configurations),
+            ("agents", &self.agents),
         ]
     }
 }
@@ -180,6 +187,7 @@ pub fn router(st: St) -> Router {
         .merge(lib::overridable_router("/api/core/workflow/actions", st.actions.clone(), callers.clone()))
         .merge(lib::overridable_router("/api/core/automations", st.automations.clone(), callers.clone()))
         .merge(lib::overridable_router("/api/core/configurations", st.configurations.clone(), callers.clone()))
+        .merge(lib::overridable_router("/api/core/agents", st.agents.clone(), callers.clone()))
         .merge(lib::overridable_router("/api/core/filler", st.fillers.clone(), callers.clone()))
         .merge(lib::transport_router("/api/core/transports", st.transports.clone(), callers.clone()))
         .merge(lib::version_router("/api/core/versions", st.cx.versions.clone(), callers.clone()))
@@ -196,6 +204,7 @@ fn own_routes(st: St) -> Router {
         .route("/api/core/eventDefinitions/schedule/toCron", post(to_cron))
         .route("/api/core/eventDefinitions/schedule/fromCron", post(from_cron))
         .route("/api/core/eventDefinitions/schedule/zones", get(zones))
+        .route("/api/core/agents/check", post(agent_check))
         .route("/api/core/automations/check", post(automation_check))
         .route("/api/core/automations/catalog", get(automation_catalog))
         .route("/api/core/templates/preview", post(template_preview))
@@ -369,6 +378,36 @@ fn read_body(body: &[u8]) -> AppResult<JValue> {
         return Err(bad_request("Failed to read HTTP message"));
     }
     parse(body).map_err(|_| bad_request("Failed to read HTTP message"))
+}
+
+// ── Agents (Rust only) ───────────────────────────────────────────────
+
+/// `POST /api/core/agents/check`: what is wrong or doubtful about the agent in the body
+/// ([`super::agent::check`]). Nothing is saved, so the editor can ask on every change.
+async fn agent_check(State(st): State<St>, h: HeaderMap, body: Bytes) -> Response {
+    const R: &str = "/api/core/agents/check";
+    let ca = match caller(&st, &h, R).await {
+        Ok(ca) => ca,
+        Err(r) => return r,
+    };
+    if let Err(r) = pre_authorize(&ca, "Authorities.Application_READ") {
+        return with_route(r, R);
+    }
+    let run = async {
+        let JValue::Object(doc) = read_body(&body)? else { return Err(bad_request("Failed to read HTTP message")) };
+        let text = |f: &str| overridable::pojo::str_field(&doc, f).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+        let app = text("appCode").or_else(|| ca.url_app_code.clone()).unwrap_or_default();
+        let client = text("clientCode").unwrap_or_else(|| ca.client_code().to_string());
+        let dir = st.cx.directory();
+        let mine = ca.client_code() == client || dir.does_client_manage_client_code(ca.client_code(), &client).await.map_err(AppError::Internal)?;
+        if !mine || !dir.has_read_access(&app, ca.client_code()).await.map_err(AppError::Internal)? {
+            return Err(AppError::new(StatusCode::FORBIDDEN, format!("No access to the app {app}")));
+        }
+        let look = super::agent::Look { ca: &ca, app: &app, client: &client, functions: &st.functions, storages: &st.storages, connections: &st.connections };
+        let report = super::agent::check(&look, &doc).await?;
+        parse(report.to_string().as_bytes()).map(json).map_err(unknown)
+    };
+    respond(R, run.await)
 }
 
 // ── Automations (Rust only) ──────────────────────────────────────────

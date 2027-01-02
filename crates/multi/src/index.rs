@@ -35,6 +35,7 @@ const CORE_TYPES: &[(&str, &str)] = &[
     ("actions", "action"),
     ("automations", "automation"),
     ("configurations", "configuration"),
+    ("agents", "agent"),
 ];
 
 /// `type=page,storage` to a set; blank means every type.
@@ -121,7 +122,8 @@ pub fn build(
     let needle = query.unwrap_or("").trim().to_lowercase();
     if !needle.is_empty() || !types.is_empty() {
         objects.retain(|row| {
-            (types.is_empty() || types.contains(&s(row, "type")))
+            // A type may name its service too (`core_function`), as `countsByServiceType` does.
+            (types.is_empty() || types.contains(&s(row, "type")) || types.contains(&format!("{}_{}", s(row, "service"), s(row, "type"))))
                 && (needle.is_empty() || s(row, "name").to_lowercase().contains(&needle))
         });
     }
@@ -219,6 +221,8 @@ mod tests {
         let v = build("app", None, &ui, &core, Some(" LEA "), &parse_types(Some("page, storage")));
         assert_eq!(v["count"], 2);
         assert_eq!(v["counts"], json!({"page": 1, "storage": 1}));
+        let v = build("app", None, &ui, &core, None, &parse_types(Some("ui_function")));
+        assert_eq!(v["countsByServiceType"], json!({"ui_function": 1}));
     }
 
     #[test]

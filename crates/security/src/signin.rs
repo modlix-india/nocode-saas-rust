@@ -112,11 +112,13 @@ pub struct MintOptions {
     pub remember_me: bool,
     pub cookie: bool,
     pub sso_token: bool,
+    /// How long it lasts, when not the client's own setting.
+    pub minutes: Option<i64>,
 }
 
 impl From<&AuthRequest> for MintOptions {
     fn from(r: &AuthRequest) -> Self {
-        Self { remember_me: r.remember_me, cookie: r.cookie, sso_token: r.sso_token }
+        Self { remember_me: r.remember_me, cookie: r.cookie, sso_token: r.sso_token, minutes: None }
     }
 }
 
@@ -255,6 +257,7 @@ impl Auth {
         if minutes <= 0 {
             minutes = self.settings.default_expiry_minutes;
         }
+        let minutes = opts.minutes.unwrap_or(minutes);
         let claims = Claims {
             user_id: found.user.id,
             host_name: Some(req.forwarded_host()),

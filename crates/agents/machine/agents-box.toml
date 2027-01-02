@@ -1,0 +1,10 @@
+# agents-box on a sandbox machine. No secret here: each box has its own in /etc/agents-box/<name>.env.
+[telemetry]
+log_format = "json"
+log_level = "info"
+
+[box]
+image = "modlix-agent-python:current"
+# Measured on this machine (4 OCPU, 16 GB): a chat's container takes about 90 MB with pandas loaded.
+# When all places are taken, the chat that is quiet longest gives up its own.
+max_containers = 60

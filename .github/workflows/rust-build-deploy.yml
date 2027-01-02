@@ -1,4 +1,4 @@
-# Builds the 15 Rust units' images, Lighthouse's and pdf-render's, and deploys them to one
+# Builds the 16 Rust units' images, Lighthouse's and pdf-render's, and deploys them to one
 # environment's host. Called by rust-dev-ci.yml, rust-stage-ci.yml and rust-prod-ci.yml, which
 # name the environment, the secrets and whether the deploy runs.
 #
@@ -44,7 +44,12 @@ on:
         type: string
         default: release
       units:
-        description: Space-separated units to build and deploy; empty builds and deploys the units the push changed (all 17 when it cannot tell)
+        description: Space-separated units to build and deploy; empty builds and deploys the units the push changed (all 18 when it cannot tell)
+        required: false
+        type: string
+        default: ''
+      without:
+        description: Space-separated units this environment does not run yet; never built or deployed there
         required: false
         type: string
         default: ''
@@ -87,12 +92,12 @@ env:
     core-editor core-exec core-events core-scheduler
     ui-editor ui-engine ui-shell
     files-manage files-serve
-    multi notification
+    multi notification agents-exec
     gateway-rust
   # The units that are no cargo binary: each image is built from deploy/<unit>/Dockerfile.
   IMAGE_UNITS: pdf-render
   # The workspace packages, whose build output is left out of the cache (it changes every run).
-  WORKSPACE_PACKAGES: platform gateway files overridable ui core appdata connections multi security notification lighthouse lighthouse-client
+  WORKSPACE_PACKAGES: platform gateway files overridable ui core appdata connections multi security notification lighthouse lighthouse-client agentdef agents
 
 jobs:
   build:
@@ -115,6 +120,7 @@ jobs:
         id: units
         env:
           ONLY: ${{ inputs.units }}
+          WITHOUT: ${{ inputs.without }}
           BEFORE: ${{ github.event.before }}
         run: |
           if [ -n "$ONLY" ]; then
@@ -133,7 +139,10 @@ jobs:
           else
             selected="$UNITS"
           fi
-          read -ra picked <<< "$selected"
+          # The host's deploy kit does not know a unit its environment does not run, and would stop the deploy there.
+          kept=""
+          for unit in $selected; do case " $WITHOUT " in *" $unit "*) ;; *) kept="$kept $unit" ;; esac; done
+          read -ra picked <<< "$kept"
           selected="${picked[*]}"
           # The ones cargo compiles: every selected unit but the IMAGE_UNITS.
           cargo_units=""
@@ -266,6 +275,8 @@ jobs:
 
       # Every <sha> tag first, then every latest, so a push that fails half way leaves latest
       # on one release for all the units built.
+      # A refused push is tried again: OCIR answers 429 Too Many Requests when dev and stage push
+      # every unit at the same time. Layers that are already there are not sent twice.
       - name: Push the images
         if: steps.units.outputs.units != ''
         env:
@@ -273,8 +284,19 @@ jobs:
           TAG: ${{ github.sha }}
           SELECTED: ${{ steps.units.outputs.units }}
         run: |
-          for unit in $SELECTED; do docker push "$OCIR_NAMESPACE/$ENV_NAME-$unit:$TAG"; done
-          for unit in $SELECTED; do docker push "$OCIR_NAMESPACE/$ENV_NAME-$unit:latest"; done
+          push() {
+            local wait
+            for wait in 15 30 60 120; do
+              if docker push "$1"; then return 0; fi
+              # A few seconds apart from another run that was refused at the same moment.
+              wait=$((wait + RANDOM % 10))
+              echo "::warning::pushing $1 failed, trying again in $wait seconds"
+              sleep "$wait"
+            done
+            docker push "$1"
+          }
+          for unit in $SELECTED; do push "$OCIR_NAMESPACE/$ENV_NAME-$unit:$TAG"; done
+          for unit in $SELECTED; do push "$OCIR_NAMESPACE/$ENV_NAME-$unit:latest"; done
 
   # On every deploy, not only when sql/ changed: an environment left behind (prod was three
   # security, one core and one files migration short at the move) is caught up before units that
