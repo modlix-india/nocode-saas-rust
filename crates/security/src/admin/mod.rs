@@ -102,6 +102,9 @@ pub async fn run() -> Result<()> {
     let registry = crate::registry_for(&cfg)?;
     let state = build(&cfg, pool.clone(), cache.clone(), registry.as_ref())?;
     cache.spawn_eviction_listener();
+    clients::reverse_proxies::spawn(&state);
+    clients::domains::spawn(&state);
+    clients::certificate_ends::spawn(&state);
 
     let health = Health::new(telemetry.metrics.clone());
     health.check("mysql", move || {

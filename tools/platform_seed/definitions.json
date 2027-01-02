@@ -31,7 +31,7 @@
       "cron": "0 2 * * *",
       "function": "CoreServices.Platform.RenewCertificates",
       "arguments": {
-        "daysBeforeExpiry": 3
+        "daysBeforeExpiry": 4
       }
     },
     {
@@ -214,7 +214,7 @@
                 "one": {
                   "key": "one",
                   "type": "VALUE",
-                  "value": 3,
+                  "value": 4,
                   "order": 1
                 }
               }

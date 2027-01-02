@@ -39,14 +39,14 @@ fn internal(e: anyhow::Error) -> AppError {
 /// Whether `client`'s copy is the app's own: the app owner's, or an EXPLICIT app's explicit
 /// owner's. An app security does not know is treated as the app's own (the base check then
 /// refuses it).
-fn is_app_copy(app: Option<&ExplicitApp>, client: &str) -> bool {
+pub(super) fn is_app_copy(app: Option<&ExplicitApp>, client: &str) -> bool {
     match app {
         None => true,
         Some(a) => a.client_code.as_deref() == Some(client) || a.explicit_owner_client_code.as_deref() == Some(client),
     }
 }
 
-async fn app_copy(cx: &Commons, app: &str, client: &str) -> AppResult<bool> {
+pub(super) async fn app_copy(cx: &Commons, app: &str, client: &str) -> AppResult<bool> {
     let info = cx.directory().app_explicit_info(app).await.map_err(internal)?;
     Ok(is_app_copy(info.as_ref(), client))
 }

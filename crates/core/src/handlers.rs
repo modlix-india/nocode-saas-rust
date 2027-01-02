@@ -56,6 +56,7 @@ fn routes(state: AppState, pool: Option<RunPool>) -> Router {
         .route("/api/core/functions/repositoryFilter", get(functions_filter))
         .route("/api/core/schemas/repositoryFind", get(schemas_find))
         .route("/api/core/schemas/repositoryFilter", get(schemas_filter))
+        .route("/api/core/internal/agents/{name}", get(agent_read))
         .merge(crate::data_routes::router())
         .merge(crate::connection_routes::router())
         .merge(crate::event_routes::router())
@@ -375,6 +376,26 @@ where
 /// A `List<String>` as Jackson (`INDENT_OUTPUT`) writes it.
 fn jackson_list(names: Vec<String>) -> Response {
     json_response(to_jackson_pretty(&Value::Array(names.into_iter().map(Value::String).collect())))
+}
+
+/// `GET /api/core/internal/agents/{name}` (Rust only): the app's agent as the caller's company
+/// resolves it, for agents-exec. An internal route: a definition holds instructions, which people
+/// chatting do not get to read. 404 when the app has no such agent.
+async fn agent_read(State(st): State<AppState>, Path(name): Path<String>, h: HeaderMap) -> Response {
+    let r = in_request(st, h, None, |st, _| async move {
+        let auth = context::authentication();
+        let app = auth.url_app_code().unwrap_or_default();
+        let own = auth.client_code().unwrap_or_default();
+        let url = auth.url_client_code().unwrap_or(own);
+        let store = st.inner().definitions.store();
+        let served = store.served_client_code(Some(&auth.ca), app, own).await;
+        match store.read(&crate::docs::AgentDoc, &name, app, url, &served, context::is_draft()).await? {
+            Some(found) => Ok(json_response(crate::editor::storage::gson_of(&found.entity).to_string())),
+            None => Err(CoreError::coded(StatusCode::NOT_FOUND, "CORE.NO_AGENT", format!("No agent named {name}")).param("name", name.clone())),
+        }
+    })
+    .await;
+    finish(r, "/api/core/internal/agents/{name}")
 }
 
 async fn functions_find(State(st): State<AppState>, RawQuery(raw): RawQuery, h: HeaderMap) -> Response {

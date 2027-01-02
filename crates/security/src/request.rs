@@ -24,6 +24,15 @@ impl RequestInfo {
         Self { headers, uri_host, uri_port, remote }
     }
 
+    /// The same request, as if made at `host`.
+    pub fn at_host(&self, host: &str) -> Self {
+        let mut r = self.clone();
+        if let Ok(v) = header::HeaderValue::from_str(host) {
+            r.headers.insert("X-Forwarded-Host", v);
+        }
+        r
+    }
+
     /// `headers.getFirst(name)`: the first value as sent, `None` when absent.
     pub fn header(&self, name: &str) -> Option<String> {
         self.headers.get(name).map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())

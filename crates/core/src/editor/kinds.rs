@@ -22,7 +22,7 @@ use overridable::{DocType, JMap, JValue};
 use platform::error::{AppError, AppResult};
 use platform::security::ContextAuthentication;
 
-use crate::docs::{AutomationDoc, ConfigurationDoc, ConnectionDoc, EventActionDoc, EventDefinitionDoc, FunctionDoc, SchemaDoc, StorageDoc, TemplateDoc};
+use crate::docs::{AgentDoc, AutomationDoc, ConfigurationDoc, ConnectionDoc, EventActionDoc, EventDefinitionDoc, FunctionDoc, SchemaDoc, StorageDoc, TemplateDoc};
 use crate::editor::beans::{self, T};
 use crate::editor::docs::{self as edocs, ActionDoc, NotificationDoc, WorkflowDoc};
 use crate::editor::secrets;
@@ -43,6 +43,10 @@ pub const INVALID_PRIVACY_FIELDS: &str = "invalid_privacy_fields";
 pub const INVALID_CONFIGURATION: &str = "invalid_configuration";
 /// Rust only (LZT-2828): a company tried to make a configuration of its own.
 pub const CONFIGURATION_OVERRIDE_ONLY: &str = "configuration_override_only";
+/// Rust only: an agent's definition does not hold.
+pub const INVALID_AGENT: &str = "invalid_agent";
+/// Rust only: a company tried to make an agent of its own in an app it does not own.
+pub const AGENT_OVERRIDE_ONLY: &str = "agent_override_only";
 
 /// core's `messages_en.properties`: the commons ones and the ones these services raise.
 pub fn core_messages() -> Messages {
@@ -57,6 +61,8 @@ pub fn core_messages() -> Messages {
         (INVALID_PRIVACY_FIELDS, "Invalid privacy fields. $"),
         (INVALID_CONFIGURATION, "Invalid configuration. $"),
         (CONFIGURATION_OVERRIDE_ONLY, "A company can only change the value of a configuration the app has; the app's own configurations are made by its builders."),
+        (INVALID_AGENT, "This agent cannot be saved. $"),
+        (AGENT_OVERRIDE_ONLY, "A company can only change the wording of an agent the app has; the app's own agents are made by its builders."),
         (STORAGE_SCHEMA_FIELD_ALREADY_EXISTS, "Storage schema field $ already exists"),
         (NO_STORAGE_FOUND_WITH_NAME, "No storage found with name $"),
         (WORKFLOW_TRIGGER_MISSING, "Workflow trigger is missing"),
@@ -74,6 +80,7 @@ pub fn core_messages() -> Messages {
 /// them out would hide their history from everyone.
 pub const EDITOR_AUTH_NAMES: &[(&str, &str)] = &[
     ("ACTION", "Action"),
+    ("AGENT", "Application"),
     ("AUTOMATION", "Automation"),
     ("CONFIGURATION", "Application"),
     ("CONNECTION", "Connection"),
@@ -105,6 +112,8 @@ pub enum CoreObject {
     Automation,
     /// Rust only: [`crate::configuration`].
     Configuration,
+    /// Rust only: `crates/agentdef`.
+    Agent,
 }
 
 impl CoreObject {
@@ -122,6 +131,7 @@ impl CoreObject {
             CoreObject::Action => &ActionDoc,
             CoreObject::Automation => &AutomationDoc,
             CoreObject::Configuration => &ConfigurationDoc,
+            CoreObject::Agent => &AgentDoc,
         }
     }
 
@@ -136,7 +146,7 @@ impl CoreObject {
             CoreObject::Notification => edocs::notification(this, base),
             CoreObject::EventDefinition => edocs::event_definition(this, base),
             CoreObject::EventAction => edocs::event_action(this, base),
-            CoreObject::Workflow | CoreObject::Action | CoreObject::Automation | CoreObject::Configuration => self.doc().extract_difference(this, base),
+            CoreObject::Workflow | CoreObject::Action | CoreObject::Automation | CoreObject::Configuration | CoreObject::Agent => self.doc().extract_difference(this, base),
         }
     }
 
@@ -193,6 +203,7 @@ impl CoreObject {
             CoreObject::EventAction => &["tasks"],
             CoreObject::Action => &["functionName", "functionNamespace", "properties"],
             CoreObject::Configuration => &["type", "value"],
+            CoreObject::Agent => agentdef::definition::FIELDS,
             CoreObject::Automation => &["isTemplate", "category", "paused", "trigger", "entry", "exitWhen", "start", "nodes", "transitions"],
             CoreObject::Connection => &["connectionSubType", "connectionDetails", "isAppLevel", "onlyThruKIRun", "consentAuth"],
             _ => &[],
@@ -345,10 +356,10 @@ async fn outbound_check(e: &JMap, block_private_targets: bool) -> AppResult<()> 
 
 #[async_trait]
 impl Kind for CoreKind {
-    /// A configuration is part of the app: the `Application` authorities guard it.
+    /// A configuration, and an agent, is part of the app: the `Application` authorities guard it.
     fn access_check_name(&self) -> &'static str {
         match self.object {
-            CoreObject::Configuration => "Application",
+            CoreObject::Configuration | CoreObject::Agent => "Application",
             _ => self.object_name(),
         }
     }
@@ -356,7 +367,7 @@ impl Kind for CoreKind {
     /// A company's override of a configuration's value ([`crate::editor::configuration`]).
     async fn access_for(&self, cx: &Commons, ca: &ContextAuthentication, method: Method, app: &str, client: &str, _write: bool) -> AppResult<Option<bool>> {
         match self.object {
-            CoreObject::Configuration => crate::editor::configuration::access_for(cx, ca, method, app, client).await,
+            CoreObject::Configuration | CoreObject::Agent => crate::editor::configuration::access_for(cx, ca, method, app, client).await,
             _ => Ok(None),
         }
     }
@@ -378,6 +389,7 @@ impl Kind for CoreKind {
             CoreObject::Storage => self.storage.before_create(cx, ca, e).await?,
             CoreObject::Connection => outbound_check(e, self.block_private_targets).await?,
             CoreObject::Configuration => crate::editor::configuration::before_create(cx, self, ca, e).await?,
+            CoreObject::Agent => crate::editor::agent::before_create(cx, self, ca, e).await?,
             CoreObject::Automation => {
                 crate::automation::guard::check_steps(self.storage.functions.get(), ca, e).await?;
                 crate::automation::storage_trigger::ensure(self.storage.storages.get(), self.storage.event_definitions.get(), ca, e).await?
@@ -413,6 +425,9 @@ impl Kind for CoreKind {
         }
         if self.object == CoreObject::Configuration {
             crate::editor::configuration::before_update(cx, self, e).await?;
+        }
+        if self.object == CoreObject::Agent {
+            crate::editor::agent::before_update(cx, self, e).await?;
         }
         Ok(())
     }
@@ -671,6 +686,7 @@ mod tests {
             CoreObject::Action,
             CoreObject::Automation,
             CoreObject::Configuration,
+            CoreObject::Agent,
         ] {
             assert!(!o.doc().object_name().is_empty());
             let _ = o.typed_fields();
